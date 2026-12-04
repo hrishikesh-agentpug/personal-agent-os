@@ -243,14 +243,19 @@ describe('worker-exec close-capture observability (AI-472)', () => {
   }
 
   /** The close row may land after executeWorker resolves (the killed child's
-   *  stdio drains asynchronously) — poll instead of racing a fixed sleep. */
+   *  stdio drains asynchronously, and the runner's kill path is async), so poll
+   *  for the actual row against a generous wall-clock deadline. A fixed
+   *  iteration count would stretch or shrink with each poll's own cost on a
+   *  loaded runner; the deadline only bounds a row that never arrives. */
   async function waitForLogRow(pred: (e: Record<string, unknown>) => boolean, what: string): Promise<Record<string, unknown>> {
     const { flushLog } = await import('../src/lib/log.js');
-    for (let i = 0; i < 12; i++) {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
       await flushLog();
       const hit = (await readLogEntries()).find(pred);
       if (hit) return hit;
-      await new Promise((res) => setTimeout(res, 300));
+      if (Date.now() >= deadline) break;
+      await new Promise((res) => setTimeout(res, 100));
     }
     assert.fail(`no log row ${what}; log: ${JSON.stringify(await readLogEntries()).slice(0, 2000)}`);
   }

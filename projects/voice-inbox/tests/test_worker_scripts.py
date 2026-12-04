@@ -5667,6 +5667,87 @@ def test_route_lock_retries_until_acquire_on_vanish(tmp_path, monkeypatch):
     assert not held_via_real_stat(), "release must remove the lock directory"
 
 
+class _OsStandIn:
+    """route_task's view of `os` with a chosen name and mkdir. Patching the real
+    os.name would leak into pathlib and every other module in the process."""
+
+    def __init__(self, name, mkdir):
+        self.name = name
+        self.mkdir = mkdir
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+def _lock_cases(tmp_path):
+    return [
+        (route_task.route_queue_lock, tmp_path / "voice-inbox" / "route-queue.jsonl.lock"),
+        (route_task.topic_registry_lock, tmp_path / "telegram-topic-names.json.lock"),
+    ]
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["route_queue", "topic_registry"])
+def test_lock_waits_out_windows_access_denied_on_mkdir(tmp_path, monkeypatch, which):
+    """Windows answers mkdir with access-denied while the previous holder's
+    rmdir is still pending: that is a lock being released, so wait and retry."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    (tmp_path / "voice-inbox").mkdir(parents=True)
+    lock_fn, lock = _lock_cases(tmp_path)[which]
+    calls, sleeps = [], []
+
+    def denied_once(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError(13, "Access is denied")
+        return os.mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(route_task, "os", _OsStandIn("nt", denied_once))
+    monkeypatch.setattr(route_task.time, "sleep", sleeps.append)
+
+    with lock_fn():
+        assert lock.is_dir(), "must hold the mkdir lock inside the context"
+    assert not lock.exists(), "release must remove the lock directory"
+    assert len(calls) == 2
+    assert len(sleeps) == 1, "a denied mkdir must back off before retrying"
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["route_queue", "topic_registry"])
+def test_lock_fails_loudly_when_access_denied_persists(tmp_path, monkeypatch, which):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    lock_fn, _ = _lock_cases(tmp_path)[which]
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(route_task, "os", _OsStandIn("nt", always_denied))
+    monkeypatch.setattr(route_task.time, "sleep", lambda s: None)
+
+    with pytest.raises(SystemExit):
+        with lock_fn():
+            pytest.fail("must never run unlocked")
+    assert len(calls) == route_task.ROUTE_QUEUE_LOCK_RETRIES + 1
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["route_queue", "topic_registry"])
+def test_lock_permission_error_propagates_off_windows(tmp_path, monkeypatch, which):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    lock_fn, _ = _lock_cases(tmp_path)[which]
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(route_task, "os", _OsStandIn("posix", always_denied))
+
+    with pytest.raises(PermissionError):
+        with lock_fn():
+            pytest.fail("must never run unlocked")
+    assert len(calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # task_transcribe.py
 # ---------------------------------------------------------------------------

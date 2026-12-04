@@ -1643,6 +1643,23 @@ def route_queue_pwa_path() -> str:
     return os.path.join(pa_home(), "voice-inbox", "route-queue-pwa.jsonl")
 
 
+def _refused_lock_age_ms(lock_dir: str, refusal: OSError) -> float | None:
+    """Age of the lock that refused our mkdir; None if it has since vanished.
+
+    Windows answers mkdir with access-denied, not "exists", while the previous
+    holder's rmdir is still pending. That counts as a live lock (age 0: wait,
+    never steal). Elsewhere PermissionError is a real permission problem and
+    propagates."""
+    if isinstance(refusal, PermissionError):
+        if os.name != "nt":
+            raise refusal
+        return 0.0
+    try:
+        return (time.time() - os.stat(lock_dir).st_mtime) * 1000
+    except FileNotFoundError:
+        return None
+
+
 @contextmanager
 def route_queue_lock(queue_path: str | None = None) -> Iterator[None]:
     """Acquire the shared route-queue mutex on `queue_path` (default: the
@@ -1658,12 +1675,9 @@ def route_queue_lock(queue_path: str | None = None) -> Iterator[None]:
         try:
             os.mkdir(lock_dir)
             break  # acquired
-        except FileExistsError:
-            held = True
-            try:
-                age_ms = (time.time() - os.stat(lock_dir).st_mtime) * 1000
-            except FileNotFoundError:
-                held = False  # holder released between mkdir and stat — retry now
+        except (FileExistsError, PermissionError) as refusal:
+            age_ms = _refused_lock_age_ms(lock_dir, refusal)
+            held = age_ms is not None  # None: released between mkdir and stat — retry now
             if held and age_ms > ROUTE_QUEUE_LOCK_STALE_MS:
                 shutil.rmtree(lock_dir, ignore_errors=True)  # dead holder: steal
                 held = False
@@ -2593,12 +2607,9 @@ def topic_registry_lock() -> Iterator[None]:
         try:
             os.mkdir(lock_dir)
             break  # acquired
-        except FileExistsError:
-            held = True
-            try:
-                age_ms = (time.time() - os.stat(lock_dir).st_mtime) * 1000
-            except FileNotFoundError:
-                held = False  # holder released between mkdir and stat — retry now
+        except (FileExistsError, PermissionError) as refusal:
+            age_ms = _refused_lock_age_ms(lock_dir, refusal)
+            held = age_ms is not None  # None: released between mkdir and stat — retry now
             if held and age_ms > TOPIC_REGISTRY_LOCK_STALE_MS:
                 shutil.rmtree(lock_dir, ignore_errors=True)  # dead holder: steal
                 held = False

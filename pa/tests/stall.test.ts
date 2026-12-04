@@ -55,35 +55,34 @@ describe('lib/stall bounded queues and stall records', { concurrency: 1 }, () =>
     // Now the bound runs from the PREDECESSOR's enqueue, so E3 detaches at
     // ~one bound.
     //
-    // AI-427: both assertions are derived from CHAIN_BOUND_MS; no absolute
-    // millisecond figure. CI run 37485189973 (windows-latest, 2026-10-06)
-    // measured 687ms for this subtest against the same bound that passes in
-    // ~334ms locally, and the previous run passed — the old hard-coded ~420ms
-    // ceiling failed a correct implementation because the runner's event loop
-    // was blocked for longer than the bound itself. The ceiling therefore has
-    // two arms:
+    // AI-427: both assertions are derived from CHAIN_BOUND_MS; no
+    // absolute millisecond figure. The ceiling has two arms:
     //
     //  1. SAME-TURN PROPAGATION — the arm that has to catch the defect. The
     //     AI-315 path makes E3 resume from E2's own `markStarted` microtask
-    //     and record its detach immediately, so E2's and E3's records land in
-    //     the SAME event-loop turn. A successor that re-pays a full bound
-    //     instead leaves a gap of ~one bound between them. A gap between two
-    //     adjacent records in one process is immune to runner speed: whatever
-    //     congestion blocked E2's turn also blocked E3's, and it cannot push
-    //     the two timestamps apart. The only cost inside the gap is E2's own
-    //     stall-record write (measured 1-68ms here), and that cost is ADDITIVE
-    //     on both sides of the comparison, so the threshold sits at exactly one
-    //     bound: correct stays under it however noisy the runner gets, and a
-    //     re-paid bound is always at-or-over it.
+    //     and take its detach record straight after E2's record work ends. A
+    //     successor that re-pays a full bound instead waits ~one more bound
+    //     on its OWN timer. The gap is measured from the moment E2's record
+    //     is fully persisted (E2's onStall listener, which runs last inside
+    //     E2's record step) to E3's record timestamp (taken first inside
+    //     E3's record step). Between those two instants only microtasks run,
+    //     so timer granularity and file-system latency stay outside the gap,
+    //     and the 0.5x margin absorbs scheduler and GC pauses. Measuring from
+    //     E2's record `ts` instead is wrong: that timestamp is taken BEFORE
+    //     E2's synchronous directory/file create, append and stderr write,
+    //     and on CI windows-latest that first-write cost can exceed the
+    //     bound, which makes correct code read as a re-paid bound.
     //  2. GENEROUS CEILING — keeps the "must actually detach, never wait
-    //     unboundedly" property on a runner too slow for arm 1's margin. It is
-    //     deliberately loose enough that a runner's additive slop cannot trip
-    //     it, which means it is arm 1, not this arm, that catches the 2x chain.
-    //     2.5× (the value the backlog suggested) is rejected: it is 625ms at
-    //     this bound, below the 687ms the correct code already measured.
+    //     unboundedly" property. E2's own persist cost is subtracted
+    //     because it is paid inside the wait on a slow runner, not by the
+    //     queue. It is deliberately loose (4x), so it is arm 1, not this
+    //     arm, that catches the 2x chain.
     const CHAIN_BOUND_MS = 250;
-    const SAME_TURN_MAX_FACTOR = 1;
+    const SAME_TURN_MAX_FACTOR = 0.5;
     const DETACH_CEILING_FACTOR = 4;
+
+    const listenerAtMs: number[] = [];
+    onStall(() => { listenerAtMs.push(Date.now()); });
 
     void withBoundedQueue('kchain', () => new Promise<void>(() => {}), { store: 'test-store', target: 'c1', maxWaitMs: CHAIN_BOUND_MS });
     void withBoundedQueue('kchain', () => new Promise<void>(() => {}), { store: 'test-store', target: 'c2', maxWaitMs: CHAIN_BOUND_MS });
@@ -97,15 +96,17 @@ describe('lib/stall bounded queues and stall records', { concurrency: 1 }, () =>
       .split('\n')
       .map((line) => JSON.parse(line) as StallRecord);
     assert.equal(records.length, 2, `expected E2's and E3's detach records only, got ${records.length}`);
-    const sameTurnGapMs = Date.parse(records[1].ts) - Date.parse(records[0].ts);
+    assert.ok(listenerAtMs.length >= 1, 'E2\'s stall listener must have run before E3 detached');
+    const e2PersistMs = listenerAtMs[0] - Date.parse(records[0].ts);
+    const sameTurnGapMs = Date.parse(records[1].ts) - listenerAtMs[0];
     assert.ok(
       sameTurnGapMs < SAME_TURN_MAX_FACTOR * CHAIN_BOUND_MS,
-      `expected the successor to inherit E2's detach in E2's own turn (~0ms gap), got a ${sameTurnGapMs}ms gap ` +
+      `expected the successor to inherit E2's detach straight after E2's record step (~0ms gap), got a ${sameTurnGapMs}ms gap ` +
         `(bound ${CHAIN_BOUND_MS}ms) — the successor re-paid a full bound instead of inheriting the detach`,
     );
     assert.ok(
-      elapsed < DETACH_CEILING_FACTOR * CHAIN_BOUND_MS,
-      `expected detach near one bound (${CHAIN_BOUND_MS}ms), got ${elapsed}ms — past ${DETACH_CEILING_FACTOR}× the bound the chain is no longer bounded`,
+      elapsed - Math.max(0, e2PersistMs) < DETACH_CEILING_FACTOR * CHAIN_BOUND_MS,
+      `expected detach near one bound (${CHAIN_BOUND_MS}ms), got ${elapsed}ms (E2 record cost ${e2PersistMs}ms) — past ${DETACH_CEILING_FACTOR}× the bound the chain is no longer bounded`,
     );
   });
 

@@ -697,6 +697,12 @@ describe('WP-D16a unified pwa lane engine E2E', () => {
       );
       assert.equal(driver.jobs.length, 1, 'neither follow-up ran while the root held the conversation');
 
+      // Hold the batch turn: the landing markers are fire-and-forget
+      // task_steer.py runs that only write while the tasks are still live.
+      // A fake worker that finished instantly would close both tasks first
+      // and the markers would never land (a load-dependent race, not a
+      // behaviour). The batch turn is released after the markers are read.
+      driver.hold(`pwa-${LANE}-th2`);
       driver.release(`pwa-${LANE}-th1`);
       await waitFor(() => taskState(fx, rootId) === 'done', 'the root to reach done');
       engine.kick();
@@ -726,11 +732,14 @@ describe('WP-D16a unified pwa lane engine E2E', () => {
       );
       for (const id of [f1.task_id, f2.task_id]) {
         const row = fx.db
-          .prepare("SELECT summary FROM events WHERE task_id = ? AND kind = 'task.progress' ORDER BY event_id DESC")
+          // The landing marker's OWN row: other progress rows can be newest (the
+          // worker's own step row, which has no summary, or the later turn marker).
+          .prepare("SELECT summary FROM events WHERE task_id = ? AND kind = 'task.progress' AND payload_json LIKE '%\"landed\"%' ORDER BY event_id DESC")
           .get(id) as { summary: string };
         assert.equal(row.summary, 'Picked up together with your other messages',
           'the batched landing marker rides both follow-ups');
       }
+      driver.release(`pwa-${LANE}-th2`);
     } finally {
       await teardown(engine, driver, restore, fx, true);
     }
