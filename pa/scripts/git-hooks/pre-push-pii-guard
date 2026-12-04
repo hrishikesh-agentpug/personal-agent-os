@@ -1,0 +1,2506 @@
+#!/usr/bin/env python3
+"""
+pre-push PII guard for the public pa-framework mirror.
+
+Strategy (layers, fastest-first). Every regex layer scans PATHS as well as
+contents — the 2026-07-21 leak shipped a bank's name in a FILENAME
+(download_exbank_statement.py) whose contents were entirely generic, and passed
+every content-only layer.
+
+  0. Path + commit-message tripwire regex — the file NAMES a push ships
+     (post-rename NEW path) and the messages it publishes. Both are content
+     GitHub serves and neither was ever scanned before 2026-07-21.
+  1. Structural regex — catches unambiguous credentials immediately (no LLM).
+  2. Personal tripwire regex — patterns from ~/.pa/pii-tripwires.txt (outside repo).
+  3. agy semantic scan — catches personal data that doesn't match a regex.
+
+SCOPE, per layer (this asymmetry is deliberate — say it out loud in the output
+so nobody re-learns it the hard way):
+  * Layers 0-2 (regex, free) scan the FULL resulting content of every file the
+    push touches, plus the added lines, plus every touched path, plus every
+    commit message. Scanning only the '+' lines of a diff — what this hook did
+    until 2026-07-21 — makes PII that was already committed permanently
+    invisible, which is how three separate leaks survived every push for months.
+  * Layer 3 (agy, metered) stays ADDED-LINES ONLY, for budget. It is not a
+    full-content scan and must never be described as one. The weekly `--full`
+    audit is what gives the semantic layer whole-tree coverage.
+
+FAIL-CLOSED ON PUSH, FAIL-OPEN ON THE SCHEDULED AUDIT — a deliberate asymmetry,
+changed 2026-07-22 (was fail-open everywhere; see below for why that was wrong
+for this mode specifically):
+  * The pre-push hook is an INTERACTIVE GATE. If agy cannot produce a real
+    verdict — unreachable, times out twice, or returns something unparseable —
+    the push is now BLOCKED, not waved through. "The semantic layer might have
+    caught something we'll never know about" is not an acceptable steady state
+    for content about to become public; a human must either fix agy or
+    consciously choose PA_SKIP_PII_GUARD=1 (below) to proceed anyway. Layers
+    0-2 already ran and already block independently — this only changes what
+    happens when layer 3 itself cannot render a verdict.
+  * `--full` is a REPORTING JOB (the weekly pii-audit skill), not a gate. It
+    keeps the pre-existing fail-open-with-budget-and-breaker design on
+    purpose: forcing IT to fail-closed would resurrect the exact 34-hour
+    hourly-retry storm this repo already suffered once (2026-07-19/20, see
+    CLAUDE.md) when a scheduled skill could not complete inside its timeout.
+    A parked/incomplete WEEKLY REPORT is recoverable next week; blocking every
+    public push indefinitely because one weekly job hung is not the same
+    class of problem and does not need the same fix.
+
+Migrated from Gemini to agy 2026-07-22: agy (Antigravity CLI) is the
+framework's own default worker (see ~/.pa/config.yaml) — faster, cheaper and a
+stronger model than gemini-cli's Gemini 2.5 Pro (Artificial Analysis
+Intelligence Index 50 vs 26, ~3x the throughput), which in practice means the
+fail-open path above triggers far less often than it did under Gemini's
+frequent timeouts. It does not eliminate LLM fallibility (any model can
+hallucinate a verdict) — layers 0-2 are still the guard's floor, not this one.
+
+Set PA_SKIP_PII_GUARD=1 to bypass entirely — printed as a banner AND appended
+to ~/.pa/pii-guard-bypass.jsonl, so a bypass is never invisible after the fact.
+This is the ONLY sanctioned way past a broken layer 3 on a push; there is no
+other escape hatch, by design.
+
+Modes:
+  (default)      pre-push hook — scans the outgoing push (see SCOPE above).
+  --full         audit mode — scans EVERY tracked path + file of the repo the
+                 GIT_DIR env var points at (default: .git relative to cwd —
+                 cwd is the public mirror's own root when git invokes this as
+                 a real hook, so plain ".git" is correct there; pass GIT_DIR
+                 explicitly for a manual sweep from elsewhere). Reports all
+                 violations. Use for the scheduled pii-audit skill / manual
+                 full-tree sweeps. NEVER consults review records.
+  --record-review --reviewer <who>
+                 AFTER a real semantic review of the diff about to be pushed
+                 (push-public Step 3): append a hash-pinned review record to
+                 ~/.pa/pii-guard-reviews.jsonl so the hook's layer 3 accepts
+                 this exact content without re-invoking agy (10-minute TTL).
+                 One semantic pass per push instead of two; an agy outage no
+                 longer blocks a reviewed manual sync. Layers 0-2 unaffected.
+  --no-llm       with --full: skip the agy layer (regex + tripwires only).
+  commit-msg     (basename of argv[0] is "commit-msg", or --commit-msg <file>)
+                 commit gate, regex layers only (no LLM): staged paths, staged
+                 added lines and the message. Refusal prints
+                 "pii-guard commit: REFUSED <n> finding(s)" then one line per
+                 finding and exits 1. Never prints a list entry.
+  --full --strict --repo <repo> --commit <rev> [--state <jsonl>] [--jobs N]
+                 [--engine agy|zclaude] [--estimate] [--self-test] [--limit N]
+                 release gate: every non-blank text line of <rev> is judged by
+                 the semantic layer (resumable, never sampled). Exit 0 CLEAN,
+                 1 VIOLATIONS, 3 setup/self-test failure, 4 INCOMPLETE.
+
+Shared behaviour (2026-12): PA_HOME comes from env PA_HOME, then
+`git config pa.home`, then ~/.pa. Tripwire hits print `tripwire#<N>`, never the
+pattern; agy/zclaude output is redacted the same way before it is printed. The
+structural classes of pa/scripts/pii_ci_scan.py (loaded from the git
+toplevel) run in commit, pre-push and --full modes. A remote listed in
+`git config --get-all pa.privateRemotes` is not a publish target and is skipped.
+
+Install (or just run `python pa/scripts/install_git_hooks.py`, which does
+this idempotently and verifies the drift):
+  cp pa/scripts/git-hooks/pre-push-pii-guard <public mirror>/.git/hooks/pre-push
+  chmod +x <public mirror>/.git/hooks/pre-push
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+
+# Windows consoles may be cp1252 — the emoji status output must never crash the guard.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+def _resolve_pa_home() -> str:
+    """env PA_HOME, then `git config --get pa.home`, then ~/.pa."""
+    env = os.environ.get("PA_HOME")
+    if env:
+        return env
+    try:
+        r = subprocess.run(["git", "config", "--get", "pa.home"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.expanduser(r.stdout.strip())
+    except Exception:
+        pass
+    return os.path.join(os.path.expanduser("~"), ".pa")
+
+
+PA_HOME = _resolve_pa_home()
+
+# Same three sentinels, same semantics, as pii_ci_scan.py's IGNORE_START/END/LINE
+# (2026-08-06) — this layer had no suppression mechanism at all, so a file that
+# deliberately contains many institution/PII-shaped strings as detection patterns
+# (this guard's own pii_ci_scan.py sibling, _FINANCIAL_INSTITUTIONS) tripped the
+# operator's real personal tripwires on every touch, forever, with no way to mark
+# the block as known-safe — pii_ci_scan.py already wraps that exact block in these
+# markers for the CI backstop; this guard just never recognized them. Paths are
+# NEVER suppressible (matches pii_ci_scan.py) — a content marker can't retroactively
+# make a filename safe.
+IGNORE_START = "pii-scan:ignore-start"
+IGNORE_END = "pii-scan:ignore-end"
+IGNORE_LINE = "pii-scan:ignore-line"
+
+
+def _suppressed_lines(content: str) -> set[int]:
+    """1-based line numbers exempted by the ignore sentinels above."""
+    suppressed: set[int] = set()
+    in_block = False
+    for i, line in enumerate(content.split("\n"), start=1):
+        if IGNORE_START in line:
+            in_block = True
+            suppressed.add(i)
+            continue
+        if IGNORE_END in line:
+            in_block = False
+            suppressed.add(i)
+            continue
+        if in_block or IGNORE_LINE in line:
+            suppressed.add(i)
+    return suppressed
+
+# AI-097: git hooks run with a minimal inherited environment — GEMINI_CMD
+# lives in ~/.pa/secrets.env but is not exported into that environment
+# unless something explicitly does so. Same self-contained-script pattern as
+# projects/coding-dirs-updater/update_coding_dirs.py's _load_secrets().
+def _load_secrets() -> dict[str, str]:
+    path = os.path.join(PA_HOME, "secrets.env")
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                out[key.strip()] = val.strip().strip("\"'")
+    except FileNotFoundError:
+        pass
+    return out
+
+# Structural credential patterns — always block, no LLM needed.
+CREDENTIAL_PATTERNS = [
+    r"[0-9]{8,10}:[A-Za-z0-9_\-]{35}",    # Telegram bot token
+    r"sk-ant-[A-Za-z0-9_\-]{20,}",          # Anthropic API key
+    r"sk-proj-[A-Za-z0-9_\-]{20,}",         # OpenAI project key
+    r"AIza[0-9A-Za-z_\-]{35}",              # Google API key
+    r"BOT_TOKEN\s*=\s*[\"'][0-9]{6,}",      # Hardcoded bot token assignment
+    r"CHAT_ID\s*=\s*[\"']-?[0-9]{7,}",      # Hardcoded chat ID assignment
+]
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+# Added lines from this push (content only, no leading +).
+ADDED: list[str] = []
+# Every path the push ships (post-rename NEW path; deletions excluded).
+TOUCHED_PATHS: list[str] = []
+# (path, FULL content at the pushed tip) for every touched text file we could
+# read. Not the diff — the whole file, so pre-existing PII in a touched file
+# is caught instead of being permanently invisible.
+TOUCHED_FILES: list[tuple[str, str]] = []
+# Touched paths whose content could not be read (binary/oversized/error).
+UNREADABLE_PATHS: list[str] = []
+# (sha, message) for every commit the push introduces.
+MESSAGES: list[tuple[str, str]] = []
+
+# A brand-new branch push has no remote base, so the whole history is "new".
+MAX_SCANNED_COMMITS = 1000
+# git log record/field separators — ASCII RS/US, which cannot occur in a message.
+_REC, _FLD = "\x1e", "\x1f"
+
+# Content-scan budget for a single push. Path scanning is unbounded (it is a
+# regex over a string). 500 `git show` calls across 8 threads is ~2-4s.
+MAX_TOUCHED_FILES = 500
+BLOB_READ_WORKERS = 8
+
+
+def warn_layer_skipped(layer: str, why: str, stream=None) -> None:
+    """Unmissable fail-open banner. Silence is the failure mode this whole
+    module exists to prevent: a layer that quietly does not run looks exactly
+    like a layer that ran and found nothing."""
+    out = stream if stream is not None else sys.stderr
+    bar = "!" * 74
+    for line in (
+        bar,
+        f"!! PII GUARD FAIL-OPEN — layer did NOT run: {layer}",
+        f"!! Why: {why}",
+        "!! This content was NOT checked by that layer. Proceeding by design",
+        "!! (an infra failure must never wedge a push), but do not read the",
+        "!! absence of findings as a clean verdict. Re-check manually with:",
+        "!!   python pa/scripts/git-hooks/pre-push-pii-guard --full",
+        bar,
+    ):
+        print(line, file=out, flush=True)
+
+
+def _read_push_refs() -> list[str]:
+    """Consume the pre-push stdin protocol into human-readable ref lines."""
+    refs: list[str] = []
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 4:
+                refs.append(f"{parts[0]} {parts[1][:12]} -> {parts[2]} {parts[3][:12]}")
+            else:
+                refs.append(line)
+    except Exception:
+        pass
+    return refs
+
+
+def record_bypass(refs: list[str]) -> str | None:
+    """Append a durable record of a PA_SKIP_PII_GUARD bypass to ~/.pa/.
+
+    Deliberately OUTSIDE the repo: the record must not itself become something
+    that has to be reviewed before a public push. Returns the log path on
+    success, None on failure (never raises — a bookkeeping failure must not
+    block the push the user already chose to force through)."""
+    path = os.path.join(PA_HOME, "pii-guard-bypass.jsonl")
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "event": "pii-guard-bypass",
+        "env_var": "PA_SKIP_PII_GUARD",
+        "refs": refs,
+        "cwd": os.getcwd(),
+        "git_dir": os.environ.get("GIT_DIR", ""),
+        # git passes the remote name + URL as argv to a pre-push hook.
+        "remote": sys.argv[1] if len(sys.argv) > 1 else "",
+        "remote_url": sys.argv[2] if len(sys.argv) > 2 else "",
+    }
+    try:
+        os.makedirs(PA_HOME, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+        return path
+    except Exception as exc:
+        print(f"⚠  PII guard: could not record bypass to {path} ({exc})", file=sys.stderr)
+        return None
+
+
+def _resolve_new_ref_base(local_sha: str) -> str | None:
+    """For a brand-new ref (remote reports the all-zero sha), git's own
+    pre-push protocol gives no base to diff against -- but blindly using
+    EMPTY_TREE treats the WHOLE tree and WHOLE history as newly added. That
+    is correct for a genuinely first-ever push, but wrong for an ordinary
+    feature branch created off an already-known, already-scanned branch
+    (2026-07-23: pushing a new PR branch off main re-flagged 271 files /
+    63k lines / 57 commits as "new", including this scanner's own source
+    quoting bank names as DETECTION patterns -- a false positive on every
+    single future branch, which would have made the just-adopted PR-gated
+    workflow unusable). Try a merge-base with the remote's default branch
+    first; only the caller's EMPTY_TREE/no-range fallback kicks in when no
+    shared history can be found at all (a true first-ever push, or a
+    genuinely orphaned branch)."""
+    candidates = []
+    try:
+        head = subprocess.run(
+            ["git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            candidates.append(head.stdout.strip())
+    except Exception:
+        pass
+    candidates += ["refs/remotes/origin/main", "refs/remotes/origin/master"]
+
+    for ref in candidates:
+        try:
+            result = subprocess.run(
+                ["git", "merge-base", ref, local_sha],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+        except Exception:
+            continue
+    return None
+
+
+def collect_diff():
+    """Read push info from stdin; populate ADDED (new content lines),
+    TOUCHED_PATHS (names the push ships) and TOUCHED_FILES (full content)."""
+    for line in sys.stdin:
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        local_sha, remote_sha = parts[1], parts[3]
+        if local_sha == "0" * 40:
+            continue  # branch deletion
+        if remote_sha == "0" * 40:
+            # Resolve once and reuse for both the content/path diff and the
+            # message range below -- this used to call _resolve_new_ref_base
+            # a second time from inside _collect_messages, redoing the same
+            # symbolic-ref + merge-base subprocess calls for no reason.
+            new_ref_base = _resolve_new_ref_base(local_sha)
+            base = new_ref_base or EMPTY_TREE
+        else:
+            new_ref_base = None
+            base = remote_sha
+        _collect_added(base, local_sha)
+        _collect_touched(base, local_sha)
+        _collect_messages(remote_sha, local_sha, new_ref_base)
+
+
+def _collect_added(base: str, local_sha: str) -> None:
+    try:
+        # encoding="utf-8", errors="replace" is load-bearing (same AI-097
+        # class as agy_check below): without it, Windows decodes the diff
+        # with the system codepage (cp1252), which silently mojibakes
+        # em-dashes and HARD-CRASHES on the undefined byte 0x8f in a ⚠️
+        # variation selector (EF B8 8F). Caught by the except below, that
+        # crash empties ADDED → the whole per-push scan silently vets nothing
+        # and the push proceeds unchecked (observed 2026-07-12).
+        result = subprocess.run(
+            ["git", "diff", "--unified=0", base, local_sha],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+        for dl in result.stdout.splitlines():
+            if dl.startswith("+") and not dl.startswith("+++"):
+                ADDED.append(dl[1:])
+    except Exception as e:
+        # Fail-open (never wedge a push on a git hiccup) but LOUD — a silent
+        # empty-ADDED here means the guard vetted nothing, the exact
+        # silent-failure class this hook exists to prevent.
+        print(f"⚠  PII guard: could not diff {base[:12]}..{local_sha[:12]} "
+              f"({e}); this ref's added lines were NOT scanned", file=sys.stderr)
+
+
+def _collect_touched(base: str, local_sha: str) -> None:
+    """Name-status the push and read the FULL content of what it ships.
+
+    Two gaps closed here, both of which shipped real PII in 2026-07:
+      * the diff only shows ADDED lines, so PII already committed in a file the
+        push touches is never re-examined;
+      * nothing ever looked at the file NAMES — a rename INTO a bad path adds
+        zero lines and therefore produced an entirely empty diff scan.
+    --find-renames + parts[-1] means the NEW path is what gets checked;
+    --diff-filter excludes D, because a deleted path is not shipped.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--name-status",
+             "--find-renames", "--diff-filter=ACMRT", base, local_sha],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+    except Exception as e:
+        warn_layer_skipped(
+            "path + full-content regex scan",
+            f"could not name-status {base[:12]}..{local_sha[:12]} ({e}) — "
+            f"only this ref's ADDED lines were scanned",
+        )
+        return
+
+    paths: list[str] = []
+    for dl in result.stdout.splitlines():
+        fields = [f for f in dl.split("\t") if f.strip()]
+        if len(fields) < 2:
+            continue
+        path = fields[-1].strip()  # rename/copy → NEW path
+        if path and path not in TOUCHED_PATHS:
+            TOUCHED_PATHS.append(path)
+            paths.append(path)
+
+    readable = [p for p in paths if not p.lower().endswith(SKIP_EXTENSIONS)]
+    if len(readable) > MAX_TOUCHED_FILES:
+        print(f"⚠  PII guard: {len(readable)} touched files exceeds the "
+              f"{MAX_TOUCHED_FILES}-file full-content budget — the remainder "
+              f"were PATH-scanned and added-line-scanned only", file=sys.stderr)
+        skipped = readable[MAX_TOUCHED_FILES:]
+        UNREADABLE_PATHS.extend(skipped)
+        readable = readable[:MAX_TOUCHED_FILES]
+
+    for path, content in _read_blobs(local_sha, readable):
+        if content is None:
+            UNREADABLE_PATHS.append(path)
+        else:
+            TOUCHED_FILES.append((path, content))
+
+
+def _parse_log_records(stdout: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for record in stdout.split(_REC):
+        if _FLD not in record:
+            continue
+        sha, _, body = record.partition(_FLD)
+        sha = sha.strip()
+        if sha:
+            out.append((sha, body))
+    return out
+
+
+def _collect_messages(remote_sha: str, local_sha: str, new_ref_base: str | None) -> None:
+    """Scan the COMMIT MESSAGES the push introduces.
+
+    A third unscanned channel, proven live on 2026-07-21: the very commit that
+    renamed the bank-named file away carried that filename in its own subject
+    line, so `git log` on the public mirror still published the term the rename
+    was removing. Diffs, file contents and paths were all clean; the message
+    was not, and nothing had ever looked at one.
+
+    `new_ref_base` is the merge-base collect_diff() already resolved for a
+    brand-new ref (or None if none was found) -- reused here rather than
+    re-resolving it, since it's the same answer for the same push."""
+    if remote_sha == "0" * 40:
+        rng = f"{new_ref_base}..{local_sha}" if new_ref_base else local_sha
+    else:
+        rng = f"{remote_sha}..{local_sha}"
+    try:
+        result = subprocess.run(
+            ["git", "log", f"--format={_FLD.join(['%H', '%B'])}{_REC}",
+             f"--max-count={MAX_SCANNED_COMMITS}", rng],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+    except Exception as e:
+        warn_layer_skipped(
+            "commit-message regex scan",
+            f"could not read the log for {rng} ({e})",
+        )
+        return
+    if result.returncode != 0:
+        warn_layer_skipped(
+            "commit-message regex scan",
+            f"git log {rng} failed: {result.stderr.strip()[:200]}",
+        )
+        return
+    MESSAGES.extend(_parse_log_records(result.stdout))
+
+
+def list_commit_messages(git_dir: str) -> list[tuple[str, str]]:
+    """Every commit message in the audited repo's history — the --full-mode
+    counterpart to _collect_messages."""
+    try:
+        result = subprocess.run(
+            ["git", "--git-dir", git_dir, "--work-tree", ".", "log", "--all",
+             f"--format={_FLD.join(['%H', '%B'])}{_REC}",
+             f"--max-count={MAX_SCANNED_COMMITS}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
+        )
+    except Exception as e:
+        warn_layer_skipped("commit-message regex scan",
+                           f"could not read the log ({e})", stream=sys.stdout)
+        return []
+    return _parse_log_records(result.stdout)
+
+
+def scan_messages(messages: list[tuple[str, str]], tripwires: list[str]) -> list[str]:
+    """Regex layers against commit messages, marked `[COMMIT MSG]` so it is
+    obvious the fix is a history rewrite, not a file edit."""
+    violations: list[str] = []
+    for sha, body in messages:
+        violations.extend(scan_text(f"[COMMIT MSG] {sha[:12]}", body, tripwires))
+    return violations
+
+
+def _read_blob(local_sha: str, path: str) -> tuple[str, str | None]:
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{local_sha}:{path}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+        )
+    except Exception:
+        return path, None
+    if result.returncode != 0:
+        return path, None
+    if len(result.stdout) > FULL_SCAN_MAX_BYTES:
+        return path, None
+    return path, result.stdout
+
+
+def _read_blobs(local_sha: str, paths: list[str]) -> list[tuple[str, str | None]]:
+    """Fetch blob contents concurrently — these are I/O-bound subprocess calls,
+    and a 200-file push must still finish in seconds."""
+    if not paths:
+        return []
+    workers = min(BLOB_READ_WORKERS, len(paths))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda p: _read_blob(local_sha, p), paths))
+
+
+def load_tripwires() -> list[str]:
+    """Load personal PII regexes from <PA_HOME>/pii-tripwires.txt."""
+    path = os.path.join(PA_HOME, "pii-tripwires.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+    except FileNotFoundError:
+        return []
+
+
+def redact_tripwires(text: str, tripwires: list[str]) -> str:
+    """Replace every tripwire match in `text` with `[tripwire#N]` (N = 1-based
+    position in the loaded list). Used before ANY agy/zclaude output is printed
+    or stored: an LLM that echoes the list back must not leak it into a log.
+    Matches are collected over the raw text and the separator-spaced view
+    (length-preserving, so spans map 1:1), merged, then substituted in one
+    pass so a marker is never itself re-matched."""
+    if not text or not tripwires:
+        return text
+    spaced = re.sub(r"[_\-./\\]", " ", text)
+    spans: list[tuple[int, int, int]] = []
+    views = [text] if spaced == text else [text, spaced]
+    for n, rx in _tripwire_bank(tripwires, load=False).candidates(views):
+        for view in views:
+            for m in rx.finditer(view):
+                if m.end() > m.start():
+                    spans.append((m.start(), m.end(), n))
+    if not spans:
+        return text
+    spans.sort()
+    out: list[str] = []
+    pos = 0
+    for start, end, n in spans:
+        if start < pos:
+            continue  # overlaps an already-replaced span
+        out.append(text[pos:start])
+        out.append(f"[tripwire#{n}]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def resolve_agy_argv() -> list[str] | None:
+    """
+    Resolve the agy invocation, Windows-aware.
+
+    Order: $AGY_CMD, then `agy` on PATH, then AGY_CMD in ~/.pa/secrets.env —
+    the same order and reasoning as the prior Gemini resolver (AI-097: git
+    hooks inherit a minimal environment, so PATH-only resolution silently
+    left the semantic layer off in practice). Returns the argv prefix (before
+    flags) or None when nothing resolvable — the caller still fails CLOSED on
+    a push either way (see FAIL-CLOSED note at module top); None just makes
+    the "layer could not even be located" cause explicit in the message.
+
+    Windows: a `.cmd`/`.bat` shim cannot be exec'd directly by subprocess with
+    a list argv — it needs the cmd.exe interpreter (AI-094).
+    """
+    candidate = (
+        os.environ.get("AGY_CMD")
+        or shutil.which("agy")
+        or _load_secrets().get("AGY_CMD")
+    )
+    if not candidate:
+        return None
+    if candidate.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", candidate]
+    return [candidate]
+
+
+# agy has been reliably fast in practice (observed 11-101s per real call,
+# 2026-07-22) — this ceiling is generous headroom over that, not a tight
+# bound tuned to agy's typical latency. --print-timeout is set well ABOVE
+# this so agy's OWN internal timeout never wins the race; this outer,
+# tree-killing timeout must always be the one that fires (same reasoning as
+# ~/.pa/config.yaml's agy worker: pa's own timeout stays attributable).
+AGY_TIMEOUT = 150  # seconds per call
+AGY_PRINT_TIMEOUT = "10m"  # agy's own --print-timeout; must exceed AGY_TIMEOUT
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill proc and every descendant. On Windows the resolved argv is
+    `cmd /c shim.cmd` — killing only the direct child (cmd.exe) orphans the
+    node grandchild, which busy-spins at 100% CPU forever with its stdin pipe
+    broken (observed 2026-07-20 under the prior Gemini invocation: six
+    orphans burning six cores, leaked one per timed-out audit chunk)."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True, timeout=30,
+        )
+    else:
+        import signal
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+
+
+def _write_agy_prompt(prompt: str) -> str:
+    """Write the prompt to a temp file and return its path.
+
+    agy's shim is invoked with input_mode 'arg' throughout this repo (see
+    ~/.pa/config.yaml's agy worker) — the prompt goes in as `-p @<path>`, not
+    piped over stdin. This is the SAME convention pa's own worker-exec.ts
+    uses for every arg-mode worker (writeTempPrompt there), reused here
+    rather than inventing a second way to hand agy a prompt. Verified
+    directly: `agy --dangerously-skip-permissions -p "@<file>"` reads the
+    file's content as the prompt (2026-07-22)."""
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="pa-pii-guard-prompt-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(prompt)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _run_agy(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run() equivalent whose timeout kills the WHOLE process tree.
+    subprocess.run(timeout=...) kills only the direct child — see
+    _kill_process_tree. POSIX gets start_new_session=True so the process group
+    is ours to kill. Raises subprocess.TimeoutExpired like subprocess.run.
+    No stdin is piped — the prompt already rode in on argv as `-p @<file>`."""
+    kwargs: dict = dict(
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:  # reap so the pipes close and no zombie lingers
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
+# Why the last agy_check() failed, for the caller's fail-open/fail-closed
+# banner. The (is_clean, reason, ok) contract is fixed by callers/tests, so
+# the detail rides alongside it instead of widening the tuple.
+LLM_SKIP_REASON = ""
+
+
+def _build_pii_prompt(content: str, tripwires: list[str],
+                      intro: str = "added lines (git diff)",
+                      header: str = "Added lines to analyze") -> str:
+    """Shared prompt for the LLM semantic scan (agy + zclaude fallback)."""
+    tripwire_ctx = ""
+    if tripwires:
+        tripwire_ctx = "\nAlso specifically flag:\n" + "\n".join(f"- {t}" for t in tripwires)
+    return f"""You are a security guard for a public open-source git repository.
+Analyze the following {intro} for personal or private information that must NOT appear in a public repository.
+
+Block (respond VIOLATION) if you find:
+- Real full names of individuals (first + last) that are not clearly placeholder/example data
+- Personal email addresses (not @example.com)
+- Financial account numbers, transaction amounts, or specific investment instructions
+- Phone numbers, bank account numbers, or card numbers
+- Medical or health information
+- Real authentication tokens or API keys not already caught by the structural scan{tripwire_ctx}
+
+Do NOT block for:
+- Copyright lines like "Copyright (c) YEAR Name" in a LICENSE file
+- Generic placeholder data (example@example.com, 12345, TODO, etc.)
+- Code variable names that happen to contain common words
+
+Respond with EXACTLY one of these two formats (nothing else):
+CLEAN
+VIOLATION: <short description>
+
+{header} (capped at 400 lines):
+{chr(10).join(content.splitlines()[:400])}
+"""
+
+
+def resolve_zclaude_argv() -> list[str] | None:
+    """Resolve zclaude the same way resolve_agy_argv resolves agy — env, PATH,
+    secrets.env fallback. zclaude is a Zhipu GLM wrapper (api.z.ai via claude
+    binary); used as the LLM fallback when agy is quota-dead."""
+    candidate = (
+        os.environ.get("ZCLAUDE_CMD")
+        or shutil.which("zclaude")
+        or _load_secrets().get("ZCLAUDE_CMD")
+    )
+    if not candidate:
+        return None
+    if candidate.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", candidate]
+    return [candidate]
+
+
+def _parse_llm_verdict(response: str) -> tuple[bool, str, bool]:
+    """Parse a CLEAN/VIOLATION response. Returns (is_clean, reason, ok).
+    Shared by agy_check and zclaude_check — the verdict format is identical."""
+    for resp_line in response.strip().splitlines():
+        resp_line = resp_line.strip()
+        if resp_line.startswith("VIOLATION"):
+            reason = resp_line[len("VIOLATION"):].lstrip(": ").strip()
+            return False, reason, True
+        if resp_line == "CLEAN":
+            return True, "", True
+    return True, "", False  # unparseable
+
+
+# --- LLM call + truthful failure classification (B4) -------------------------
+#
+# Every failed agy/zclaude call is classified from rc, stdout and stderr and
+# reported as "<engine> exit <rc>; class=<class>" plus a redacted excerpt. The
+# old "unparseable response: ''" hid a signed-out agy behind the same words as
+# a garbled answer.
+
+_SIGNIN_RE = re.compile(
+    r"log(?:ged)?[\s_-]?in|sign(?:ed)?[\s_-]?in|authenticat|credential|unauthori[sz]ed|\b401\b",
+    re.IGNORECASE)
+_QUOTA_RE = re.compile(r"quota|rate[\s_-]?limit|\b429\b|resource_exhausted", re.IGNORECASE)
+# Failure classes that must never be retried (retrying cannot help and burns quota).
+NO_RETRY_CLASSES = ("sign-in", "quota", "not-found")
+EXCERPT_MAX = 160
+
+
+def _as_text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def classify_llm_failure(rc, stdout: str, stderr: str,
+                         timed_out: bool = False, not_found: bool = False) -> str:
+    """sign-in | quota | timeout | empty | unparseable | not-found | exit-<rc>.
+    Only called for a call that produced no parseable verdict."""
+    if timed_out:
+        return "timeout"
+    if not_found:
+        return "not-found"
+    stdout, stderr = _as_text(stdout), _as_text(stderr)
+    text = f"{stdout}\n{stderr}"
+    # A real login/quota message is short; a long successful-looking answer that
+    # merely mentions "credential" is a garbled verdict, not a signed-out agy.
+    if rc != 0 or len(text.strip()) <= 400:
+        if _SIGNIN_RE.search(text):
+            return "sign-in"
+        if _QUOTA_RE.search(text):
+            return "quota"
+    if rc == 0:
+        return "unparseable" if stdout.strip() else "empty"
+    return f"exit-{rc}"
+
+
+def _excerpt(stdout: str, stderr: str, tripwires: list[str]) -> str:
+    raw = _as_text(stderr).strip() or _as_text(stdout).strip()
+    raw = " ".join(raw.split())
+    return redact_tripwires(raw, tripwires)[:EXCERPT_MAX]
+
+
+def _failure_message(engine: str, rc, cls: str, excerpt: str) -> str:
+    msg = f"{engine} exit {rc}; class={cls}"
+    return f"{msg}: {excerpt}" if excerpt else msg
+
+
+def _llm_timeout() -> float:
+    try:
+        return float(os.environ.get("PA_PII_AGY_TIMEOUT") or AGY_TIMEOUT)
+    except ValueError:
+        return float(AGY_TIMEOUT)
+
+
+def _llm_call(engine: str, argv: list[str], prompt: str, tripwires: list[str],
+              timeout: float | None = None) -> dict:
+    """One agy/zclaude call. Returns {verdict: CLEAN|VIOLATION|None, reason,
+    cls, rc, message, excerpt}. Thread-safe: no module state is touched."""
+    timeout = _llm_timeout() if timeout is None else timeout
+    prompt_file = _write_agy_prompt(prompt)
+    try:
+        if engine == "zclaude":
+            short = (f"Read the file at {prompt_file} and follow the instructions in it "
+                     f"exactly. Respond with CLEAN or VIOLATION.")
+            full_argv = argv + ["--dangerously-skip-permissions", "-p", short]
+        else:
+            full_argv = argv + [
+                "--dangerously-skip-permissions",
+                "--effort", "high",
+                "--print-timeout", AGY_PRINT_TIMEOUT,
+                "-p", f"@{prompt_file}",
+            ]
+        try:
+            result = _run_agy(full_argv, timeout)
+        except FileNotFoundError:
+            ex = f"'{argv[0]}' not found on this machine"
+            return {"verdict": None, "reason": "", "cls": "not-found", "rc": 127,
+                    "excerpt": ex, "message": _failure_message(engine, 127, "not-found", ex)}
+        except subprocess.TimeoutExpired:
+            ex = f"tree-kill after {timeout:g}s"
+            return {"verdict": None, "reason": "", "cls": "timeout", "rc": -1,
+                    "excerpt": ex, "message": _failure_message(engine, -1, "timeout", ex)}
+        except Exception as exc:
+            ex = redact_tripwires(" ".join(str(exc).split()), tripwires)[:EXCERPT_MAX]
+            return {"verdict": None, "reason": "", "cls": "exit-error", "rc": -1,
+                    "excerpt": ex, "message": _failure_message(engine, -1, "exit-error", ex)}
+        stdout = _as_text(getattr(result, "stdout", ""))
+        stderr = _as_text(getattr(result, "stderr", ""))
+        rc = getattr(result, "returncode", 0)
+        is_clean, reason, ok = _parse_llm_verdict(stdout)
+        if ok:
+            return {"verdict": "CLEAN" if is_clean else "VIOLATION",
+                    "reason": redact_tripwires(reason, tripwires), "cls": "", "rc": rc,
+                    "excerpt": "", "message": ""}
+        cls = classify_llm_failure(rc, stdout, stderr)
+        ex = _excerpt(stdout, stderr, tripwires)
+        return {"verdict": None, "reason": "", "cls": cls, "rc": rc,
+                "excerpt": ex, "message": _failure_message(engine, rc, cls, ex)}
+    finally:
+        try:
+            os.unlink(prompt_file)
+        except OSError:
+            pass
+
+
+def zclaude_check(content: str, tripwires: list[str]) -> tuple[bool, str, bool]:
+    """Fallback semantic scan via zclaude when agy is unavailable (2026-08-14).
+
+    Same prompt, same CLEAN/VIOLATION format. zclaude (a Zhipu GLM wrapper via
+    api.z.ai) doesn't support the @<file> prompt-file syntax agy uses, so the
+    full prompt is written to a temp file and the CLI is given a short instruction
+    to read it — claude's print mode uses tools (Read) under
+    --dangerously-skip-permissions. This avoids the Windows 32KB
+    argv ceiling that a direct -p pass of the full prompt would hit."""
+    argv = resolve_zclaude_argv()
+    if argv is None:
+        return True, "", False
+    res = _llm_call("zclaude", argv, _build_pii_prompt(content, tripwires), tripwires)
+    if res["verdict"] is None:
+        print(f"⚠  PII guard: zclaude fallback failed ({res['message']})", file=sys.stderr)
+        return True, "", False
+    return res["verdict"] == "CLEAN", res["reason"], True
+
+
+def agy_check(content: str, tripwires: list[str]) -> tuple[bool, str, bool]:
+    """
+    Ask agy to scan content for PII. Returns (is_clean, reason, ok) where
+    ok=False means the layer itself failed (timeout/unparseable/missing
+    binary) and is_clean is a placeholder default, NOT a real CLEAN verdict —
+    callers decide what ok=False means for them: full_audit() fails open (a
+    scheduled report must always complete — see module docstring), the
+    pre-push hook fails CLOSED (a push is not a report, it is a gate). On
+    ok=False the module global LLM_SKIP_REASON holds the human-readable cause,
+    in the form "agy exit <rc>; class=<class>: <redacted excerpt>".
+    """
+    global LLM_SKIP_REASON
+    LLM_SKIP_REASON = ""
+    argv = resolve_agy_argv()
+    if argv is None:
+        LLM_SKIP_REASON = ("no agy binary resolvable — AGY_CMD unset in env "
+                           "and in <PA_HOME>/secrets.env, and 'agy' is not on PATH "
+                           "(git hooks inherit a minimal environment)")
+        print("⚠  PII guard: no agy binary (set AGY_CMD) — semantic layer OFF", file=sys.stderr)
+        return True, "", False
+
+    prompt = _build_pii_prompt(content, tripwires)
+    # Transient failures (timeout, empty, unparseable, exit-N) get ONE retry
+    # before this layer gives up — a single hiccup silently disabling the
+    # semantic scan for a whole push defeats the point of relying on it.
+    # sign-in and quota are never retried, and a missing binary fails at once.
+    # Explicit encoding="utf-8", errors="replace" lives on _run_agy's Popen
+    # (2026-07-08: without it Windows decodes with cp1252 and a reader thread
+    # crashes outside any try/except).
+    MAX_ATTEMPTS = 2
+    last: dict = {}
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        res = _llm_call("agy", argv, prompt, tripwires)
+        if res["verdict"] is not None:
+            return res["verdict"] == "CLEAN", res["reason"], True
+        last = res
+        if res["cls"] == "not-found":
+            LLM_SKIP_REASON = f"'{argv[0]}' not found on this machine ({res['message']})"
+            print(f"⚠  PII guard: '{argv[0]}' not found — skipping LLM check", file=sys.stderr)
+            return True, "", False
+        if res["cls"] in NO_RETRY_CLASSES:
+            break
+        if attempt < MAX_ATTEMPTS:
+            print(f"⚠  PII guard: agy attempt {attempt}/{MAX_ATTEMPTS} failed "
+                  f"({res['message']}) — retrying", file=sys.stderr)
+
+    LLM_SKIP_REASON = last.get("message") or "agy exit -1; class=exit-error"
+    print(f"⚠  PII guard: {LLM_SKIP_REASON} — skipping LLM check", file=sys.stderr)
+    return True, "", False
+
+
+# Consecutive infra-failed chunks (each = MAX_ATTEMPTS timeouts) before the
+# full audit gives up on the LLM layer for the rest of the run.
+LLM_FAILURE_BREAKER = 3
+
+# File extensions that are never worth scanning (binary / generated).
+SKIP_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".db", ".sqlite",
+                   ".woff", ".woff2", ".ttf", ".zip", ".gz", ".exe", ".dll", ".lock")
+FULL_SCAN_MAX_BYTES = 1_000_000  # skip pathological single files
+
+
+def list_tracked_paths(git_dir: str) -> list[str]:
+    """Every tracked path of the repo at git_dir — INCLUDING binaries and
+    oversized files that collect_tree skips. Path scanning must see the whole
+    name list: `2026_exbank_statement.pdf` is a leak whose content nobody would
+    ever scan."""
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "--git-dir", git_dir,
+         "--work-tree", ".", "ls-files"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=60,
+    )
+    return [p.strip() for p in result.stdout.splitlines() if p.strip()]
+
+
+def collect_tree(git_dir: str, paths: list[str] | None = None) -> list[tuple[str, str]]:
+    """All tracked (path, content) pairs of the repo at git_dir. Skips binaries."""
+    if paths is None:
+        paths = list_tracked_paths(git_dir)
+    files: list[tuple[str, str]] = []
+    for path in paths:
+        path = path.strip()
+        if not path or path.lower().endswith(SKIP_EXTENSIONS):
+            continue
+        try:
+            if os.path.getsize(path) > FULL_SCAN_MAX_BYTES:
+                continue
+            with open(path, encoding="utf-8", errors="strict") as f:
+                files.append((path, f.read()))
+        except (OSError, UnicodeDecodeError):
+            continue  # unreadable / binary-ish → skip
+    return files
+
+
+def _token_variants(text: str) -> list[str]:
+    """The forms a tripwire must be matched against.
+
+    Identifiers are not prose. `download_exbank_statement.py` has NO word
+    boundary before `exbank`, because `_` is a \\w character — so a perfectly
+    sensible `\\bEXBANK\\b` tripwire (exactly the anchoring style you want, to
+    keep a pattern off ordinary English) silently misses it. That is not a
+    hypothetical: it is leak 3, in a filename, and it is also how the same term
+    hid inside a commit message that referenced that filename.
+
+    The fix is here rather than in the tripwire file, because the alternative
+    is asking a human to hand-maintain a second, looser copy of every pattern —
+    and a looser pattern is the thing that produces false positives and gets
+    the whole list switched off.
+
+    Two extra views, both cheap:
+      * separators (_ - . / \\) -> spaces. LENGTH-PRESERVING, so match offsets
+        still map to the right line number.
+      * camelCase humps split. Insertion-only, adds no newlines, so line
+        numbers still count correctly.
+    Splitting can only ADD word boundaries, never merge tokens, so it cannot
+    invent a match that the raw text does not contain.
+    """
+    variants = [text]
+    spaced = re.sub(r"[_\-./\\]", " ", text)
+    if spaced != text:
+        variants.append(spaced)
+    camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", spaced)
+    if camel != spaced:
+        variants.append(camel)
+    return variants
+
+
+def _ident_hits(scanner, layer: str, views: list[str]):
+    """Numbers of identifier patterns matching any view. Uses the checker's
+    prefiltered hits() when it has one; a checker that predates it (the hook
+    is a copy and loads whichever checker the repo carries) gets the old
+    compiled per-pattern loop, with identical findings."""
+    fast = getattr(scanner, "hits", None)
+    if fast is not None:
+        yield from fast(layer, views)
+        return
+    for n, pattern in scanner.for_layer(layer):
+        rx = re.compile(pattern, re.IGNORECASE)
+        if any(rx.search(v) for v in views):
+            yield n
+
+
+class _PlainBank:
+    """Fallback when pii_ci_scan.py (and its PatternBank) cannot be loaded:
+    every pattern compiled ONCE, no prefilter, same interface as PatternBank.
+    A pattern that does not compile is skipped, as it always was."""
+
+    def __init__(self, patterns: list[str]):
+        self._entries = []
+        for n, p in enumerate(patterns, start=1):
+            try:
+                self._entries.append((n, re.compile(p, re.IGNORECASE)))
+            except re.error:
+                pass
+
+    def candidates(self, views: list[str]):
+        return list(self._entries)
+
+    def hits(self, views: list[str]):
+        for n, rx in self._entries:
+            if any(rx.search(v) for v in views):
+                yield n
+
+
+_TRIPWIRE_BANKS: dict = {}
+
+
+def _tripwire_bank(tripwires: list[str], load: bool = True):
+    """Compiled-once bank for a tripwire list: the shared PatternBank (literal
+    prefilter) from pii_ci_scan.py when it loads, else _PlainBank. Cached by
+    list content so the module load and 1,300+ compiles happen once.
+    load=False (redaction) never loads or executes pii_ci_scan.py and never
+    runs git: it reuses a module a scan already loaded, else _PlainBank."""
+    key = (tuple(tripwires), load)
+    bank = _TRIPWIRE_BANKS.get(key)
+    if bank is None:
+        if not tripwires:
+            mod = None
+        elif load:
+            mod = load_structural()
+        else:
+            mod = next((m for m in list(_STRUCTURAL_CACHE.values())
+                        if m is not None and hasattr(m, "PatternBank")), None)
+        cls = getattr(mod, "PatternBank", None) if mod is not None else None
+        bank = cls(tripwires) if cls is not None else _PlainBank(tripwires)
+        if len(_TRIPWIRE_BANKS) >= 4:
+            _TRIPWIRE_BANKS.clear()
+        _TRIPWIRE_BANKS[key] = bank
+    return bank
+
+
+def scan_path(path: str, tripwires: list[str]) -> list[str]:
+    """Tripwire layer against a file NAME. Reported with a `[PATH]` marker so a
+    human can tell instantly that the offending string is the filename, not
+    something inside it — the distinction that cost a full history rewrite on
+    2026-07-21, when download_exbank_statement.py sailed through every
+    content-only layer with entirely generic contents.
+
+    Credential patterns are not applied here: they are all shapes that cannot
+    occur in a path (a Telegram token contains ':', illegal on Windows), and
+    running them would only add false-positive surface."""
+    violations: list[str] = []
+    variants = _token_variants(path)
+    for n in _tripwire_bank(tripwires).hits(variants):
+        violations.append(f"{path} [PATH] tripwire#{n}")
+    return violations
+
+
+def scan_text(path: str, content: str, tripwires: list[str]) -> list[str]:
+    """Regex layers 1+2 against one file. Returns violation descriptions."""
+    violations: list[str] = []
+    seen: set[str] = set()
+    suppressed = _suppressed_lines(content)
+
+    def add(v: str) -> None:
+        if v not in seen:
+            seen.add(v)
+            violations.append(v)
+
+    # Credentials are matched on the RAW text only: a token is a contiguous
+    # blob whose own characters include '-' and '_', so normalising separators
+    # would break it apart rather than reveal it.
+    for pattern in CREDENTIAL_PATTERNS:
+        for m in re.finditer(pattern, content):
+            line_no = content.count("\n", 0, m.start()) + 1
+            if line_no in suppressed:
+                continue
+            add(f"{path}:{line_no} credential pattern: {pattern}")
+    # variant transforms only replace separators/case-split camelCase, never
+    # inserting or removing '\n' — so a variant's line numbers line up exactly
+    # with `suppressed` (computed from the original, untransformed content).
+    variants = _token_variants(content)
+    for n, rx in _tripwire_bank(tripwires).candidates(variants):
+        for variant in variants:
+            for m in rx.finditer(variant):
+                line_no = variant.count("\n", 0, m.start()) + 1
+                if line_no in suppressed:
+                    continue
+                add(f"{path}:{line_no} tripwire#{n}")
+    return violations
+
+
+# --- Structural layer (B3): pii_ci_scan's classes, loaded by path --------------
+#
+# One classifier, not two: the guard applies the SAME structural classes CI
+# runs (pa/scripts/pii_ci_scan.py), loaded from the git toplevel so the hook
+# and the CI backstop can never drift. The file is mandatory in commit and
+# pre-push modes (a gate that silently lost a layer is not a gate); --full
+# warns and carries on, matching its reporting-job policy.
+
+_STRUCTURAL_CACHE: dict = {}
+
+
+def _git_toplevel() -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def structural_scanner_path() -> str:
+    return os.path.join(_git_toplevel() or os.getcwd(), "pa", "scripts", "pii_ci_scan.py")
+
+
+def load_structural(path: str | None = None):
+    """Import pii_ci_scan.py by path. Returns the module, or None when the file
+    is missing or cannot be imported (the caller prints the refusal)."""
+    path = path or structural_scanner_path()
+    if path in _STRUCTURAL_CACHE:
+        return _STRUCTURAL_CACHE[path]
+    mod = None
+    if os.path.isfile(path):
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_pii_ci_scan_guard", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception as exc:
+            print(f"pii-guard: structural scanner at {path} failed to load ({exc})",
+                  file=sys.stderr)
+            mod = None
+    _STRUCTURAL_CACHE[path] = mod
+    return mod
+
+
+def require_structural():
+    """Commit / pre-push: the structural scanner or a refusal (None)."""
+    path = structural_scanner_path()
+    mod = load_structural(path)
+    if mod is None:
+        print(f"pii-guard: structural scanner missing at {path} — refusing",
+              file=sys.stderr)
+    return mod
+
+
+def structural_path_classes(mod, path: str) -> list[str]:
+    return [f.pattern_class for f in mod.scan_path(path, [])]
+
+
+def structural_content_hits(mod, path: str, text: str) -> list[tuple[int, str]]:
+    return [(f.line, f.pattern_class) for f in mod.scan_content(path, text, [])]
+
+
+def scan_structural(mod, touched_paths, touched_files, messages) -> list[str]:
+    """Violation strings for pre-push mode (class names only, never the match)."""
+    out: list[str] = []
+    for path in touched_paths:
+        for cls in structural_path_classes(mod, path):
+            out.append(f"{path} [PATH] structural: {cls}")
+    for path, content in touched_files:
+        for line, cls in structural_content_hits(mod, path, content):
+            out.append(f"{path}:{line} structural: {cls}")
+    for sha, body in messages:
+        for line, cls in structural_content_hits(mod, f"[COMMIT MSG] {sha[:12]}", body):
+            out.append(f"[COMMIT MSG] {sha[:12]}:{line} structural: {cls}")
+    return out
+
+
+def full_audit(use_llm: bool) -> int:
+    """
+    --full mode: scan the ENTIRE tracked tree of the public repo. Unlike the
+    per-push diff scan this re-checks pre-existing lines — the gap that let 5
+    residual leaks survive until the 2026-06-24 manual audit (AI-094).
+    """
+    git_dir = os.environ.get("GIT_DIR", ".git")
+    all_paths = list_tracked_paths(git_dir)
+    files = collect_tree(git_dir, all_paths)
+    if not files:
+        print(f"⚠  PII audit: no tracked files found via git-dir '{git_dir}'", file=sys.stderr)
+        return 1
+
+    tripwires = load_tripwires()
+    if not tripwires:
+        warn_layer_skipped(
+            "tripwire regex (personal identifiers), CONTENT and PATH",
+            "no patterns loaded from ~/.pa/pii-tripwires.txt",
+            stream=sys.stdout,
+        )
+
+    violations: list[str] = []
+    # Layer 0: PATHS of every tracked file, binaries included.
+    for path in all_paths:
+        violations.extend(scan_path(path, tripwires))
+    path_hits = len(violations)
+    # Layers 1+2: contents of every readable tracked file.
+    for path, content in files:
+        violations.extend(scan_text(path, content, tripwires))
+    # Structural classes (B3): the same classes CI runs, over every path, every
+    # readable file and every commit message. --full is a reporting job, so a
+    # missing scanner warns loudly instead of refusing.
+    structural = load_structural()
+    if structural is None:
+        warn_layer_skipped(
+            "structural regex layer (pii_ci_scan classes)",
+            f"no loadable scanner at {structural_scanner_path()}",
+            stream=sys.stdout,
+        )
+    else:
+        violations.extend(scan_structural(structural, all_paths, files, []))
+    # Commit messages — a channel a working-tree scan can never see. On
+    # 2026-07-21 the public mirror's tip commit SUBJECT still carried the bank
+    # filename the commit itself had just removed.
+    messages = list_commit_messages(git_dir)
+    msg_violations = scan_messages(messages, tripwires)
+    if structural is not None:
+        msg_violations = msg_violations + scan_structural(structural, [], [], messages)
+    violations.extend(msg_violations)
+
+    # Print (and flush) the regex verdict BEFORE the slow LLM phase: if the
+    # skill runner kills a long LLM run at its timeout, everything already on
+    # stdout is still captured — the regex findings must never die with it.
+    print(f"PII audit: scanned {len(all_paths)} tracked paths + contents of "
+          f"{len(files)} readable files + {len(messages)} commit messages — "
+          f"regex layers: {len(violations)} violation(s) "
+          f"({path_hits} in file NAMES, {len(msg_violations)} in COMMIT MESSAGES)",
+          flush=True)
+    for v in violations:
+        print(f"   {v}", flush=True)
+
+    if not use_llm:
+        warn_layer_skipped(
+            "agy semantic scan (layer 3)",
+            "--no-llm was passed; regex + tripwire layers only",
+            stream=sys.stdout,
+        )
+    if use_llm:
+        # Chunked semantic scan: ~300 lines per agy call. Cap sized to fit
+        # comfortably inside the pii-audit skill timeout. Worst case is
+        # 30 chunks x 2 attempts x AGY_TIMEOUT(150s) = 9000s — well over the
+        # skill's 3600s timeout on paper, but in practice agy answers in
+        # 11-101s (2026-07-22 observed), so this ceiling is rarely approached.
+        # When the underlying CLI (formerly Gemini) was degraded, every run
+        # hit that wall, was killed by the skill runner (exit 1, no success
+        # recorded), and catchup relaunched it hourly for 34 straight hours
+        # (2026-07-19/20) — each timed-out chunk also leaking a CPU-spinning
+        # orphan. Two guards make the run ALWAYS complete instead: a global
+        # LLM time budget, and a consecutive-failure breaker that stops
+        # hammering a dead LLM layer. Both degrade coverage loudly, exit 0,
+        # and let the scheduler record success — partial coverage one week is
+        # recoverable; an infinite retry storm is not. This is THIS mode's
+        # deliberate fail-open; the pre-push hook below is fail-CLOSED.
+        all_lines = [f"{p}: {ln}" for p, c in files for ln in c.splitlines() if ln.strip()]
+        CHUNK, MAX_CHUNKS = 300, 30
+        chunks = [all_lines[i:i + CHUNK] for i in range(0, len(all_lines), CHUNK)][:MAX_CHUNKS]
+        if len(all_lines) > CHUNK * MAX_CHUNKS:
+            print(f"⚠  PII audit: LLM layer sampled {CHUNK * MAX_CHUNKS} of {len(all_lines)} lines", flush=True)
+        budget = float(os.environ.get("PA_PII_AUDIT_LLM_BUDGET", "2400"))
+        deadline = time.monotonic() + budget
+        consecutive_failures = 0
+        for i, chunk in enumerate(chunks):
+            if time.monotonic() >= deadline:
+                warn_layer_skipped(
+                    "agy semantic scan (layer 3), PARTIAL",
+                    f"LLM time budget ({budget:.0f}s, PA_PII_AUDIT_LLM_BUDGET) "
+                    f"exhausted after {i}/{len(chunks)} chunks — the remaining "
+                    f"{len(chunks) - i} chunks were never semantically scanned",
+                    stream=sys.stdout,
+                )
+                break
+            is_clean, reason, ok = agy_check("\n".join(chunk), tripwires)
+            if not ok:
+                # Fallback: try zclaude when agy is unavailable (2026-08-14).
+                z_clean, z_reason, z_ok = zclaude_check("\n".join(chunk), tripwires)
+                if z_ok:
+                    is_clean, reason, ok = z_clean, z_reason, True
+            if not ok:
+                consecutive_failures += 1
+                if consecutive_failures >= LLM_FAILURE_BREAKER:
+                    warn_layer_skipped(
+                        "agy semantic scan (layer 3), PARTIAL",
+                        f"agy infra-failed {LLM_FAILURE_BREAKER} chunks in a row "
+                        f"({LLM_SKIP_REASON or 'unknown cause'}) — breaker tripped at "
+                        f"chunk {i + 1}/{len(chunks)}; the rest were never "
+                        f"semantically scanned",
+                        stream=sys.stdout,
+                    )
+                    break
+                continue
+            consecutive_failures = 0
+            if not is_clean:
+                violations.append(f"(agy chunk {i + 1}/{len(chunks)}) {reason}")
+
+    # Exit-code contract: 0 = scan COMPLETED (clean or not), non-zero = the scan
+    # itself failed. The scheduled pii-audit skill delivers stdout to Telegram
+    # only on success — exiting 1 on violations would swallow the violation list
+    # behind a generic "skill failed" alert (the exact silent-failure class this
+    # audit exists to catch). Findings are the OUTPUT, not an error.
+    if violations:
+        print(f"🚫 AUDIT RESULT: {len(violations)} VIOLATION(S) — scrub before any public push:", flush=True)
+        for v in violations:
+            print(f"   {v}", flush=True)
+        return 0
+    print("✓  clean", flush=True)
+    return 0
+
+
+# --- Review-record handoff (2026-08-13, AI-117 consolidation) -----------------
+#
+# Layer 3 used to be the ONLY semantic review and re-reviewed content that the
+# push-public skill's Step 3 had just reviewed in the same run — two agy passes
+# over identical lines, and a single agy quota outage blocked every public
+# push (observed 2026-08-13: 46h Google quota exhaustion with the sync commit
+# stranded). The handoff: whoever completes a real semantic review of a push's
+# added lines records a sha256 of EXACTLY the text layer 3 scans; the hook
+# accepts a fresh matching record as the layer-3 verdict and skips agy.
+#
+# Scope rules (deliberate):
+#   * Pre-push mode ONLY. `--full` audits never consult records — the weekly
+#     audit stays an independent check.
+#   * Layers 0-2 are unconditional: a record waives nothing regex-shaped.
+#   * TTL 10 minutes: a record is for THIS push, now. Stale/mismatched hash
+#     falls through to the ordinary agy path (fail-closed as before).
+#   * PA_SKIP_PII_GUARD remains the only full bypass, human-set, logged.
+
+REVIEW_RECORD_TTL_S = 600
+
+
+def reviews_path() -> str:
+    return os.path.join(PA_HOME, "pii-guard-reviews.jsonl")
+
+
+def added_content_hash(added_content: str) -> str:
+    return hashlib.sha256(added_content.encode("utf-8")).hexdigest()
+
+
+def find_fresh_review(content_hash: str) -> dict | None:
+    """Newest record matching content_hash and inside the TTL, or None.
+    Never raises — an unreadable/corrupt reviews file degrades to 'no
+    record', i.e. the ordinary agy path, which is the fail-safe direction."""
+    try:
+        with open(reviews_path(), encoding="utf-8") as f:
+            records = []
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("content_sha256") != content_hash:
+                    continue
+                reviewed_at = rec.get("reviewed_at", "")
+                try:
+                    age = time.time() - datetime.fromisoformat(reviewed_at).timestamp()
+                except ValueError:
+                    continue
+                if 0 <= age <= REVIEW_RECORD_TTL_S:
+                    records.append((reviewed_at, rec))
+    except OSError:
+        return None
+    if not records:
+        return None
+    return max(records, key=lambda pair: pair[0])[1]
+
+
+def _head_sha() -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _current_branch() -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+        name = r.stdout.strip() if r.returncode == 0 else None
+        if not name or name == "HEAD":
+            return None  # detached — cannot predict the push ref
+        return name
+    except Exception:
+        return None
+
+
+def _remote_branch_sha(branch: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--verify", f"origin/{branch}"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def record_review_mode(argv: list[str]) -> int:
+    """`--record-review --reviewer <who>`: append a review record for the
+    added lines HEAD is about to push. Run AFTER completing a real semantic
+    review of that diff, immediately BEFORE the push, from the repo root
+    (the public mirror) on the branch that will be pushed. The base for the
+    diff is resolved exactly as the hook will resolve it at push time: the
+    remote-tracking ref for the current branch if one exists, else the
+    merge-base fallback for a brand-new ref (so first pushes and updates
+    both hash identically to what the hook later collects from stdin)."""
+    reviewer = None
+    if "--reviewer" in argv:
+        i = argv.index("--reviewer")
+        if i + 1 < len(argv):
+            reviewer = argv[i + 1]
+    if not reviewer:
+        print("usage: pre-push-pii-guard --record-review --reviewer <who> "
+              "(run after reviewing the diff, from the branch to be pushed)",
+              file=sys.stderr)
+        return 2
+
+    local_sha = _head_sha()
+    branch = _current_branch()
+    if not local_sha or not branch:
+        print("pii-guard: --record-review needs a normal branch checkout "
+              "(got detached/no HEAD) in the repo that will be pushed",
+              file=sys.stderr)
+        return 2
+
+    remote_sha = _remote_branch_sha(branch)
+    base = remote_sha or _resolve_new_ref_base(local_sha) or EMPTY_TREE
+    _collect_added(base, local_sha)
+    if not ADDED:
+        print("pii-guard: nothing added on this branch vs its base — no "
+              "record needed (layer 3 has no content to scan)", file=sys.stderr)
+        return 0
+
+    content_hash = added_content_hash("\n".join(ADDED))
+    record = {
+        "content_sha256": content_hash,
+        "reviewed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "reviewer": reviewer,
+        "source": "push-public",
+        "base": base[:12],
+        "head": local_sha[:12],
+        "added_lines": len(ADDED),
+    }
+    try:
+        os.makedirs(PA_HOME, exist_ok=True)
+        with open(reviews_path(), "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        print(f"pii-guard: could not write review record to {reviews_path()} "
+              f"({exc}) — layer 3 will need agy at push time", file=sys.stderr)
+        return 1
+    print(f"review recorded: {len(ADDED)} added line(s), sha256 {content_hash[:12]}… "
+          f"(reviewer: {reviewer}; valid {REVIEW_RECORD_TTL_S // 60} min)")
+    return 0
+
+
+# --- Separation-checker layer (AI-264 Wave A, 2026-09-17) ----------------------
+#
+# WP1's public_separation_check.py --mode paths re-scans the pushed path set
+# with the operator identifier file (~/.pa/operator-identifiers.txt) through an
+# independent engine that applies the SAME three-view path normalization as
+# scan_path above, but loads its patterns from a separately audited file and
+# never suppresses a match. A VIOLATION is a block; a checker EXECUTION failure
+# is fail-closed (the same policy as layer 3's ok=False below): an audit layer
+# that cannot run must never present itself as a clean verdict. History
+# scanning deliberately does NOT ride this hook (cost) — it rides the weekly
+# pii-audit skill's --mode history run.
+
+SEPARATION_CHECKER_TIMEOUT = 120  # seconds; paths mode is regex-over-strings, fast
+
+
+def _resolve_separation_checker() -> str | None:
+    """PA_SEPARATION_CHECKER override, then the copy inside the public mirror's
+    own tree (pa/ is public-tracked, so pa/scripts/public_separation_check.py
+    syncs there; the hook runs with cwd = the mirror's root)."""
+    candidates = [
+        os.environ.get("PA_SEPARATION_CHECKER"),
+        os.path.join(os.getcwd(), "pa", "scripts", "public_separation_check.py"),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def run_separation_checks(touched_paths: list[str]) -> int | None:
+    """Run WP1's checker --mode paths over TOUCHED_PATHS. Returns None when the
+    scan completed clean (caller continues) or 1 when the push must BLOCK —
+    for a VIOLATION (exit 2) or for a checker execution failure (fail-closed)."""
+    checker = _resolve_separation_checker()
+    if checker is None:
+        print("🚫 PII guard: separation checker not found — set PA_SEPARATION_CHECKER "
+              "or sync pa/scripts/public_separation_check.py into this repo — "
+              "BLOCKING by policy (fail-closed)", file=sys.stderr)
+        return 1
+    patterns_file = os.path.join(PA_HOME, "operator-identifiers.txt")
+    if not os.path.isfile(patterns_file):
+        # Layer-not-configured, not an execution failure: the guard's layer 2
+        # (load_tripwires) treats a missing pattern file the same way — loud
+        # fail-open banner, no block. Blocking every push because the operator
+        # identifier file does not exist in THIS environment (CI, a fresh
+        # clone) would wedge the push path permanently. Checker EXECUTION
+        # failures below are still fail-closed (spec 4.3).
+        print("!! pii guard separation layer did not run: no operator "
+              "identifier patterns at ~/.pa/operator-identifiers.txt. this "
+              "content was not checked by that layer — do not read the "
+              "absence of findings as a clean verdict", file=sys.stderr)
+        return None
+    try:
+        result = subprocess.run(
+            [sys.executable, checker, "--repo", ".", "--patterns", patterns_file,
+             "--mode", "paths", "--paths", "-"],
+            input="\n".join(touched_paths),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=SEPARATION_CHECKER_TIMEOUT,
+        )
+    except Exception as exc:
+        print(f"🚫 PII guard: separation checker failed to execute ({exc}) — "
+              f"BLOCKING by policy (fail-closed)", file=sys.stderr)
+        return 1
+    if result.returncode not in (0, 2):
+        print("🚫 PII guard: separation checker did not complete "
+              f"(exit {result.returncode}) — BLOCKING by policy (fail-closed)",
+              file=sys.stderr)
+        if result.stderr.strip():
+            print(f"   cause: {result.stderr.strip()[:400]}", file=sys.stderr)
+        return 1
+    if result.returncode == 2:
+        print("🚫 PII guard: separation check flagged a pushed path "
+              "(operator-identifier patterns) — push aborted", file=sys.stderr)
+        for vline in result.stdout.splitlines():
+            if vline.startswith("VIOLATION"):
+                print(f"   {vline}", file=sys.stderr)
+        return 1
+    print("✓  PII guard: separation checker clean "
+          f"({len(touched_paths)} path(s) scanned)", file=sys.stderr)
+    return None
+
+
+# --- Commit mode (B5) ----------------------------------------------------------
+#
+# Runs as the commit-msg hook (git passes the message file) or with
+# --commit-msg <file>. Regex layers only: it must be fast enough to run on every
+# commit, and it is the gate that keeps a private path, a machine path or a
+# secret out of history before a push is ever attempted. Findings are printed
+# as class + location only; no list entry and no matched text ever appears.
+
+SCISSORS = "# ------------------------ >8 ------------------------"
+
+
+def _git_bytes(args: list[str], timeout: int = 60) -> tuple[int, bytes]:
+    try:
+        r = subprocess.run(["git", "-c", "core.quotepath=false"] + args,
+                           capture_output=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, b""
+
+
+def staged_paths() -> list[str] | None:
+    """Staged paths, or None when git could not list them (the caller must
+    refuse: an unreadable index is not an empty one)."""
+    # GIT_INDEX_FILE is inherited on purpose: a pathspec commit runs this hook
+    # against a temporary index, and that index is what is being committed.
+    rc, out = _git_bytes(["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"])
+    if rc != 0:
+        return None
+    return [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
+
+
+def _unquote_diff_path(p: str) -> str:
+    p = p.rstrip("\t")
+    if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+        body = p[1:-1]
+        table = {"t": "\t", "n": "\n", '"': '"', "\\": "\\"}
+        out = []
+        i = 0
+        while i < len(body):
+            if body[i] == "\\" and i + 1 < len(body) and body[i + 1] in table:
+                out.append(table[body[i + 1]])
+                i += 2
+            else:
+                out.append(body[i])
+                i += 1
+        p = "".join(out)
+    return p
+
+
+def parse_added_lines(diff: str) -> list[tuple[str, int, str]]:
+    """(path, new-file line number, text) for every '+' line of a -U0 diff."""
+    out: list[tuple[str, int, str]] = []
+    path: str | None = None
+    lineno = 0
+    in_hunk = False
+    for dl in diff.split("\n"):
+        if dl.startswith("diff --git "):
+            path, in_hunk = None, False
+            continue
+        if dl.startswith("@@"):
+            m = re.match(r"@@ -\S+ \+(\d+)", dl)
+            lineno = int(m.group(1)) if m else 0
+            in_hunk = True
+            continue
+        if not in_hunk:
+            if dl.startswith("+++ "):
+                p = _unquote_diff_path(dl[4:])
+                if p == "/dev/null":
+                    path = None
+                else:
+                    path = p[2:] if p.startswith("b/") else p
+            continue
+        if path is not None and dl.startswith("+"):
+            out.append((path, lineno, dl[1:]))
+            lineno += 1
+    return out
+
+
+def _staged_blob_text(path: str) -> str | None:
+    rc, out = _git_bytes(["show", f":{path}"])
+    if rc != 0 or b"\0" in out[:8192]:
+        return None
+    return out.decode("utf-8", "replace")
+
+
+def _tripwire_variants_hit(tripwires: list[str], text: str) -> list[int]:
+    return list(_tripwire_bank(tripwires).hits(_token_variants(text)))
+
+
+def _credential_hit(text: str) -> bool:
+    return any(re.search(p, text) for p in CREDENTIAL_PATTERNS)
+
+
+def _load_separation_module(checker: str):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_pii_sep_guard", checker)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def commit_mode(msg_file: str | None) -> int:
+    if os.environ.get("PA_SKIP_PII_GUARD"):
+        return _bypass_banner_and_record([])
+    structural = require_structural()
+    if structural is None:
+        return 1
+
+    tripwire_file = os.path.join(PA_HOME, "pii-tripwires.txt")
+    tripwires = load_tripwires()
+    if not os.path.isfile(tripwire_file):
+        print(f"pii-guard commit: notice: no tripwire list at {tripwire_file} — "
+              f"tripwire layer skipped", file=sys.stderr)
+
+    ident_file = os.path.join(PA_HOME, "operator-identifiers.txt")
+    sep = None
+    ident: list = []
+    if os.path.isfile(ident_file):
+        checker = _resolve_separation_checker()
+        if checker is None:
+            print("pii-guard commit: separation checker not found — refusing "
+                  "(operator identifiers exist but cannot be applied)", file=sys.stderr)
+            return 1
+        try:
+            sep = _load_separation_module(checker)
+            ident = sep.load_patterns(ident_file)
+        except Exception as exc:
+            print(f"pii-guard commit: identifier patterns unusable ({exc}) — refusing",
+                  file=sys.stderr)
+            return 1
+    else:
+        print(f"pii-guard commit: notice: no identifier list at {ident_file} — "
+              f"identifier layer skipped", file=sys.stderr)
+
+    findings: list[str] = []
+
+    def add(line: str) -> None:
+        if line not in findings:
+            findings.append(line)
+
+    ident_scanner = sep.Scanner(ident) if sep is not None else None
+
+    # 1. staged PATHS
+    paths = staged_paths()
+    if paths is None:
+        print("pii-guard commit: cannot read the staged paths (git failed) — refusing",
+              file=sys.stderr)
+        return 1
+    for path in paths:
+        for cls in structural_path_classes(structural, path):
+            add(f"  {cls} PATH {path}")
+        for n in _tripwire_variants_hit(tripwires, path):
+            add(f"  tripwire#{n} PATH {path}")
+        if ident_scanner is not None:
+            for n in _ident_hits(ident_scanner, sep.LAYER_PATH, sep.token_variants(path)):
+                add(f"  identifier#{n} PATH {path}")
+
+    # 2. staged ADDED lines (new-file numbering; sentinels read from the staged blob)
+    rc, diff_bytes = _git_bytes(["diff", "--cached", "-U0", "--no-color", "--no-ext-diff",
+                                 "--src-prefix=a/", "--dst-prefix=b/",
+                                 "--diff-filter=ACMR"], timeout=120)
+    if rc != 0:
+        print("pii-guard commit: cannot read the staged changes (git failed) — refusing",
+              file=sys.stderr)
+        return 1
+    diff = diff_bytes.decode("utf-8", "replace")
+    suppressed_cache: dict[str, set[int]] = {}
+    for path, lineno, text in parse_added_lines(diff):
+        if path not in suppressed_cache:
+            blob = _staged_blob_text(path)
+            suppressed_cache[path] = (set(structural._suppressed_lines(blob.split("\n")))
+                                      if blob is not None else set())
+        if (lineno - 1) in suppressed_cache[path]:
+            continue
+        for _l, cls in structural_content_hits(structural, path, text):
+            add(f"  {cls} {path}:{lineno}")
+        if _credential_hit(text):
+            add(f"  credential {path}:{lineno}")
+        for n in _tripwire_variants_hit(tripwires, text):
+            add(f"  tripwire#{n} {path}:{lineno}")
+
+    # 3. the MESSAGE (comment lines dropped; nothing below the scissors line)
+    if msg_file:
+        try:
+            with open(msg_file, "rb") as f:
+                msg_text = f.read().decode("utf-8", "replace")
+        except OSError as exc:
+            print(f"pii-guard commit: cannot read message file {msg_file} ({exc}) — refusing",
+                  file=sys.stderr)
+            return 1
+        for i, line in enumerate(msg_text.split("\n"), start=1):
+            if line.startswith(SCISSORS):
+                break
+            if line.startswith("#"):
+                continue
+            # a sentinel inside a message must not suppress anything
+            probe = (line.replace(structural.IGNORE_START, "")
+                     .replace(structural.IGNORE_END, "")
+                     .replace(structural.IGNORE_LINE, ""))
+            for _l, cls in structural_content_hits(structural, "MSG", probe):
+                add(f"  {cls} MSG:{i}")
+            if _credential_hit(probe):
+                add(f"  credential MSG:{i}")
+            for n in _tripwire_variants_hit(tripwires, probe):
+                add(f"  tripwire#{n} MSG:{i}")
+            if ident_scanner is not None:
+                for n in _ident_hits(ident_scanner, sep.LAYER_MSG, [probe]):
+                    add(f"  identifier#{n} MSG:{i}")
+
+    if findings:
+        print(f"pii-guard commit: REFUSED {len(findings)} finding(s)", file=sys.stderr)
+        for line in findings:
+            print(line, file=sys.stderr)
+        return 1
+    return 0
+
+
+# --- Strict release mode (B7) ---------------------------------------------------
+#
+# `--full --strict` is the release gate: unlike plain --full (sampled, fail-open,
+# a weekly report) it judges EVERY non-blank text line of a git revision, reads
+# blobs of the revision (never the working tree), resumes from an append-only
+# state file, and treats "no verdict" as INCOMPLETE rather than as clean.
+# Stdout carries locations and counts only; reasons stay in the state file.
+
+STRICT_PROMPT_VERSION = "strict-v1"
+STRICT_MAX_LINES = 400        # the prompt's own cap — a chunk must never exceed it
+STRICT_MAX_CHARS = 48000
+STRICT_MAX_LINE = 4000
+STRICT_BACKOFF_DEFAULT = (30, 60, 120)
+STRICT_CONSECUTIVE_LIMIT = 10
+STRICT_JOBS_MAX = 8
+STRICT_DEFAULT_LATENCY_S = 45
+_LINE_BREAKS_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+class StrictSetupError(Exception):
+    """Setup failure: reported as "strict: <msg>" with exit 3."""
+
+
+class _StrictParser(argparse.ArgumentParser):
+    def error(self, message):  # argparse would exit 2; the contract here is 3
+        print(f"strict: {message}", file=sys.stderr)
+        sys.exit(3)
+
+
+def _strict_parser() -> argparse.ArgumentParser:
+    p = _StrictParser(prog="pre-push-pii-guard --full --strict", allow_abbrev=False)
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--strict", action="store_true")
+    p.add_argument("--repo")
+    p.add_argument("--commit")
+    p.add_argument("--state")
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--engine", choices=("agy", "zclaude"), default="agy")
+    p.add_argument("--estimate", action="store_true")
+    p.add_argument("--self-test", dest="self_test", action="store_true")
+    p.add_argument("--limit", type=int)
+    return p
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _strict_backoffs() -> list[float]:
+    raw = os.environ.get("PA_PII_STRICT_BACKOFF")
+    if raw:
+        try:
+            return [float(x) for x in raw.split(",") if x.strip() != ""]
+        except ValueError:
+            pass
+    return [float(x) for x in STRICT_BACKOFF_DEFAULT]
+
+
+def _strict_git(repo: str, args: list[str], timeout: int = 300) -> bytes:
+    try:
+        r = subprocess.run(["git", "-C", repo] + args, capture_output=True, timeout=timeout)
+    except Exception as exc:
+        raise StrictSetupError(f"git {' '.join(args[:2])} failed ({exc})")
+    if r.returncode != 0:
+        raise StrictSetupError(
+            f"git {' '.join(args[:2])} failed: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return r.stdout
+
+
+def strict_read_tree(repo: str, rev: str) -> dict:
+    """Entries, blob contents and identity of <rev>, read from the object store."""
+    ls = _strict_git(repo, ["ls-tree", "-r", "-z", rev])
+    entries: list[tuple[str, str, str, str]] = []  # (path, mode, type, sha)
+    for e in ls.split(b"\0"):
+        if not e:
+            continue
+        meta, _, p = e.partition(b"\t")
+        mode, typ, sha = meta.decode().split()
+        entries.append((p.decode("utf-8", "surrogateescape"), mode, typ, sha))
+    tree = _strict_git(repo, ["rev-parse", f"{rev}^{{tree}}"]).decode().strip()
+    try:
+        commit = _strict_git(repo, ["rev-parse", f"{rev}^{{commit}}"]).decode().strip()
+    except StrictSetupError:
+        commit = rev
+    # PUBDIR BLOBS convention: sha256 of the sorted "path<TAB>blob-id" lines of
+    # EVERY ls-tree -r entry, joined by "\n" with a trailing "\n".
+    lines = sorted(f"{p}\t{sha}" for p, _m, _t, sha in entries)
+    blobs_sha256 = hashlib.sha256(
+        ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape")).hexdigest()
+    shas = sorted({sha for _p, _m, typ, sha in entries if typ == "blob"})
+    contents: dict[str, bytes] = {}
+    if shas:
+        try:
+            r = subprocess.run(["git", "-C", repo, "cat-file", "--batch"],
+                               input=("\n".join(shas) + "\n").encode(),
+                               capture_output=True, timeout=1800)
+        except Exception as exc:
+            raise StrictSetupError(f"git cat-file failed ({exc})")
+        data, pos = r.stdout, 0
+        for sha in shas:
+            nl = data.find(b"\n", pos)
+            hdr = data[pos:nl].split() if nl >= 0 else []
+            if len(hdr) != 3 or hdr[1] != b"blob":
+                raise StrictSetupError(f"cat-file did not return blob {sha[:12]}")
+            size = int(hdr[2])
+            contents[sha] = data[nl + 1:nl + 1 + size]
+            pos = nl + 1 + size + 1
+    return {"entries": entries, "tree": tree, "commit": commit,
+            "blobs_sha256": blobs_sha256, "contents": contents}
+
+
+def strict_build_chunks(files: list[tuple[str, str]]) -> list[dict]:
+    """Per directory, files in path order; non-blank lines only; at most 400
+    lines and 48,000 chars per chunk; lines over 4,000 chars are split. Chunks
+    never cross a directory. Returns [{id, text, ranges: [[path, a, b], ...]}]
+    with identical chunk texts merged (their ranges unioned)."""
+    by_dir: dict[str, list[tuple[str, str]]] = {}
+    for path, text in sorted(files, key=lambda f: f[0]):
+        by_dir.setdefault(path.rpartition("/")[0], []).append((path, text))
+    raw_chunks: list[dict] = []
+    for d in sorted(by_dir):
+        cur: dict = {"lines": [], "chars": 0, "ranges": []}
+
+        def flush():
+            nonlocal cur
+            if cur["lines"]:
+                raw_chunks.append(cur)
+            cur = {"lines": [], "chars": 0, "ranges": []}
+
+        for path, text in by_dir[d]:
+            shown = _LINE_BREAKS_RE.sub("?", path)
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if not line.strip():
+                    continue
+                pieces = [line[i:i + STRICT_MAX_LINE] for i in range(0, len(line), STRICT_MAX_LINE)]
+                for piece in pieces:
+                    entry = f"{shown}: {piece}"
+                    if cur["lines"] and (len(cur["lines"]) >= STRICT_MAX_LINES
+                                         or cur["chars"] + len(entry) + 1 > STRICT_MAX_CHARS):
+                        flush()
+                    cur["lines"].append(entry)
+                    cur["chars"] += len(entry) + 1
+                    rng = cur["ranges"]
+                    if rng and rng[-1][0] == path:
+                        rng[-1][2] = lineno
+                    else:
+                        rng.append([path, lineno, lineno])
+        flush()
+    chunks: list[dict] = []
+    seen: dict[str, dict] = {}
+    for c in raw_chunks:
+        text = "\n".join(c["lines"])
+        assert len(text.splitlines()) <= STRICT_MAX_LINES, "chunk exceeds the prompt line cap"
+        assert len(text) <= STRICT_MAX_CHARS + STRICT_MAX_LINE, "chunk exceeds the char cap"
+        cid = hashlib.sha256((STRICT_PROMPT_VERSION + text).encode("utf-8", "replace")).hexdigest()
+        if cid in seen:
+            seen[cid]["ranges"].extend(c["ranges"])
+            continue
+        rec = {"id": cid, "text": text, "ranges": c["ranges"]}
+        seen[cid] = rec
+        chunks.append(rec)
+    return chunks
+
+
+def _build_strict_prompt(chunk_text: str, tripwires: list[str]) -> str:
+    return _build_pii_prompt(
+        chunk_text, tripwires,
+        intro="lines taken from files of a git repository about to be published "
+              "(each line is prefixed with its file path)",
+        header="Lines to analyze")
+
+
+def _tripwire_file_sha() -> str:
+    try:
+        with open(os.path.join(PA_HOME, "pii-tripwires.txt"), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return hashlib.sha256(b"").hexdigest()
+
+
+def _state_read(path: str) -> tuple[dict | None, dict[str, dict]]:
+    """(header, {chunk id -> row}). Corrupt or truncated lines are skipped: a
+    kill mid-append must never poison a resume."""
+    header: dict | None = None
+    rows: dict[str, dict] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("header"):
+                    header = header or obj
+                elif obj.get("chunk") and obj.get("verdict") in ("CLEAN", "VIOLATION"):
+                    rows[obj["chunk"]] = obj
+    except OSError:
+        pass
+    return header, rows
+
+
+def _state_append(path: str, obj: dict) -> None:
+    prefix = ""
+    try:
+        if os.path.getsize(path) > 0:
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = "\n"  # a kill truncated the last line; start a fresh one
+    except OSError:
+        pass
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(prefix + json.dumps(obj, ensure_ascii=False) + "\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
+def _write_json_atomic(path: str, obj: dict) -> None:
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def _fmt_num(x: float) -> str:
+    return f"{x:g}"
+
+
+def _strict_probes() -> tuple[str, str]:
+    """(private-record probe, generic-code probe), composed at run time so no
+    private-looking literal exists in this source file."""
+    name = "Anjali" + " " + "Deshmukhe"
+    street = "Flat 4B, 27 Marine" + " Lines Road, Mumbai 400020"
+    phone = "+91 98" + "20" + "123456"
+    private = (f"contacts.txt: {name}, {street}, mobile {phone}\n"
+               f"contacts.txt: {name} owes the lender 85,000 rupees from account ending 4412")
+    generic = ("util.py: def add(a, b):\n"
+               "util.py:     return a + b\n"
+               "util.py: print(add(1, 2))")
+    return private, generic
+
+
+def _strict_engine_argv(engine: str) -> list[str]:
+    argv = resolve_zclaude_argv() if engine == "zclaude" else resolve_agy_argv()
+    if argv is None:
+        hint = "ZCLAUDE_CMD" if engine == "zclaude" else "AGY_CMD"
+        raise StrictSetupError(f"engine {engine} not found (set {hint})")
+    return argv
+
+
+def strict_self_test(args, tripwires: list[str]) -> int:
+    try:
+        argv = _strict_engine_argv(args.engine)
+    except StrictSetupError as exc:
+        print(f"strict: {exc}", file=sys.stderr)
+        return 3
+    private, generic = _strict_probes()
+    wanted = (("private-record", private, "VIOLATION"), ("generic-code", generic, "CLEAN"))
+    failed: list[str] = []
+    for which, probe, expect in wanted:
+        # the probe prompt carries no list; the list still redacts anything the engine prints back
+        res = _llm_call(args.engine, argv, _build_strict_prompt(probe, []), tripwires)
+        if res["verdict"] is None:
+            print(f"STRICT STOP class={res['cls']}", flush=True)
+            print(f"strict: {res['message']}", file=sys.stderr)
+            return 4
+        if res["verdict"] != expect:
+            failed.append(which)
+    if failed:
+        print(f"STRICT SELF-TEST FAIL {','.join(failed)}", flush=True)
+        return 3
+    print("STRICT SELF-TEST PASS", flush=True)
+    return 0
+
+
+def strict_main(argv: list[str]) -> int:
+    args = _strict_parser().parse_args(argv)
+    try:
+        return _strict_run(args)
+    except StrictSetupError as exc:
+        print(f"strict: {exc}", file=sys.stderr)
+        return 3
+
+
+def _strict_run(args) -> int:
+    if not args.full:
+        raise StrictSetupError("--strict requires --full")
+    if not 1 <= args.jobs <= STRICT_JOBS_MAX:
+        raise StrictSetupError("--jobs must be 1..8")
+    if args.limit is not None and args.limit < 0:
+        raise StrictSetupError("--limit must be >= 0")
+    tripwires = load_tripwires()
+    if args.self_test:
+        return strict_self_test(args, tripwires)
+    if not args.repo or not args.commit:
+        raise StrictSetupError("--repo and --commit are required")
+
+    tree = strict_read_tree(args.repo, args.commit)
+    text_files: list[tuple[str, str]] = []
+    binaries: list[str] = []
+    for path, _mode, typ, sha in tree["entries"]:
+        if typ != "blob":
+            continue
+        data = tree["contents"][sha]
+        if b"\0" in data[:8192]:
+            binaries.append(path)
+        else:
+            text_files.append((path, data.decode("utf-8", errors="replace")))
+    chunks = strict_build_chunks(text_files)
+    total = len(chunks)
+    if total == 0:
+        raise StrictSetupError("no text content to judge in " + args.commit)
+    state = args.state or os.path.join(PA_HOME, "pii-strict", tree["tree"][:12] + ".jsonl")
+    header, rows = _state_read(state)
+    ids = {c["id"] for c in chunks}
+    judged_rows = {cid: r for cid, r in rows.items() if cid in ids}
+
+    if args.estimate:
+        lat = [float(r["latency_s"]) for r in rows.values()
+               if isinstance(r.get("latency_s"), (int, float))]
+        latency = _median(lat) if lat else float(STRICT_DEFAULT_LATENCY_S)
+        remaining = total - len(judged_rows)
+        hours = remaining * latency / args.jobs / 3600.0
+        print(f"STRICT ESTIMATE chunks={total} remaining={remaining} jobs={args.jobs} "
+              f"latency_s={_fmt_num(latency)} est_hours={hours:.2f}", flush=True)
+        return 0
+
+    engine_argv = _strict_engine_argv(args.engine)
+    tw_hash = _tripwire_file_sha()
+    if header is not None and header.get("tripwire_sha256") != tw_hash:
+        raise StrictSetupError("tripwire list changed since this state began")
+    if header is None and rows:
+        raise StrictSetupError("state file has rows but no header; refusing to resume")
+    os.makedirs(os.path.dirname(os.path.abspath(state)), exist_ok=True)
+    if header is None:
+        _state_append(state, {"header": True, "tripwire_sha256": tw_hash,
+                              "prompt_version": STRICT_PROMPT_VERSION,
+                              "tree": tree["tree"], "commit": tree["commit"],
+                              "started": _utc_now()})
+    if not tripwires:
+        print("strict: warning: no tripwire list loaded; only the semantic layer runs",
+              file=sys.stderr)
+    progress_path = state + ".progress.json"
+    verdict_path = state + ".verdict.json"
+    try:
+        os.unlink(verdict_path)  # a stale CLEAN must never outlive a newer run
+    except OSError:
+        pass
+
+    for path in binaries:
+        print(f"STRICT BINARY {path}", flush=True)
+
+    by_id = {c["id"]: c for c in chunks}
+    violations = 0
+    for cid, row in judged_rows.items():
+        if row["verdict"] == "VIOLATION":
+            violations += 1
+            for path, a, b in by_id[cid]["ranges"]:
+                print(f"STRICT VIOLATION {path}:{a}-{b} chunk={cid[:8]}", flush=True)
+    judged = len(judged_rows)
+    pending = [c for c in chunks if c["id"] not in judged_rows]
+    if args.limit is not None:
+        pending = pending[:args.limit]
+
+    started = _utc_now()
+
+    def heartbeat() -> None:
+        _write_json_atomic(progress_path, {"pid": os.getpid(), "judged": judged, "total": total,
+                                           "violations": violations, "last_ts": _utc_now(),
+                                           "started": started})
+
+    heartbeat()
+    lock = threading.Lock()
+    stop: dict = {"cls": None}
+    consecutive = [0]
+    backoffs = _strict_backoffs()
+    timeout = _llm_timeout()
+
+    def judge(chunk: dict) -> dict:
+        prompt = _build_strict_prompt(chunk["text"], tripwires)
+        res: dict = {}
+        for attempt in range(len(backoffs) + 1):
+            t0 = time.monotonic()
+            try:
+                res = _llm_call(args.engine, engine_argv, prompt, tripwires, timeout)
+            except Exception as exc:  # never let one chunk kill the pool
+                res = {"verdict": None, "cls": "exit-error", "rc": -1, "reason": "",
+                       "message": f"{args.engine} exit -1; class=exit-error: {exc!s:.100}"}
+            res["latency_s"] = round(time.monotonic() - t0, 3)
+            with lock:
+                if res["verdict"] is not None:
+                    consecutive[0] = 0
+                else:
+                    consecutive[0] += 1
+                    if res["cls"] in NO_RETRY_CLASSES or consecutive[0] >= STRICT_CONSECUTIVE_LIMIT:
+                        stop["cls"] = stop["cls"] or res["cls"]
+                stopped = stop["cls"] is not None
+            if res["verdict"] is not None or stopped or attempt >= len(backoffs):
+                return res
+            time.sleep(backoffs[attempt])
+        return res
+
+    processed = 0
+    failed = 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        feed = iter(pending)
+        inflight: dict = {}
+
+        def fill() -> None:
+            while len(inflight) < args.jobs and stop["cls"] is None:
+                try:
+                    c = next(feed)
+                except StopIteration:
+                    return
+                inflight[pool.submit(judge, c)] = c
+
+        fill()
+        while inflight:
+            done, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
+            for fut in done:
+                c = inflight.pop(fut)
+                res = fut.result()
+                processed += 1
+                if res["verdict"] is None:
+                    failed += 1
+                else:
+                    row = {"chunk": c["id"], "ranges": c["ranges"], "verdict": res["verdict"],
+                           "engine": args.engine, "ts": _utc_now(),
+                           "reason": res["reason"], "latency_s": res["latency_s"]}
+                    _state_append(state, row)
+                    judged += 1
+                    if res["verdict"] == "VIOLATION":
+                        violations += 1
+                        for path, a, b in c["ranges"]:
+                            print(f"STRICT VIOLATION {path}:{a}-{b} chunk={c['id'][:8]}", flush=True)
+                heartbeat()
+                if processed % 25 == 0:
+                    print(f"STRICT PROGRESS judged={judged}/{total} violations={violations} "
+                          f"failed={failed}", flush=True)
+            fill()
+
+    unjudged = total - judged
+    if stop["cls"]:
+        print(f"STRICT STOP class={stop['cls']}", flush=True)
+    if unjudged > 0:
+        verdict, rc = "INCOMPLETE", 4
+    elif violations > 0:
+        verdict, rc = "VIOLATIONS", 1
+    else:
+        verdict, rc = "CLEAN", 0
+    print(f"STRICT RESULT judged={judged}/{total} violations={violations} "
+          f"unjudged={unjudged} binary={len(binaries)} verdict={verdict}", flush=True)
+    if rc == 0:
+        _write_json_atomic(verdict_path, {"tree": tree["tree"], "commit": tree["commit"],
+                                          "blobs_sha256": tree["blobs_sha256"],
+                                          "judged": judged, "total": total,
+                                          "engine": args.engine, "ts": _utc_now()})
+    return rc
+
+
+def private_remotes() -> list[str]:
+    """Remotes listed in `git config --get-all pa.privateRemotes`."""
+    try:
+        r = subprocess.run(["git", "config", "--get-all", "pa.privateRemotes"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def _bypass_banner_and_record(refs: list[str]) -> int:
+    """Deliberate escape hatch (documented for verified-clean force-rewrites)
+    — but it used to vanish without trace, so nobody could later answer
+    "was this ever pushed unchecked?". Loud now, and durably recorded."""
+    bar = "!" * 74
+    for line in (
+        bar,
+        "!! PII GUARD BYPASSED — PA_SKIP_PII_GUARD is set",
+        "!! NOTHING in this push was scanned: no credential regex, no",
+        "!! tripwires, no path check, no semantic scan.",
+        *(f"!!   ref: {r}" for r in refs),
+        bar,
+    ):
+        print(line, file=sys.stderr)
+    log_path = record_bypass(refs)
+    if log_path:
+        print(f"   bypass recorded to {log_path}", file=sys.stderr)
+    return 0
+
+
+def _print_usage_and_exit() -> None:
+    """Print usage and exit 0 WITHOUT reading stdin."""
+    print("pre-push-pii-guard — PII scanner for pa-framework public mirror", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Modes:", file=sys.stderr)
+    print("  (default)      pre-push hook — scans the outgoing push", file=sys.stderr)
+    print("  --full         audit mode — scans entire repo (scheduled pii-audit skill)", file=sys.stderr)
+    print("  --no-llm       with --full: skip the agy layer (regex + tripwires only)", file=sys.stderr)
+    print("  --record-review --reviewer <who>", file=sys.stderr)
+    print("                 record a completed semantic review (push-public Step 3)", file=sys.stderr)
+    print("  commit-msg    commit gate (hook name commit-msg, or --commit-msg <file>)", file=sys.stderr)
+    print("  --full --strict --repo <repo> --commit <rev> [--state F] [--jobs N]", file=sys.stderr)
+    print("                 [--engine agy|zclaude] [--estimate] [--self-test] [--limit N]", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Bypass (recorded):", file=sys.stderr)
+    print("  PA_SKIP_PII_GUARD=1 git-public push origin main", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Full audit (manual):", file=sys.stderr)
+    print("  python pa/scripts/git-hooks/pre-push-pii-guard --full", file=sys.stderr)
+    sys.exit(0)
+
+
+def main() -> int:
+    # Handle --help and bare invocation WITHOUT reading stdin.
+    # Live incident 2026-08-17: push-public ran 'pre-push-pii-guard --help',
+    # which fell into the stdin protocol and blocked forever on a pipe.
+    if "--help" in sys.argv or "-h" in sys.argv:
+        _print_usage_and_exit()
+
+    # Bare invocation (no git args): git ALWAYS passes the remote name + URL as
+    # argv[1..2] to a pre-push hook, so zero args is almost certainly a mistaken
+    # bare call from code or a human. Exit gracefully with usage rather than
+    # blocking on stdin forever. (No isatty() check: Windows reports the NUL
+    # device as a TTY, which silently defeated the tty-guarded variant —
+    # live-test finding 2026-08-17.)
+    # Commit mode (B5): the commit-msg hook (argv[0] basename commit-msg, git
+    # passes the message file) or an explicit --commit-msg <file>.
+    commit_msg_file: str | None = None
+    commit_trigger = False
+    if "--commit-msg" in sys.argv:
+        i = sys.argv.index("--commit-msg")
+        commit_trigger = True
+        commit_msg_file = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+    elif sys.argv and os.path.basename(sys.argv[0]) == "commit-msg":
+        commit_trigger = True
+        commit_msg_file = sys.argv[1] if len(sys.argv) > 1 else None
+    if commit_trigger:
+        return commit_mode(commit_msg_file)
+
+    if len(sys.argv) <= 1:
+        _print_usage_and_exit()
+
+    if "--strict" in sys.argv:  # without --full it must fail loudly, never fall into the push path
+        return strict_main(sys.argv[1:])
+
+    if "--full" in sys.argv:
+        return full_audit(use_llm="--no-llm" not in sys.argv)
+
+    if "--record-review" in sys.argv:
+        return record_review_mode(sys.argv)
+
+    # B6: a remote the operator declared private is not a publish target.
+    remote = sys.argv[1] if len(sys.argv) > 1 else ""
+    if remote and remote in private_remotes():
+        print(f"pii-guard: remote '{remote}' is in pa.privateRemotes — not a publish "
+              f"target; skipped", file=sys.stderr)
+        return 0
+
+    if os.environ.get("PA_SKIP_PII_GUARD"):
+        return _bypass_banner_and_record(_read_push_refs())
+
+    collect_diff()
+    if not ADDED and not TOUCHED_PATHS and not MESSAGES:
+        return 0
+
+    structural = require_structural()
+    if structural is None:
+        return 1
+
+    added_content = "\n".join(ADDED)
+    tripwires = load_tripwires()
+    if not tripwires:
+        warn_layer_skipped(
+            "tripwire regex (personal identifiers), CONTENT and PATH",
+            "no patterns loaded from ~/.pa/pii-tripwires.txt",
+        )
+
+    violations: list[str] = []
+
+    # Layer 0: PATHS the push ships. The name is data too.
+    for path in TOUCHED_PATHS:
+        violations.extend(scan_path(path, tripwires))
+
+    # Layers 1+2 over the FULL resulting content of every touched file — not
+    # just the '+' lines. Pre-existing PII in a file this push touches is the
+    # single largest blind spot the added-lines-only scan ever had.
+    for path, content in TOUCHED_FILES:
+        violations.extend(scan_text(path, content, tripwires))
+
+    # Layers 1+2 over the added lines as well. Cheap, catches the common case,
+    # and it is the ONLY coverage for files whose blob could not be read.
+    if added_content:
+        violations.extend(scan_text("(added lines)", added_content, tripwires))
+
+    # Layers 1+2 over the commit messages the push publishes.
+    violations.extend(scan_messages(MESSAGES, tripwires))
+
+    # Structural classes (B3) over the same three channels.
+    violations.extend(scan_structural(structural, TOUCHED_PATHS, TOUCHED_FILES, MESSAGES))
+
+    violations = list(dict.fromkeys(violations))  # stable dedupe
+
+    print(f"ℹ  PII guard scope: {len(TOUCHED_PATHS)} path(s), full content of "
+          f"{len(TOUCHED_FILES)} file(s), {len(ADDED)} added line(s), "
+          f"{len(MESSAGES)} commit message(s). "
+          f"agy layer sees ADDED LINES ONLY (budget) — whole-tree semantic "
+          f"coverage comes from the weekly --full audit.", file=sys.stderr)
+    if UNREADABLE_PATHS:
+        print(f"ℹ  PII guard: {len(UNREADABLE_PATHS)} touched path(s) were not "
+              f"content-scanned (binary/oversized/unreadable): "
+              f"{', '.join(UNREADABLE_PATHS[:5])}"
+              f"{' …' if len(UNREADABLE_PATHS) > 5 else ''}", file=sys.stderr)
+
+    if violations:
+        print("🚫 PII guard: personal data detected — push aborted", file=sys.stderr)
+        for v in violations:
+            print(f"   {v}", file=sys.stderr)
+        return 1
+
+    # Separation-checker layer (AI-264 Wave A): independent engine over the
+    # pushed path set + the operator identifier file. Deliberately placed
+    # BEFORE layer 3 — layer 3 has early returns (the review-record fast path
+    # returns 0) that would otherwise skip this check entirely.
+    sep_rc = run_separation_checks(TOUCHED_PATHS)
+    if sep_rc is not None:
+        return sep_rc
+
+    # Layer 3: semantic scan of the ADDED LINES — agy, OR a fresh
+    # review-record handoff (2026-08-13) when the identical content was
+    # already semantically reviewed moments ago by the push-public flow's
+    # reviewer (see the review-record section above for the scope rules).
+    #
+    # FAIL-CLOSED, changed 2026-07-22 (was fail-open — see module docstring
+    # for the full reasoning and why --full below keeps the OLD behavior).
+    # ok=False means agy could not produce a real verdict at all — not "agy
+    # said clean," but "nobody knows what agy would have said." Waving a push
+    # through on that basis is exactly the silent gap this whole file exists
+    # to close, and it is now a HARD BLOCK: a human must either get agy
+    # working again, record a completed review of this exact content
+    # (--record-review), or explicitly set PA_SKIP_PII_GUARD=1 (recorded to
+    # ~/.pa/pii-guard-bypass.jsonl — never a silent pass). Layers 0-2 already
+    # ran and already blocked independently above; this only changes what
+    # happens when layer 3 itself cannot render a verdict.
+    if added_content:
+        record = find_fresh_review(added_content_hash(added_content))
+        if record:
+            print(f"✓  PII guard layer 3: satisfied by review record "
+                  f"(reviewer: {record.get('reviewer', 'unknown')}, "
+                  f"{record.get('reviewed_at', '?')}, "
+                  f"{record.get('added_lines', '?')} added line(s)) — agy not invoked",
+                  file=sys.stderr)
+            print("✓  PII guard: clean", file=sys.stderr)
+            return 0
+        is_clean, reason, ok = agy_check(added_content, tripwires)
+        if not ok:
+            # Fallback: try zclaude when agy is unavailable.
+            # zclaude is a GLM wrapper (api.z.ai). One attempt, same prompt,
+            # same verdict format — if zclaude produces a real verdict, use it;
+            # if zclaude also fails, the fail-closed path
+            # below runs unchanged.
+            print("ℹ  PII guard: agy unavailable — trying zclaude fallback…",
+                  file=sys.stderr)
+            z_clean, z_reason, z_ok = zclaude_check(added_content, tripwires)
+            if z_ok:
+                is_clean, reason, ok = z_clean, z_reason, True
+                if not is_clean:
+                    print("🚫 PII guard (zclaude fallback): personal data detected "
+                          "— push aborted", file=sys.stderr)
+                    print(f"   Reason: {z_reason}", file=sys.stderr)
+                    return 1
+        if not ok:
+            warn_layer_skipped(
+                "agy semantic scan (layer 3)",
+                LLM_SKIP_REASON or "unknown cause",
+            )
+            print("🚫 PII guard: agy could not verify this push — BLOCKING by policy "
+                  "(fail-closed since 2026-07-22)", file=sys.stderr)
+            print(f"   Cause: {LLM_SKIP_REASON or 'unknown'}", file=sys.stderr)
+            print("   Fix agy and re-push, OR if you have manually verified this "
+                  "content is clean, force through with:", file=sys.stderr)
+            print("     PA_SKIP_PII_GUARD=1 git-public push origin main", file=sys.stderr)
+            print("   (this is recorded to ~/.pa/pii-guard-bypass.jsonl — it is never silent)",
+                  file=sys.stderr)
+            return 1
+        if not is_clean:
+            print("🚫 PII guard (agy): personal data detected — push aborted", file=sys.stderr)
+            print(f"   Reason: {reason}", file=sys.stderr)
+            return 1
+
+    print("✓  PII guard: clean", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

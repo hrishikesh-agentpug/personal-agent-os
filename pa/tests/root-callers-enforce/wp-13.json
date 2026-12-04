@@ -1,0 +1,10 @@
+[
+  "pa/src/lib/git-guard.ts",
+  "pa/src/lib/rollback-exec.ts",
+  "pa/src/lib/self-improver-decisions.ts",
+  "pa/src/lib/worker-edit-audit.ts",
+  "pa/src/lib/orphan-watch.ts",
+  "pa/src/lib/maintenance/jobs/end-of-day-commit.ts",
+  "pa/src/lib/maintenance/jobs/push-flow-resume.ts",
+  "pa/src/lib/maintenance/jobs/clobber-sentinel.ts"
+]

@@ -1,0 +1,239 @@
+import { randomBytes } from 'crypto';
+import { mkdir, readFile, stat, unlink, writeFile } from 'fs/promises';
+import { basename, dirname, join } from 'path';
+import lockfile from 'proper-lockfile';
+import { safeLockOptions } from '../safe-lock.js';
+import { paHome } from '../../paths.js';
+import { renameWithRetry } from '../atomic-write.js';
+import { withBoundedQueue } from '../stall.js';
+import type { IdleRunGate } from '../idle-gate.js';
+import type { JobOutcome, SkipReason } from './types.js';
+
+export { renameWithRetry } from '../atomic-write.js';
+
+export interface MaintenanceJobState {
+  /** ISO. First time this job was ever recorded — lets the too-long page fire
+   *  for a job that has never successfully run. */
+  firstSeenAt: string;
+  lastRunAt?: string;          // ISO — last successful `ran` outcome
+  /** ISO — last time the runner ATTEMPTED this job (success or failure). Unlike
+   *  lastRunAt (successes only) this advances on every attempt, so the failure
+   *  backoff ladder has a clock (2026-08-23, the alerts-wave spec).
+   *  Missing on pre-existing ledger entries = treat as null. */
+  lastAttemptAt?: string;
+  lastOutcome?: JobOutcome;
+  lastTouched?: number;
+  /** The destructive job's own result.detail from its last successful run
+   *  (backlog P3, 2026-10-16): a zero-touch no-op ("examined 64, deleted 0")
+   *  must be distinguishable from a silent failure — persisted for DESTRUCTIVE
+   *  jobs only, on every successful run (a run without detail clears it, so it
+   *  can never go stale). `pa maintenance status` readers see the last run's
+   *  examined/deleted/kept counts without scraping app.log.jsonl. */
+  lastDetail?: Record<string, unknown>;
+  lastError?: string;
+  lastSkipAt?: string;         // ISO
+  lastSkipReason?: SkipReason;
+  /** Last skip reason actually emitted to app.log.jsonl — drives log-on-change. */
+  lastLoggedSkipReason?: SkipReason;
+  consecutiveFailures: number;
+  /** Consecutive SUPPRESSING skips (disabled/degraded/in-flight). 'not-due'
+   *  skips do NOT increment it — a job that isn't due isn't being suppressed. */
+  consecutiveSkips: number;
+  /** Watchdog state: true if a worker is currently executing this job. */
+  inFlight?: boolean;
+  /** ISO timestamp when the job entered in-flight state. */
+  inFlightSince?: string | null;
+  /** ISO — first operator-active skip since the job last ran (idle gate); a run clears it. */
+  idleDeferredSince?: string;
+  /** Gate that released the last successful run of an idle-gated job. */
+  lastRunGate?: IdleRunGate;
+}
+
+export interface MaintenanceLedger {
+  version: 1;
+  jobs: Record<string, MaintenanceJobState>;
+}
+
+const LEDGER_VERSION = 1 as const;
+
+export function maintenanceStatePath(): string {
+  return join(paHome(), 'maintenance-state.json');
+}
+
+function emptyLedger(): MaintenanceLedger {
+  return { version: LEDGER_VERSION, jobs: {} };
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ensures the target file is created so proper-lockfile has something to lock
+ * on. Mirrors archive-files.ts's ensureFile pattern.
+ */
+async function ensureFile(path: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  if (!(await pathExists(path))) {
+    await writeFile(path, JSON.stringify(emptyLedger()), { flag: 'wx' }).catch((err: any) => {
+      if (err.code !== 'EEXIST') throw err;
+    });
+  }
+}
+
+/** Missing / corrupt / wrong-version file yields a fresh empty ledger. Never throws. */
+export async function readLedger(): Promise<MaintenanceLedger> {
+  const path = maintenanceStatePath();
+  try {
+    const raw = await readFile(path, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.version === LEDGER_VERSION && parsed.jobs && typeof parsed.jobs === 'object') {
+      return parsed as MaintenanceLedger;
+    }
+    return emptyLedger();
+  } catch {
+    return emptyLedger();
+  }
+}
+
+async function writeLedgerAtomic(path: string, ledger: MaintenanceLedger): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const tmpPath = `${path}.${process.pid.toString(36)}-${randomBytes(3).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmpPath, JSON.stringify(ledger, null, 2), 'utf8');
+    // AI-150: Windows EPERM retry — pa catchup (1-min cadence) and bot both write
+    // this ledger concurrently; rename fails when the target is open elsewhere.
+    await renameWithRetry(tmpPath, path);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * In-process serializer key for one ledger file (lib/stall.ts). Two
+ * updateJobState calls in one process would otherwise collide on
+ * proper-lockfile with ELOCKED. Bounded since 2026-09-16: a hung write detaches
+ * its successors after PA_STORE_WAIT_MAX_MS. Exported for tests.
+ */
+export function maintenanceStateQueueKey(filePath: string): string {
+  return `maintenance-state:${filePath}`;
+}
+
+function defaultJobState(nowMs: number): MaintenanceJobState {
+  return {
+    firstSeenAt: new Date(nowMs).toISOString(),
+    consecutiveFailures: 0,
+    consecutiveSkips: 0,
+  };
+}
+
+/**
+ * Load a single job's state from the ledger.
+ * Returns the job's state, or a default empty state if the job has never been recorded.
+ */
+export async function loadJobState(name: string): Promise<MaintenanceJobState> {
+  const ledger = await readLedger();
+  return ledger.jobs[name] ?? defaultJobState(Date.now());
+}
+
+/**
+ * Read-modify-write one job's entry under the file lock. Returns the entry
+ * actually persisted. `mutate` receives the CURRENT entry (a fresh default
+ * with firstSeenAt=nowISO when absent) and returns the replacement.
+ */
+export async function updateJobState(
+  name: string,
+  mutate: (prev: MaintenanceJobState) => MaintenanceJobState,
+  nowMs: number = Date.now(),
+): Promise<MaintenanceJobState> {
+  const path = maintenanceStatePath();
+  await ensureFile(path);
+
+  return withBoundedQueue(maintenanceStateQueueKey(path), async () => {
+    const release = await lockfile.lock(path, safeLockOptions('maintenance-state', { retries: 5, realpath: false }));
+    try {
+      const ledger = await readLedger();
+      const prev = ledger.jobs[name] ?? defaultJobState(nowMs);
+      const next = mutate(prev);
+      ledger.jobs[name] = next;
+      await writeLedgerAtomic(path, ledger);
+      return next;
+    } finally {
+      await release();
+    }
+  }, { store: 'maintenance-state', target: basename(path) });
+}
+
+/**
+ * Batch variant of updateJobState: ONE queue slot, one lock acquisition, one
+ * atomic write for many jobs (AI-315 — a pass's skip bookkeeping used to
+ * write per job; N queued writes behind a wedged queue head cost ~N×bound and
+ * a throwing write aborted the pass mid-list). Each mutate receives the
+ * CURRENT entry, exactly as updateJobState's does.
+ */
+export async function updateJobsState(
+  mutations: ReadonlyMap<string, (prev: MaintenanceJobState) => MaintenanceJobState>,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  if (mutations.size === 0) return;
+  const path = maintenanceStatePath();
+  await ensureFile(path);
+
+  await withBoundedQueue(maintenanceStateQueueKey(path), async () => {
+    const release = await lockfile.lock(path, safeLockOptions('maintenance-state', { retries: 5, realpath: false }));
+    try {
+      const ledger = await readLedger();
+      for (const [name, mutate] of mutations) {
+        ledger.jobs[name] = mutate(ledger.jobs[name] ?? defaultJobState(nowMs));
+      }
+      await writeLedgerAtomic(path, ledger);
+    } finally {
+      await release();
+    }
+  }, { store: 'maintenance-state', target: basename(path) });
+}
+
+/**
+ * One-time migration off ~/.pa/last-learn.json onto the ledger, so the 7-day
+ * clock is not reset by the cutover. No-op when the ledger already has a
+ * `weekly-learn` entry with a lastRunAt, or when the legacy file is absent.
+ * On success, seeds weekly-learn.lastRunAt from the file's `last_run`, then
+ * best-effort unlinks the file. Returns true iff it migrated.
+ */
+export async function migrateLastLearnState(jobName: string = 'weekly-learn'): Promise<boolean> {
+  const legacyPath = join(paHome(), 'last-learn.json');
+
+  const ledger = await readLedger();
+  const existing = ledger.jobs[jobName];
+  if (existing && existing.lastRunAt) return false;
+
+  let legacyRaw: string;
+  try {
+    legacyRaw = await readFile(legacyPath, 'utf8');
+  } catch {
+    return false;
+  }
+
+  let lastRun: string | undefined;
+  try {
+    const parsed = JSON.parse(legacyRaw);
+    lastRun = parsed?.last_run;
+  } catch {
+    return false;
+  }
+  if (!lastRun) return false;
+
+  await updateJobState(jobName, (prev) => ({
+    ...prev,
+    lastRunAt: lastRun,
+  }));
+
+  await unlink(legacyPath).catch(() => {});
+  return true;
+}

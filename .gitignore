@@ -1,0 +1,258 @@
+# Dependencies
+node_modules/
+
+# Build output
+**/dist/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+
+# Debug logs
+npm-debug.log*
+
+# TypeScript
+*.tsbuildinfo
+
+# Deprecated (archived, don't track changes)
+_deprecated/
+
+# Claude Code
+.claude/settings.local.json
+# Machine-local MCP client config (implicit-eval brain server)
+.mcp.json
+
+# Python
+__pycache__/
+**/venv/
+**/.venv/
+
+# Generated data files
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.csv
+*.pdf
+*.log
+# Runtime state of the example reminders skill (written beside the script when
+# it runs; regenerable, never source).
+examples/skills/reminders/reminders.json
+# Atomic-write crash artifacts (learn_agent.py mkstemp tmps) + the regenerable
+# ecosystem-kb mining watermark.
+pa/data/*.tmp
+pa/data/profile-history-archive.kb-watermark.json
+# AI-089 (2026-07-27): profile.json + its eviction archive now live OUTSIDE the
+# repo at ~/.pa/data/ (durability via the weekly secrets-backup skill, not git).
+# These patterns stop accidental re-tracking if a stale PA_PROFILE_PATH override
+# ever recreates them here.
+pa/data/profile.json
+pa/data/profile-history-archive.jsonl
+
+# Secrets
+**/credentials.json
+**/google-token.json
+**/secrets.env
+# The raw vault.key backup (credential_vault.py) must never land in the public
+# framework tree — the script refuses a trunk target; this is the backstop.
+vault-key-backup/
+
+# Editor
+.obsidian/
+
+# Root repo hygiene scratch/state
+/.codex/
+/pa/blackboard.json
+# Generated reports at root (brain-recheck / audits — regenerated, not source)
+/*_report.md
+/brain_recheck_report.md
+
+# === Repo-root hygiene: nothing personal/ephemeral lives at the root ===
+# See docs/CONVENTIONS.md (public) + CLAUDE.md "Repository hygiene" (private).
+# Repo root is reserved for repo-level files only: README, LICENSE, CLAUDE.md,
+# optional MEMORY.md, BACKLOG.md, AGENTS.md/GEMINI.md aliases,
+# .gitignore*, git-public.*. Anything else gets caught by the patterns below.
+
+# External imports at root (PDFs, images, binaries — likely Telegram attachments)
+/*.jpg
+/*.jpeg
+/*.png
+/*.gif
+/*.pdf
+/*.db
+/*.csv
+/*.xlsx
+/*.docx
+
+# Email/conversation exports at root
+/*_email_*.txt
+/*_export_*.*
+/*turns*.json
+/*turns*.jsonl
+/*turns*.txt
+/extracted_facts.md
+
+# Root is sparse — no code lives here (see CLAUDE.md hygiene). Ignore ALL
+# root-level Python so ad-hoc / personal-data scripts can't be committed by
+# accident — this closes the analysis.py-class gap that prefix patterns
+# (/analyze_*.py, /check_*.py, ...) silently missed. Real scripts live in
+# pa/scripts/ or projects/*/scripts/; throwaways go in scratch/.
+/*.py
+/check*.ps1
+/scratch_*
+# Worker/agent artifact: coding CLIs occasionally create this brain-bootstrap
+# trigger file (referenced only in the global ~/.claude/CLAUDE.md protocol) in
+# subdirectories they work in — recurred 3x during 2026-07 agent sessions.
+**/.claude-needs-brain
+# Playwright MCP page snapshots (2026-09-12 browser-mcp wiring wave) —
+# throwaway captures of MCP browser sessions, never source.
+/.playwright-mcp/
+/all_files.txt
+/out*.txt
+*.bak
+
+# Misplaced Ecosystem KB schema files at repo root (canonical home is in your
+# Obsidian vault / KB directory outside this repo, configured per-deployment).
+# These are the standard filenames used by the `ecosystem-kb` skill.
+/Action\ Items.md
+/Preferences.md
+/Financial.md
+/People\ &\ Contacts.md
+/Health\ &\ Medical.md
+
+# LLM-agentic scratch writes: a worker occasionally "goes agentic" and writes
+# its response/analysis to a local file at cwd instead of returning it as
+# text or using its proper output path (run_brief.py has a documented retry
+# for this exact failure mode). No application code writes these filenames —
+# confirmed via full-repo grep 2026-07-09. If a new one recurs, add it here.
+# /output.md added 2026-07-21: a full BRIEFING_START daily-mail-brief landed at
+# root under this new name. /error_log.txt is the same class from the error
+# side — a worker dumping a one-line provider error instead of returning it.
+# /oracle_output.txt added 2026-08-08: the oracle skill's worker dumped
+# oracle_agent.py's raw stdout (profile + newsletter briefings — real personal/
+# financial content) verbatim to a file at cwd instead of synthesizing it per
+# the skill's own step 6 ("Present the final briefing here").
+# **/glm-[0-9]* added 2026-08-13: zclaude (GLM-family models) writes its
+# response to a file NAMED AFTER THE MODEL at cwd — observed as glm-4.7,
+# glm-5.2[1m] at repo root AND in project subdirs (pa/, projects/*),
+# i.e. wherever the worker's cwd happened to be. Digit-anchored so a
+# hypothetical docs/glm-guide.md stays trackable.
+/message_to_user.md
+/output.json
+/output.md
+/skill_proposals.json
+/error_log.txt
+/oracle_output.txt
+**/glm-[0-9]*
+
+# Scratch workspace — for ad-hoc / WIP / throwaway files (see scratch/README.md)
+/scratch/*
+!/scratch/.gitkeep
+!/scratch/README.md
+
+# Inside any project: scratch + temp/debug-prefixed artifacts
+**/scratch/
+**/temp_*.py
+**/temp_*.json
+**/temp_*.md
+**/temp_*.txt
+**/debug_*.py
+**/debug_*.log
+**/*-debug.log
+**/test_repro.*
+**/test_real_login.*
+
+# Large input data dirs
+src_pdfs/
+
+# Per-project data dirs — raw inputs, processed outputs, exports. Regenerated
+# from source and often personal/sensitive (e.g. financial statements); must
+# stay out of version control. config/ under data/ is intentionally NOT ignored.
+**/data/raw/
+**/data/processed/
+**/data/exports/
+**/data/prompt_processed/
+# Bulk extracts / caches / generated outputs (large + personal; regenerated)
+**/data/openai_history/
+**/data/full_openai_extract/
+**/data/files_zip_extract/
+**/data/dalle_zip_extract/
+**/data/simulations/
+**/data/legacy_output/
+**/data/query-results/
+**/data/market_cache/
+
+# Send-receipt logs for send-or-silent skills (a watchdog cross-checks
+# "should have sent" against these). Machine-appended runtime state, not source:
+# only the CURRENT window is ever read, so history has no durable value, while
+# tracking it would dirty the tree on every send (and trip the code-fixer's
+# clean-worktree floor). Decision 2026-07-21; note the
+# **/data/{raw,processed,exports}/ globs do NOT cover this path.
+**/data/alerts_sent.jsonl
+
+# Daily-mail-brief runtime artifacts (fetched email payloads + regenerated
+# brief inputs/outputs — personal, recreated each run)
+projects/daily-mail-brief/emails.json
+projects/daily-mail-brief/analysis_input.md
+projects/daily-mail-brief/briefing_output.md
+
+# === Public-repo coexistence ===
+# TRACKED PRIVATELY since 2026-08-06 (was ignored here before): .gitignore-public,
+# git-public.ps1/.cmd, README.md, LICENSE, docs/, examples/. They had NO recovery
+# path in ANY git history — git-public.ps1/.cmd were tracked by neither repo, and
+# a git-public checkout clobbered docs/+examples/ twice (2026-07-21, 2026-08-05)
+# with nothing to restore from. The private repo is now a strict SUPERSET of the
+# public mirror; .gitignore-public alone still decides what actually gets synced
+# (pa public-sync extracts from private HEAD, filtered by .gitignore-public — see
+# plans/2026-08-05-concurrent-session-safety.md). The old shared .git-public
+# directory itself stays ignored (may still exist on a stale pre-migration clone).
+/.git-public/
+# The real public mirror: a NESTED but fully independent git repo (own .git/) at
+# pa-public/, fully DERIVED by `pa public-sync` from private HEAD — never authored
+# here. Nesting it (the retired sibling mirror) is safe because the
+# danger was never physical proximity, it was the shared --work-tree=. above;
+# a nested repo's own git commands can't reach outside its own working tree, and
+# this private repo's git commands never recurse into an ignored+untracked dir
+# (only `git clean -fdx` would, and nothing in this stack runs that).
+/pa-public/
+
+# === OAuth artifact hygiene (prevent recurrence of auth_code leak) ===
+**/auth_code.txt
+**/auth_url*.txt
+**/auth_*.txt
+
+# === Temp / debug-only files that have leaked before ===
+projects/daily-mail-brief/temp_brief.md
+projects/daily-mail-brief/temp_*.py
+
+# === Personal project outputs ===
+# Ignore entries that name personal reports or one-off scripts holding private
+# data are not listed in this public file. Each machine keeps them in its own
+# .git/info/exclude, which git reads but never commits.
+# No loose code directly under projects/ — every project is a directory (same
+# class of gap as the root /*.py rule; ad-hoc Gmail scripts accumulated here).
+projects/*.py
+
+# === User-personalized prompts (do not auto-stage in public clones) ===
+# bot-instructions.md is the static system prompt appended to claude/zclaude spawns
+# via --append-system-prompt-file. Each user customizes it locally.
+# The private repo's existing tracked copy is unaffected — gitignore only
+# prevents NEW additions in fresh clones (e.g. of the future public repo).
+projects/telegram-bot/bot-instructions.md
+
+# The OAuth bridge page's optional deep-link config (plans/2026-08-24-buttons-
+# program-SPEC.md §3.5) names the bot's Telegram username — deployment-
+# specific, never committed. config.example.js stays tracked as the template.
+projects/google-oauth-redirect/config.js
+
+# BACKLOG.md pending fragments — per-thread queue state, merged+deleted by the
+# backlog-fragments-drain maintenance job (plans/2026-09-12-brain-file-lock-contention-SPEC.md)
+/backlog/fragments/
+
+# Plan records are private: ${PA_PROFILE_ROOT}/plans/<date>-<topic>[-briefs]/ (docs/placement.md).
+/plans/*
+!/plans/README.md

@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Voice Inbox — thin Android wrapper (native notification path).
+
+  The UI is the existing PWA in a WebView (screens unchanged); the wrapper's
+  own foreground service polls the inbox API with the session token the page
+  handed over and posts native notifications on two channels, both loud —
+  "Needs You" and "Answer ready" — instead of going through the browser's
+  website-notification channel.
+
+  Same package id and signing key as the installed Bubblewrap TWA, so this
+  installs as a normal update over it (versionCode increases each build).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.personalagentos.voiceinbox">
+
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+
+  <!-- WebView mic capture: Android's audio subsystem refuses to hand the
+       microphone to a WebView without this, even with RECORD_AUDIO granted —
+       it is the documented cause of NotReadableError ("could not start audio
+       source") while Chrome, which holds it, records fine. -->
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+  <!-- re-arms USB + wireless debugging at startup and on Wi-Fi join (pm grant-able; absent grant is a no-op) -->
+  <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+  <!-- Wi-Fi join callback that re-arms wireless debugging (DevAccess) -->
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+  <application
+      android:label="@string/app_name"
+      android:icon="@mipmap/ic_launcher"
+      android:allowBackup="false"
+      android:supportsRtl="true"
+      android:usesCleartextTraffic="false"
+      android:theme="@style/AppTheme">
+
+    <activity
+        android:name=".MainActivity"
+        android:exported="true"
+        android:launchMode="singleTask"
+        android:windowSoftInputMode="adjustResize"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density|fontScale">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+
+    <!-- specialUse: a persistent connection to the operator's own inbox so
+         questions and answers arrive as notifications. No daily time limit
+         (unlike dataSync) and no Firebase dependency. -->
+    <service
+        android:name=".NotificationService"
+        android:exported="false"
+        android:foregroundServiceType="specialUse">
+      <property
+          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+          android:value="Persistent connection to the user's personal inbox so new questions and answers are delivered as notifications." />
+    </service>
+
+    <service
+        android:name=".DictationService"
+        android:exported="false"
+        android:foregroundServiceType="specialUse">
+      <property
+          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+          android:value="Floating dictation bubble that records spoken notes and transcribes them into active input fields." />
+      <intent-filter>
+        <action android:name="com.personalagentos.voiceinbox.action.START_RECORDING" />
+        <action android:name="com.personalagentos.voiceinbox.action.STOP_RECORDING" />
+      </intent-filter>
+    </service>
+
+    <!-- The dictation accessibility service: field-gated bubble ownership +
+         insert-only text delivery. Minimal Wispr-Flow-shaped declaration
+         (typeWindowsChanged only) — the deleted typeAllMask block was the
+         screen-reader signature the banks reacted to. -->
+    <service
+        android:name=".DictationAccessibilityService"
+        android:exported="true"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+      <intent-filter>
+        <action android:name="android.accessibilityservice.AccessibilityService" />
+      </intent-filter>
+      <meta-data
+          android:name="android.accessibilityservice"
+          android:resource="@xml/dictation_accessibility" />
+    </service>
+
+    <receiver
+        android:name=".BootReceiver"
+        android:enabled="true"
+        android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>

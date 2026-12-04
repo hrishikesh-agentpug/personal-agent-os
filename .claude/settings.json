@@ -1,0 +1,62 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"$PYTHON\" ]; then exec \"$PYTHON\" \"$0\"; elif command -v python3 >/dev/null 2>&1; then exec python3 \"$0\"; else exec python \"$0\"; fi' \"${CLAUDE_PROJECT_DIR}/pa/scripts/hooks/reservation-guard.py\"",
+            "timeout": 5,
+            "statusMessage": "Checking active pa reservations"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"$PYTHON\" ]; then exec \"$PYTHON\" \"$0\"; elif command -v python3 >/dev/null 2>&1; then exec python3 \"$0\"; else exec python \"$0\"; fi' \"${CLAUDE_PROJECT_DIR}/pa/scripts/hooks/checkout-guard.py\"",
+            "timeout": 5,
+            "statusMessage": "Checking checkout/restore/clean targets"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"$PYTHON\" ]; then exec \"$PYTHON\" \"$0\"; elif command -v python3 >/dev/null 2>&1; then exec python3 \"$0\"; else exec python \"$0\"; fi' \"${CLAUDE_PROJECT_DIR}/pa/scripts/hooks/core-mutation-guard.py\"",
+            "timeout": 5,
+            "statusMessage": "Checking conversation-worker pa-core writes"
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"$PYTHON\" ]; then exec \"$PYTHON\" \"$0\"; elif command -v python3 >/dev/null 2>&1; then exec python3 \"$0\"; else exec python \"$0\"; fi' \"${CLAUDE_PROJECT_DIR}/pa/scripts/hooks/tenant-read-guard.py\"",
+            "timeout": 5,
+            "statusMessage": "Checking member tenant read bounds"
+          }
+        ]
+      }
+    ]
+  },
+  "skillOverrides": {
+    "agents-sdk": "off",
+    "cloudflare": "off",
+    "cloudflare-email-service": "off",
+    "cloudflare-one": "off",
+    "cloudflare-one-migrations": "off",
+    "durable-objects": "off",
+    "sandbox-sdk": "off",
+    "turnstile-spin": "off",
+    "workers-best-practices": "off",
+    "wrangler": "off"
+  }
+}

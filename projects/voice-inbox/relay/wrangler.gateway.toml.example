@@ -1,0 +1,18 @@
+# Cloud gateway for voice-inbox (cloud-gateway wave): sign-in, directory, passes.
+# Copy to wrangler.gateway.toml (gitignored) — scripts/gateway_setup.mjs fills the live values.
+# Secrets (wrangler secret put): GOOGLE_CLIENT_SECRET, PASS_SIGNING_JWK, GATEWAY_HMAC_KEY, HANDOFF_AES_KEY.
+# Never add GATEWAY_TEST_MODE or any GOOGLE_*_URL var to a live config.
+name = "pa-gateway"
+main = "gateway.js"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "DIRECTORY"
+id = "00000000000000000000000000000000"
+
+[vars]
+GOOGLE_CLIENT_ID = ""
+PASS_KID = ""
+APP_PACKAGE = ""
+APP_CERT_SHA256 = ""

@@ -1,0 +1,13 @@
+{
+  "vi-7a1b2c3d4e5f": "No, that is not what I asked. What I described was some extra notes attached to that request, say a few style notes on top of usual ask. Say I add some style notes to what I send. I talked about having a checker decide whether an extra review pass is needed at all, and then return the output. Is that built in? Is that how it works today? For example, beyond style notes, you might want to ground it with context from the assistant notes or from the web or whatever else is available. Right? So we had settled on an approach for this. What was the exact approach we settled on? Can you please remind me?",
+  "vi-8b2c3d4e5f6a": "No, the transcription was fine, but you did not follow my instructions. You did not answer the second half of my last message. Please check.",
+  "vi-9c3d4e5f6a7b": "In my last request, I had asked you to look into the checker pass and the extra review. You have not answered that.",
+  "_provenance": {
+    "audio_durations_seconds": [
+      38.9,
+      11.2,
+      8.4
+    ],
+    "source": "ledger request_text 2026-11-04, audio at ~/.pa/voice-inbox/files/<id>/audio.webm, route clamp delivered 34 chars of the 604-char ask"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "description": "Steer/landing marker vectors for the WAITING rule (request-status wave 1). Each case is one task's task.progress payloads, oldest first. newest is the index of the payload the rule reads (null for none). waiting is the verdict for a task in state received.",
+  "cases": [
+    {"name": "no-marker", "payloads": [{"step": "Started"}], "newest": null, "waiting": false},
+    {"name": "queued", "payloads": [{"step": "Started"}, {"steer_outcome": "queued"}], "newest": 1, "waiting": true},
+    {"name": "queued-instead", "payloads": [{"steer_outcome": "queued-instead"}], "newest": 0, "waiting": true},
+    {"name": "redirected", "payloads": [{"steer_outcome": "redirected"}], "newest": 0, "waiting": false},
+    {"name": "started", "payloads": [{"steer_outcome": "started"}], "newest": 0, "waiting": false},
+    {"name": "pending-word", "payloads": [{"steer_outcome": "pending"}], "newest": 0, "waiting": false},
+    {"name": "landed-after-queued", "payloads": [{"steer_outcome": "queued"}, {"landed": true, "batch_head": "vi-aaaaaaaaaaaa", "batch": ["vi-aaaaaaaaaaaa"]}], "newest": 1, "waiting": false},
+    {"name": "queued-after-landed", "payloads": [{"landed": true, "batch_head": "vi-aaaaaaaaaaaa", "batch": ["vi-aaaaaaaaaaaa"]}, {"steer_outcome": "queued"}], "newest": 1, "waiting": true},
+    {"name": "turn-group-after-queued", "payloads": [{"steer_outcome": "queued"}, {"turn_group": "t1", "turn_tasks": ["vi-aaaaaaaaaaaa"]}], "newest": 0, "waiting": true},
+    {"name": "lane-queued-shape", "payloads": [{"step": "Queued behind the current task", "steer_outcome": "queued"}], "newest": 0, "waiting": true},
+    {"name": "malformed-newest", "payloads": [{"steer_outcome": "queued"}, {"__raw__": "{\"steer_outcome\": \"redirected\""}], "newest": 0, "waiting": true},
+    {"name": "landed-false-is-not-a-marker", "payloads": [{"steer_outcome": "queued"}, {"landed": false}], "newest": 0, "waiting": true},
+    {"name": "non-string-outcome-is-not-a-marker", "payloads": [{"steer_outcome": "queued"}, {"steer_outcome": 7}], "newest": 0, "waiting": true},
+    {"name": "turn-group-with-landed-false", "payloads": [{"steer_outcome": "queued"}, {"turn_group": "t1", "landed": false}], "newest": 0, "waiting": true}
+  ]
+}

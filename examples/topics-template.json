@@ -1,0 +1,199 @@
+{
+  "_comment": "Reference seed template for the topic taxonomy's standing areas. The `pa bot setup-topics` supergroup installer died with the telegram bot (telegram-elimination wave, 2026-11-15) — nothing reads this file at runtime; use it as the shape reference when authoring the `topics:` block in config.yaml, and mint lanes with `pa conversation mint` (the `0_0` Inbox lane is seeded by `pa init`). Edit names/order for your deployment. See docs/topics-taxonomy.md. Its 16 kind:standing rows are also the runtime templates for member topic areas (pa/src/lib/member-area-templates.ts).",
+  "topics": [
+    {
+      "name": "pa-alerts",
+      "kind": "ops",
+      "description": "Automated framework alerts: worker failures, rate-limit events, bg-process leaks, evaluator parse errors.",
+      "special_role": "alerts",
+      "default_worker": null
+    },
+    {
+      "name": "pa-support",
+      "description": "Manual debugging — pa CLI issues, scheduler problems, lock investigation, skill failures.",
+      "special_role": "none",
+      "default_worker": "claude"
+    },
+    {
+      "name": "daily-briefings",
+      "kind": "ops",
+      "description": "Scheduled informational output — daily mail brief, weekly reports, calendar alerts.",
+      "special_role": "briefings",
+      "default_worker": "claude"
+    },
+    {
+      "name": "claude-support",
+      "description": "Debugging the claude worker — Claude API issues, prompt engineering, Claude-specific troubleshooting.",
+      "special_role": "none",
+      "default_worker": "claude"
+    },
+    {
+      "name": "zclaude-support",
+      "description": "Debugging the zclaude worker — zclaude-specific issues and worker failover scenarios.",
+      "special_role": "none",
+      "default_worker": "zclaude"
+    },
+    {
+      "name": "codex-support",
+      "description": "Debugging the codex worker — codex-cli issues, /skill translation, output parsing.",
+      "special_role": "none",
+      "default_worker": "codex"
+    },
+    {
+      "name": "feature-changes",
+      "description": "Discussion about implementing changes to the framework / bot / skills.",
+      "special_role": "none",
+      "default_worker": "claude"
+    },
+    {
+      "name": "system-dashboard",
+      "kind": "ops",
+      "description": "Pinned-message status card maintained automatically by the bot's dashboard.ts. First message sent here creates the dashboard.",
+      "special_role": "dashboard",
+      "default_worker": null
+    },
+    {
+      "name": "Health",
+      "kind": "standing",
+      "seed_id": "health",
+      "rank": 1,
+      "description": "Medical care, symptoms, medications, lab results, sleep, mental wellbeing, diet as a health goal or condition.",
+      "aliases": ["health", "medical", "doctor", "symptoms", "medication", "sleep", "therapy"]
+    },
+    {
+      "name": "Fitness & Sport",
+      "kind": "standing",
+      "seed_id": "fitness-sport",
+      "rank": 2,
+      "description": "Training, workouts, races, activity data, sports gear.",
+      "aliases": ["fitness", "workout", "training", "race", "running", "sport", "gym"]
+    },
+    {
+      "name": "Family & Relationships",
+      "kind": "standing",
+      "seed_id": "family-relationships",
+      "rank": 3,
+      "description": "Partner, children, parents, relatives, friends, celebrations, ancestry.",
+      "aliases": ["family", "partner", "children", "parents", "relatives", "friends", "ancestry", "genealogy"]
+    },
+    {
+      "name": "Pets",
+      "kind": "standing",
+      "seed_id": "pets",
+      "rank": 4,
+      "description": "Animals in the household: care, vets, food, supplies.",
+      "aliases": ["pets", "dog", "cat", "vet", "veterinary"]
+    },
+    {
+      "name": "Home & Property",
+      "kind": "standing",
+      "seed_id": "home-property",
+      "rank": 5,
+      "description": "House, rent or mortgage, utilities, repairs, appliances, land and garden, vehicles.",
+      "aliases": ["home", "house", "property", "rent", "mortgage", "utilities", "repairs", "garden", "vehicle", "farm"]
+    },
+    {
+      "name": "Money",
+      "kind": "standing",
+      "seed_id": "money",
+      "rank": 6,
+      "description": "Banking, bills and charges, budgets, cards, investments, insurance, accounting, tax amounts and payments.",
+      "aliases": ["money", "bank", "banking", "bills", "budget", "card", "investment", "investments", "insurance", "accounting", "payslip", "refund"]
+    },
+    {
+      "name": "Work & Business",
+      "kind": "standing",
+      "seed_id": "work-business",
+      "rank": 7,
+      "description": "Employer or clients, projects, invoices, professional obligations, career.",
+      "aliases": ["work", "business", "client", "invoice", "career", "coding", "debugging", "project"]
+    },
+    {
+      "name": "Legal & Admin",
+      "kind": "standing",
+      "seed_id": "legal-admin",
+      "rank": 8,
+      "description": "Identity documents, registrations, tax filings and notices, compliance, contracts, government services.",
+      "aliases": ["legal", "compliance", "tax filing", "registration", "contract", "government", "passport", "license"]
+    },
+    {
+      "name": "Travel & Local",
+      "kind": "standing",
+      "seed_id": "travel-local",
+      "rank": 9,
+      "description": "Trips, bookings, itineraries, commuting, outings and places nearby.",
+      "aliases": ["travel", "trip", "booking", "itinerary", "commute", "nearby", "local", "weather"]
+    },
+    {
+      "name": "Shopping",
+      "kind": "standing",
+      "seed_id": "shopping",
+      "rank": 10,
+      "description": "Choosing and buying things, orders, deliveries, returns, choosing or cancelling subscriptions.",
+      "aliases": ["shopping", "buy", "purchase", "order", "delivery", "return", "subscription"]
+    },
+    {
+      "name": "Food & Cooking",
+      "kind": "standing",
+      "seed_id": "food-cooking",
+      "rank": 11,
+      "description": "Recipes, meal plans, groceries, restaurants, eating out.",
+      "aliases": ["food", "recipe", "cooking", "meal", "groceries", "restaurant", "eating out"]
+    },
+    {
+      "name": "Learning & Research",
+      "kind": "standing",
+      "seed_id": "learning-research",
+      "rank": 12,
+      "description": "Courses, reading, investigations, reference questions, curiosity.",
+      "aliases": ["learning", "research", "course", "reading", "study", "reference", "investigation"]
+    },
+    {
+      "name": "Technology & Accounts",
+      "kind": "standing",
+      "seed_id": "technology-accounts",
+      "rank": 13,
+      "description": "Devices, software, home tech, online accounts and sign-ins (not the assistant itself).",
+      "aliases": ["device", "software", "accounts", "sign-in", "password", "wifi", "backup", "integration"]
+    },
+    {
+      "name": "Leisure & Hobbies",
+      "kind": "standing",
+      "seed_id": "leisure-hobbies",
+      "rank": 14,
+      "description": "Entertainment, media, games, hobbies, creative projects, events.",
+      "aliases": ["leisure", "hobby", "games", "movies", "music", "entertainment", "creative"]
+    },
+    {
+      "name": "Community & Culture",
+      "kind": "standing",
+      "seed_id": "community-culture",
+      "rank": 15,
+      "description": "Faith and observances, festivals and traditions, volunteering, civic and community life.",
+      "aliases": ["community", "festival", "tradition", "faith", "reading", "volunteering", "civic"]
+    },
+    {
+      "name": "Assistant",
+      "kind": "standing",
+      "seed_id": "assistant",
+      "rank": 16,
+      "description": "The assistant itself: how it works, change requests, problems, settings, feedback.",
+      "aliases": ["assistant", "pa support", "pa-support", "bot support", "skills", "scheduler", "worker", "voice-inbox", "backlog"]
+    },
+    {
+      "name": "Miscellaneous",
+      "kind": "bucket",
+      "seed_id": "miscellaneous",
+      "rank": 0,
+      "description": "Anything that fits nowhere yet; the nightly consolidation sorts it.",
+      "aliases": []
+    },
+    {
+      "name": "Reports",
+      "kind": "ops",
+      "description": "Git-workflow and maintenance skill reports. Output-only; never routed to.",
+      "special_role": "none",
+      "default_worker": null
+    }
+  ]
+}

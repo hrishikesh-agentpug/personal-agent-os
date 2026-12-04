@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Light scheme: the PWA's own light ground (#fbfcfd — its light
+     theme-color meta). The dark override lives in values-night/. -->
+<resources>
+  <color name="ground">#fbfcfd</color>
+</resources>

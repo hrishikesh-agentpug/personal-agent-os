@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Follow-ups v2 — mock-up (design round 2) on the real app styles</title>
+<!-- The REAL app stylesheet; existing elements use app.js's exact DOM/classes. -->
+<link rel="stylesheet" href="../public/styles.css">
+<style>
+  /* ---------- page chrome for the mock-up only (not app UI) ---------- */
+  .mk-page { padding: 24px; background: color-mix(in oklch, var(--ground) 70%, black); min-height: 100vh; }
+  .mk-h1 { font-size: 18px; font-weight: 650; margin: 0 0 4px; }
+  .mk-sub { font-size: 13px; color: var(--faint); margin: 0 0 16px; max-width: 980px; line-height: 1.5; }
+  .mk-principles { font-size: 13px; color: var(--dim); max-width: 980px; line-height: 1.5; margin: 0 0 28px; padding-left: 18px; }
+  .mk-principles b { color: var(--ink); }
+  .mk-row { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; margin-bottom: 36px; }
+  .mk-rowtitle { font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink); margin: 0 0 12px; }
+  .mk-cap { font-size: 13px; color: var(--dim); margin: 0 0 8px; width: 390px; line-height: 1.45; }
+  .mk-cap b { color: var(--ink); }
+  .mk-note { font-size: 12.5px; color: var(--faint); width: 390px; margin: 8px 0 0; line-height: 1.45; }
+  .mk-phone { width: 390px; height: 780px; overflow: hidden; position: relative; transform: translateZ(0);
+              border: 1px solid var(--hairline); border-radius: 26px; background: var(--ground); }
+  .mk-scroll { height: 100%; overflow-y: auto; }
+  .mk-bad { outline: 2px solid color-mix(in oklch, oklch(0.7 0.18 25) 80%, transparent); outline-offset: 3px; border-radius: 6px; }
+
+  /* ---------- NEW UI (proposal). App tokens + existing components only. ---------- */
+  /* A message and its status belong together: no 26px .log gap between them. */
+  .fu-msg { display: flex; flex-direction: column; gap: 2px; }
+  /* The status: ONE short metadata line under the message, like "Delivered". */
+  .fu-status { margin-left: 22px; display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px;
+               font-size: var(--text-xs); line-height: 1.4; color: var(--faint); min-height: 24px; }
+  .fu-status .fu-word { font-weight: 600; white-space: nowrap; }
+  .fu-status .fu-detail { color: var(--faint); }
+  .fu-status .fu-sep { color: var(--hairline); }
+  /* Text actions: light to look at, 44px to touch (padding, cancelled by margin). */
+  .fu-act { background: none; border: 0; font: inherit; font-size: var(--text-xs); font-weight: 600;
+            color: var(--accent-ink); cursor: pointer; padding: 10px 4px; margin: -10px 0; white-space: nowrap; }
+  /* Colour = meaning: queued neutral, about-to-happen accent, info purple, settled faint. */
+  .fu-queued .fu-word { color: var(--dim); }
+  .fu-pending .fu-word { color: var(--accent-ink); }
+  .fu-ask .fu-word { color: var(--select); }
+  .fu-done .fu-word { color: var(--faint); font-weight: 500; }
+  .fu-countrow { margin-left: 22px; display: flex; align-items: center; gap: 8px; }
+  .fu-countrow .fu-count { margin-left: 0; flex: none; }
+  .fu-why-cap { font-size: 12px; color: var(--faint); font-style: italic; }
+  .fu-count { margin-left: 22px; height: 2px; border-radius: 2px; background: var(--hairline); overflow: hidden; width: 140px; }
+  .fu-count > i { display: block; height: 100%; width: 70%; background: var(--accent-ink); }
+  .fu-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+  /* The per-message "more" button reuses the existing .turn-fb slot at the right of the said line. */
+  .fu-more { font-size: 18px; line-height: 1; color: var(--faint); }
+  /* Queued: no status line at all. The message is dimmed and carries a one-word tag
+     at the right end of its own line; tapping the message opens its actions. */
+  .fu-queued-msg .said { color: var(--dim); }
+  .fu-tag { flex: none; margin-left: auto; padding-top: 3px; display: inline-flex; align-items: center; gap: 4px;
+            font-size: var(--text-xs); font-weight: 500; color: var(--faint); white-space: nowrap; }
+  .fu-icononly { flex: none; margin-left: auto; padding-top: 4px; color: var(--faint); }
+  .fu-under { margin-left: 22px; font-size: var(--text-xs); color: var(--faint); }
+  .mk-variant { font-size: 12px; font-weight: 700; color: var(--accent-ink); letter-spacing: .04em; text-transform: uppercase; margin: 0 0 6px; }
+  .mk-variant span { color: var(--faint); font-weight: 500; text-transform: none; letter-spacing: 0; }
+  /* Ask answer sits right under the question. */
+  .fu-answer { margin: 4px 0 0 22px; padding: 2px 0 2px 12px; border-left: 2px solid var(--select);
+               display: flex; flex-direction: column; gap: 4px; }
+  .fu-answer p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--ink); }
+  .fu-answer .meta { line-height: 1.3; }
+  /* Work-log markers keep the chronology honest. */
+  .fu-mark .work-line-text { color: var(--dim); }
+  .fu-mark .fu-glyph { color: var(--select); }
+  .fu-mark.fu-redir .fu-glyph { color: var(--accent-ink); }
+  /* Composer: a mode chip beside Send (existing .cap-bar-steer grammar) — no extra row. */
+  /* Split send button: the verb on the main part, a caret segment opens the mode menu. */
+  .fu-split { margin-left: auto; display: inline-flex; flex: none; }
+  .composer-actions .fu-split .composer-send.fu-send { margin-left: 0; border-radius: var(--r-md) 0 0 var(--r-md); }
+  .fu-caret { border-radius: 0 var(--r-md) var(--r-md) 0; padding: 11px 10px; min-width: 36px;
+              box-shadow: inset 1px 0 0 var(--accent-glow); font-size: 13px; }
+  .fu-menu { position: absolute; right: 12px; bottom: 64px; width: 290px; z-index: 2;
+             background: var(--raised); border: 1px solid var(--ring); border-radius: var(--r-md);
+             box-shadow: 0 6px 20px var(--scrim); padding: 6px; }
+  .fu-menu .menu-row { min-height: 52px; align-items: flex-start; padding: 8px 10px; flex-direction: column; gap: 2px; }
+  .fu-menu .menu-row b { font-size: 15px; font-weight: 600; }
+  .fu-menu .menu-row span { font-size: 12.5px; color: var(--faint); line-height: 1.3; }
+  .fu-menu .menu-row[aria-checked="true"] { background: var(--accent-tint); }
+  .fu-menu .menu-row[aria-checked="true"] b { color: var(--accent-ink); }
+</style>
+</head>
+<body>
+<div class="mk-page">
+  <p class="mk-h1">Follow-ups v2 — design round 2, built on the real app</p>
+  <p class="mk-sub">
+    Loads the app's own <code>public/styles.css</code>; existing elements use <code>app.js</code>'s exact DOM and classes.
+    New elements reuse app components and colour tokens. Static, not wired. The red outline marks the problem being fixed.
+  </p>
+  <ol class="mk-principles">
+    <li><b>The message is the thing; its status is metadata.</b> A status is one short line under the message (like “Delivered”), never a card bigger than the message.</li>
+    <li><b>Say it once.</b> Today the running task's title shows 4 times on one screen (title, message, waiting card, composer).</li>
+    <li><b>Colour means something.</b> Amber = happening now or needs you. Queued is neutral, a quick answer is the app's purple, settled is faint.</li>
+    <li><b>The button says what will happen.</b> “Send” / “Send after this” / “Redirect now” / “Ask”.</li>
+    <li><b>The default costs nothing.</b> No extra row or chip in the composer; the choice is one tap away (▾ on Send), not always on screen.</li>
+    <li><b>Things that belong together sit together.</b> An answer sits under its question. Queued messages that go in together share one status.</li>
+    <li><b>Only true, useful words.</b> “1st in line” is meaningless when all queued messages go in together.</li>
+    <li><b>Light to look at, easy to hit.</b> Text buttons with 44 px touch areas, not 44 px grey slabs.</li>
+  </ol>
+
+  <!-- ======================================================= TODAY -->
+  <p class="mk-rowtitle">Today (current build)</p>
+  <div class="mk-row">
+    <div>
+      <p class="mk-cap"><b>T1 · A queued follow-up — fixed in the app (shell v230).</b> Was: a “Queued next” pill squeezed onto 2 lines, a 4-line sentence repeating the title, two big grey buttons, all in amber. Now: one line — a neutral “Queued” pill that can't wrap and two light text buttons. “Redirect now” (was “Start now instead”) says that it stops the running work. This frame renders the real <code>app.js</code> markup with the real, updated <code>styles.css</code>.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">2 messages · 1m ago</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div><button class="work work-live" type="button" aria-expanded="false"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 6m · 3 updates</span></button></div>
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div></div>
+          <div class="turn-assistant waiting-turn-card waiting-compact" title="Waiting for the current task — next up">
+            <div class="waiting-card-header"><span class="pill waiting-pill">Queued</span><div class="waiting-acts"><button class="waiting-act" type="button">Redirect now</button><button class="waiting-act" type="button">Cancel</button></div></div>
+          </div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu">
+          <div class="footer-left-group"><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg></button></div>
+          <div class="footer-centre"><button class="mic-btn mic-btn-sm" type="button"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button></div>
+          <div class="footer-extras"><button class="linkish faded icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg></button></div>
+        </div></div>
+      </div></div></div>
+      <p class="mk-note">The other two variants, same single line: <span class="waiting-turn-card waiting-compact" style="display:inline-block"><span class="waiting-card-header" style="display:inline-flex"><span class="pill waiting-pill">Starting soon</span></span></span> when the earlier work has just finished, and <span class="waiting-turn-card waiting-compact waiting-delayed" style="display:inline-block"><span class="waiting-card-header" style="display:inline-flex"><span class="pill waiting-pill">Delayed</span><span class="meta waiting-label">It hasn’t started.</span></span></span> (amber — the one state that needs you).</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>T2 · Today's composer.</b> Fixed in the app (v230): no squeezed “into “Mi…”” — this conversation is already on screen, so “Reply” says enough. Still a problem (fixed by the proposal): “Auto ⇄” silently cycles through three states, and Send doesn't say what will happen.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">1 message · 6m ago</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div><button class="work work-live" type="button" aria-expanded="false"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 6m · 3 updates</span></button></div>
+        </div>
+        <div class="cap-bar composer" role="region">
+          <div class="cap-bar-row cap-bar-pill-row"><span class="pill">Reply</span><button class="composer-model-chip cap-bar-steer" type="button">Auto</button><button class="cap-bar-steer mk-bad" type="button"><span class="cap-bar-steer-mode">Auto</span><span class="cap-bar-steer-glyph">⇄</span></button><button class="linkish icon-btn composer-close" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+          <div class="cap-bar-row composer-input-row"><textarea class="field composer-field" rows="1" placeholder="Type a message…"></textarea></div>
+          <div class="cap-bar-row composer-actions"><button class="linkish icon-btn composer-mic" type="button"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></button><button class="act act-primary composer-send" type="button">Send</button></div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu"><div class="footer-left-group"></div><div class="footer-centre"></div><div class="footer-extras"></div></div></div>
+      </div></div></div>
+    </div>
+  </div>
+
+  <!-- ======================================================= PROPOSED -->
+  <p class="mk-rowtitle">Proposed — composer</p>
+  <div class="mk-row">
+    <div>
+      <p class="mk-cap"><b>C1 · Composer while work runs.</b> No extra row and no extra chip: Send becomes a split button — the verb on the left, a small ▾ to change how it sends. No “Working on…” line and no “into …”: the page title and its “Working” word are right above.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">1 message · 6m ago</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div><button class="work work-live" type="button" aria-expanded="false"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 6m · 3 updates</span></button></div>
+        </div>
+        <div class="cap-bar composer" role="region">
+          <div class="cap-bar-row cap-bar-pill-row"><span class="pill">Reply</span><button class="composer-model-chip cap-bar-steer" type="button">Auto</button><button class="linkish icon-btn composer-close" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+          <div class="cap-bar-row composer-input-row"><textarea class="field composer-field" rows="1" placeholder="Type a message…"></textarea></div>
+          <div class="cap-bar-row composer-actions"><button class="linkish icon-btn composer-mic" type="button"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></button><span class="fu-split"><button class="act act-primary composer-send fu-send" type="button">Send</button><button class="act act-primary fu-caret" type="button" aria-label="How to send">▾</button></span></div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu"><div class="footer-left-group"></div><div class="footer-centre"></div><div class="footer-extras"></div></div></div>
+      </div></div></div>
+      <p class="mk-note">The ▾ only appears while work is running; it resets to the default (plain “Send”, the assistant decides) after each send. Only one “Auto” is left on the bar — the model picker — instead of two side by side.</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>C2 · Tapping ▾.</b> A short menu; each choice says in plain words what it does. Picking one changes the button's verb, so the button always says what will happen.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">1 message · 6m ago</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+        </div>
+        <div class="cap-bar composer" role="region">
+          <div class="cap-bar-row cap-bar-pill-row"><span class="pill">Reply</span><button class="composer-model-chip cap-bar-steer" type="button">Auto</button><button class="linkish icon-btn composer-close" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+          <div class="cap-bar-row composer-input-row"><textarea class="field composer-field" rows="1">actually use Postgres, not MySQL</textarea></div>
+          <div class="fu-menu" role="menu">
+            <button class="menu-row" role="menuitemradio" aria-checked="false" type="button"><b>Send</b><span>The assistant works out what you mean</span></button>
+            <button class="menu-row" role="menuitemradio" aria-checked="false" type="button"><b>Send after</b><span>Waits until the current work finishes</span></button>
+            <button class="menu-row" role="menuitemradio" aria-checked="true" type="button"><b>Redirect now</b><span>Stops it and continues with your change</span></button>
+            <button class="menu-row" role="menuitemradio" aria-checked="false" type="button"><b>Ask</b><span>Quick answer — the work keeps going</span></button>
+          </div>
+          <div class="cap-bar-row composer-actions"><button class="linkish icon-btn composer-mic" type="button"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></button><span class="fu-split"><button class="act act-primary composer-send fu-send" type="button">Redirect now</button><button class="act act-primary fu-caret" type="button" aria-label="How to send" aria-expanded="true">▴</button></span></div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu"><div class="footer-left-group"></div><div class="footer-centre"></div><div class="footer-extras"></div></div></div>
+      </div></div></div>
+      <p class="mk-note">The menu items are the button's own verbs: Send (the assistant decides) · Send after · Redirect now · Ask. While recording, the button reads “Stop and …” with the same verb.</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>C3 · Replying from the conversation list.</b> Here the conversation is <i>not</i> on screen, so the composer names it — in full, on its own line under the pill row (two lines at most), never cut to “Mi…”.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><span class="topbar-title">Voice Inbox</span></div></div>
+        <div class="rows">
+          <div class="row-wrap"><button class="row" type="button"><div class="row-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:3px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="row-title clamp2">Migrate the billing tables to the new schema</div></div><p class="answer clamp1 row-answer">Migration written; running the tests.</p><div class="row-meta"><span class="time-chip">6m</span><span>2 messages</span><span class="state status-attention">Working</span></div></button></div>
+          <div class="row-wrap"><button class="row" type="button"><div class="row-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:3px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="row-title clamp2">Compare flight prices to Lisbon for May</div></div><p class="answer clamp1 row-answer">Cheapest is TAP on the 14th, €182 return.</p><div class="row-meta"><span class="time-chip">2h</span><span class="state status-neutral">Ready</span></div></button></div>
+        </div>
+        <div class="cap-bar composer" role="region">
+          <div class="cap-bar-row cap-bar-pill-row"><span class="pill">Reply</span><button class="composer-model-chip cap-bar-steer" type="button">Auto</button><button class="linkish icon-btn composer-close" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+          <p class="cap-bar-target clamp2">Replying to: Migrate the billing tables to the new schema</p>
+          <div class="cap-bar-row composer-input-row"><textarea class="field composer-field" rows="1" placeholder="Type a message…"></textarea></div>
+          <div class="cap-bar-row composer-actions"><button class="linkish icon-btn composer-mic" type="button"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></button><span class="fu-split"><button class="act act-primary composer-send fu-send" type="button">Send</button><button class="act act-primary fu-caret" type="button" aria-label="How to send">▾</button></span></div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu"><div class="footer-left-group"></div><div class="footer-centre"></div><div class="footer-extras"></div></div></div>
+      </div></div></div>
+      <p class="mk-note">The same line serves a feedback capture (“About: …”). This line is already in the app (v230); the split Send button is the proposal.</p>
+    </div>
+  </div>
+
+  <p class="mk-rowtitle">Proposed — the conversation</p>
+  <div class="mk-row">
+    <div>
+      <p class="mk-cap"><b>V1 · Two queued messages and an automatic redirect.</b> A queued message gets no status line — just a dimmed text and one word, “Queued”, at the end of its own line. The redirect countdown and its Undo sit right where you just sent — where your eye and thumb already are.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">4 messages · just now</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div><button class="work work-live" type="button" aria-expanded="false"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 7m · 4 updates</span></button></div>
+
+          <div class="fu-msg fu-queued-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+          </div>
+          <div class="fu-msg fu-queued-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">and bump the version to 2.4</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+          </div>
+
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">actually use Postgres, not MySQL</div></div>
+            <div class="fu-status fu-pending"><span class="fu-word">↪ Redirecting in 7 s</span><button class="fu-act" type="button">Undo</button></div>
+            <div class="fu-countrow"><div class="fu-count"><i></i></div><span class="fu-why-cap">sounds like a change</span></div>
+          </div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu">
+          <div class="footer-left-group"><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg></button></div>
+          <div class="footer-centre"><button class="mic-btn mic-btn-sm" type="button"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button></div>
+          <div class="footer-extras"><button class="linkish faded icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg></button></div>
+        </div></div>
+      </div></div></div>
+      <p class="mk-note">Tap any follow-up for its options (no “⋯” buttons): Redirect now · Ask instead · Edit · Remove — only the ones that apply. When it goes in, “Queued” simply disappears. A decision the assistant made explains itself in one phrase (“sounds like…”); one you made needs none.</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>V2 · A quick question.</b> The answer goes right under the question, where you're looking, with where it came from. The work log keeps one small line at that moment, so the history of the work stays complete.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">3 messages · just now</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div>
+            <button class="work work-live" type="button" aria-expanded="true"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 9m · 4 updates</span></button>
+            <div class="work-log" style="margin-top:10px">
+              <div class="work-line"><div class="work-line-head"><span class="work-line-text">Wrote migration 0042</span><span class="work-line-time">5m ago</span></div></div>
+              <div class="work-line"><div class="work-line-head"><span class="work-line-text">Running the test suite</span><span class="work-line-time">2m ago</span></div></div>
+              <div class="work-line fu-mark"><div class="work-line-head"><span class="work-line-text"><span class="fu-glyph">💬</span> You asked how far along it was ↓</span><span class="work-line-time">1m ago</span></div></div>
+              <div class="work-line"><div class="work-line-head"><span class="work-line-text">Fixing the invoice tests</span><span class="work-line-time">just now</span></div></div>
+            </div>
+          </div>
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">how far along is it?</div></div>
+            <div class="fu-answer">
+              <p>About halfway. The migration is written and the tests are running — 3 of 41 failing so far, all in invoices. Nothing needed from you.</p>
+              <span class="meta">Quick answer from the live Claude session · the work kept going</span>
+            </div>
+          </div>
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">thanks</div></div>
+            <div class="fu-status fu-done"><span class="fu-word">✓ Seen</span></div>
+          </div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu">
+          <div class="footer-left-group"><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg></button></div>
+          <div class="footer-centre"><button class="mic-btn mic-btn-sm" type="button"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button></div>
+          <div class="footer-extras"><button class="linkish faded icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg></button></div>
+        </div></div>
+      </div></div></div>
+      <p class="mk-note">“Ask the worker instead” is in the message's options (tap the message). Tapping the work-log line scrolls to the answer. The purple edge is the one visual that means “quick answer” everywhere.</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>V3 · After the redirect went through.</b> The correction and the two queued messages went into the same turn: their “Queued” tags are gone, the work toggle says “3 messages together”, and only the correction keeps a faint line. The work log marks the moment of the change.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root compact-footer">
+        <div class="topbar"><div class="topbar-left"><button class="back icon-btn" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim"><path d="M15 18l-6-6 6-6"/></svg></button></div></div>
+        <div class="summary">
+          <div class="row-head"><span class="meta">4 messages · just now</span><span class="row-head-state"><span class="state status-attention">Working</span></span></div>
+          <p class="title clamp2">Migrate the billing tables to the new schema</p>
+        </div>
+        <div class="log">
+          <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">Migrate the billing tables to the new schema and run the tests</div></div>
+          <div>
+            <button class="work work-live" type="button" aria-expanded="true"><span class="live-dot"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="work-chevron tone-faint"><path d="M9 6l6 6-6 6"/></svg><span class="meta">Worked for 8m · 5 updates · 3 messages together</span></button>
+            <div class="work-log" style="margin-top:10px">
+              <div class="work-line"><div class="work-line-head"><span class="work-line-text">Wrote migration 0042</span><span class="work-line-time">6m ago</span></div></div>
+              <div class="work-line fu-mark fu-redir"><div class="work-line-head"><span class="work-line-text"><span class="fu-glyph">↪</span> Redirected by you — continuing the same session with your change</span><span class="work-line-time">1m ago</span></div></div>
+              <div class="work-line"><div class="work-line-head"><span class="work-line-text">Switching the connection pool to Postgres</span><span class="work-line-time">just now</span></div></div>
+            </div>
+          </div>
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">actually use Postgres, not MySQL</div></div>
+            <div class="fu-status fu-done"><span class="fu-word">↪ Redirected</span><span class="fu-detail">· being applied now</span></div>
+          </div>
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div></div>
+          </div>
+          <div class="fu-msg">
+            <div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">and bump the version to 2.4</div></div>
+            
+          </div>
+        </div>
+        <div class="footer footer-compact"><div class="footer-row footer-compact-row footer-menu">
+          <div class="footer-left-group"><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg></button></div>
+          <div class="footer-centre"><button class="mic-btn mic-btn-sm" type="button"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg></button></div>
+          <div class="footer-extras"><button class="linkish faded icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button><button class="linkish icon-btn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg></button></div>
+        </div></div>
+      </div></div></div>
+      <p class="mk-note">Cross-CLI variant of the work-log line: “↪ Redirected by you — Codex continues from Claude's session”.</p>
+    </div>
+
+    <div>
+      <p class="mk-cap"><b>V4 · Every status, one line each.</b> An icon plus 1–3 words, then optional detail and at most one action. The colour is the meaning.</p>
+      <div class="mk-phone"><div class="mk-scroll"><div class="view-root" style="padding:24px var(--pad)">
+        <div class="log" style="padding:0; gap:10px">
+          <div class="fu-status fu-done" style="margin-left:0"><span class="fu-word"><span class="fu-dot"></span> Reading…</span><span class="fu-detail">· 1–3 s after sending</span></div>
+          <div class="turn-said fu-queued-msg"><div class="said" style="font-size:15px">a queued message</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+          <div class="turn-said fu-queued-msg"><div class="said" style="font-size:15px">queued because the assistant was unavailable</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+          <div class="fu-status fu-pending" style="margin-left:0"><span class="fu-word">↪ Redirecting in 7 s</span><button class="fu-act" type="button">Undo</button><span class="fu-detail">(+ countdown bar, reason as its caption)</span></div>
+          <div class="fu-status fu-pending" style="margin-left:0"><span class="fu-word">↪ Redirecting…</span><span class="fu-detail">· stopping the current step</span></div>
+          <div class="fu-status fu-done" style="margin-left:0"><span class="fu-word">↪ Redirected</span><span class="fu-detail">· being applied now</span></div>
+          <div class="fu-status fu-done" style="margin-left:0"><span class="fu-word">↪ Redirected</span><span class="fu-detail">· Codex continues from Claude's session</span></div>
+                    <div class="fu-status fu-ask" style="margin-left:0"><span class="fu-word">💬 Answering…</span></div>
+          <div class="fu-status fu-done" style="margin-left:0"><span class="fu-word">✓ Seen</span></div>
+          <div class="fu-status fu-done" style="margin-left:0"><span class="fu-word">Removed</span></div>
+          <div class="fu-status fu-pending" style="margin-left:0"><span class="fu-word">Couldn't deliver</span><button class="fu-act" type="button">Retry</button></div>
+          <p class="meta" style="line-height:1.5; margin-top:14px">Not shown any more: “Next up / goes in when…” sentences and “Picked up” (the tag disappearing says it), “1st in line” (all queued messages go in together), the running task's title (it's already the page title), and a standing “decided by” line (an automatic decision explains itself in one phrase; a decision you made needs none).</p>
+        </div>
+      </div></div></div>
+    </div>
+  </div>
+
+  <p class="mk-rowtitle">Queued — three compact options (A recommended)</p>
+  <div class="mk-row">
+    <div>
+      <p class="mk-cap"><b>Q · The same two queued messages, three ways.</b> None adds a line; none says more than one word.</p>
+      <div class="mk-phone" style="height:560px"><div class="mk-scroll"><div class="view-root" style="padding:20px 0 0">
+        <div class="log">
+          <p class="mk-variant">A · word tag <span>— recommended: readable at a glance, nothing to learn</span></p>
+          <div class="turn-said fu-queued-msg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+          <div class="turn-said fu-queued-msg" style="margin-top:-18px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">and bump the version to 2.4</div><span class="fu-tag"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Queued</span></div>
+
+          <p class="mk-variant">B · icon only <span>— quietest, but the clock has to be learned</span></p>
+          <div class="turn-said fu-queued-msg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div><span class="fu-icononly"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span></div>
+          <div class="turn-said fu-queued-msg" style="margin-top:-18px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">and bump the version to 2.4</div><span class="fu-icononly"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span></div>
+
+          <p class="mk-variant">C · one word underneath <span>— clear, but costs a line per message</span></p>
+          <div class="fu-msg fu-queued-msg"><div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01"/><path d="M7 14h10"/></svg><div class="said">also update the README when you're done</div></div><span class="fu-under">Queued</span></div>
+          <div class="fu-msg fu-queued-msg" style="margin-top:-14px"><div class="turn-said"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="tone-dim" style="margin-top:4px;flex:none"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg><div class="said">and bump the version to 2.4</div></div><span class="fu-under">Queued</span></div>
+        </div>
+      </div></div></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

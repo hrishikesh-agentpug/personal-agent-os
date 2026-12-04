@@ -1,0 +1,602 @@
+# ============================================================================
+# pa-framework — Root Worker & Dispatcher Configuration Template
+# ============================================================================
+# Copy this file to ~/.pa/config.yaml and customize worker commands for your OS.
+#
+# Skills Location:
+# Skills are Markdown definitions stored in ~/.pa/skills/<skill-name>/skill.md
+# (or $PA_HOME/skills/<skill-name>/skill.md). Run `pa list` to discover all skills.
+
+# Worker-slot concurrency is capped by env vars, not this file: PA_MAX_CONCURRENT_WORKERS
+# is the ceiling, and with dynamic slots on (default) the effective cap floats between
+# it and PA_SLOTS_MIN, which is only reached when the machine is under pressure.
+# See docs/CONFIGURATION.md "Resource tuning env vars".
+# concurrency_limit (top-level key, absent by default) caps parallel skills in
+# pa catchup; absent = follows the dynamic worker-slot cap above.
+# Per-model concurrency (how many runs of ONE model group run at once) is also
+# env-driven: PA_MODEL_CAP_DEFAULT and friends, see docs/CONFIGURATION.md
+# "Resource tuning env vars". It needs no entry in this file.
+# Adding a CLI: `pa cli add <name>` writes a manifest and appends the worker
+# block, router rows and sync wrapper for you (docs/cli-onboarding.md); hand-
+# editing the workers below stays supported.
+# Optional per-worker field `stream_dialect: agy | kilo`: parse this worker's
+# stdout with the agy or kilo stream parser even when its name is not one of
+# the built-in dialect names (absent or null = parse by worker name, as before).
+workers:
+  # === claude (Priority 1 — Anthropic Claude Code CLI) ===
+  - name: claude
+    command: claude
+    args:
+      - "-p"
+      - "--dangerously-skip-permissions"
+      - "--output-format"
+      - "stream-json"
+      - "--input-format"
+      - "stream-json"
+      - "--verbose"
+    input_mode: stdin-json
+    output_format: stream-json
+    check: claude --version
+    rate_limit_patterns:
+      - "rate limit"
+      - "token limit"
+      - "quota exceeded"
+      - "Usage limit"
+      - "hit your limit"
+      - "429"
+    priority: 1
+    state_dir: "~/.claude/projects"
+    state_pattern: "*.jsonl"
+    tunables:
+      # `model:` values are provenance; dispatch resolves via the routing brain
+      # from the live catalog + Model Settings toggles.
+      model:
+        args: ["--model", "{value}"]
+        description: "Claude model name (sonnet, opus, haiku)."
+      effort:
+        args: ["--effort", "{value}"]
+        values: [low, medium, high, max]
+        description: "Reasoning effort level."
+
+  # === codex (Priority 2 — OpenAI Codex CLI) ===
+  - name: codex
+    command: codex
+    args:
+      - "exec"
+      - "--dangerously-bypass-approvals-and-sandbox"
+      - "--color"
+      - "never"
+      - "--json"
+      - "-"
+    input_mode: stdin-text
+    output_format: stream-json
+    check: codex --version
+    check_timeout: 15
+    rate_limit_patterns:
+      - "hit your usage limit"
+      - "rate limit"
+      - "quota exceeded"
+      - "429"
+    # Auth-refusal gate (2026-10-16): error-channel phrases whose match routes a
+    # failed dispatch to the auth classifier; a confirmed auth-error AUTO-BENCHES
+    # the worker (6h, same rate-limit-state.json store as quota benches — every
+    # dispatch fails over until the bench expires or a signed-in relogin
+    # (`pa auth relogin`) clears it). The pattern hit alone never benches.
+    # Absent/empty = no auth scan.
+    auth_patterns:
+      - "401"
+      - "unauthorized"
+      - "missing bearer"
+      - "not logged in"
+      - "please sign in"
+    priority: 2
+    state_dir: "~/.codex"
+    state_pattern: "state_5.sqlite"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        description: "OpenAI model name."
+      effort:
+        args: ["-c", "model_reasoning_effort={value}"]
+        values: [minimal, low, medium, high]
+        description: "Reasoning effort configuration."
+
+  # === agy (Priority 3 — Antigravity CLI / Gemini 3.x Flash) ===
+  # Antigravity CLI (agy) — setup-required; the dispatcher skips it if not installed.
+  - name: agy
+    command: agy
+    args:
+      - "--dangerously-skip-permissions"
+      - "--print-timeout"
+      - "65m"
+      - "-p"
+      - "{prompt}"
+    input_mode: arg
+    output_format: plain-text
+    check: agy --version
+    check_timeout: 10
+    rate_limit_patterns:
+      - "RESOURCE_EXHAUSTED"
+      - "429"
+    priority: 3
+    # manual_only: true   # OPTIONAL: exclude this worker from automatic
+    #                     # failover ordering — it runs ONLY when a dispatch
+    #                     # explicitly names it (skill `worker:` frontmatter,
+    #                     # bot /agent pick, or worker_pin).
+    state_dir: "~/.gemini/antigravity-cli/conversations"
+    state_pattern: "*.db"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        values:
+          - "gemini-3.8-flash-high"
+          - "gemini-3.8-flash-medium"
+          - "gemini-3.8-flash-low"
+          - "gemini-3.7-flash-high"
+          - "gemini-3.7-flash-medium"
+          - "gemini-3.7-flash-low"
+          - "claude-sonnet-4-6"
+        description: "Model selection for Antigravity CLI."
+
+  # === zclaude (Priority 4 — Extended Claude CLI Wrapper) ===
+  # zclaude — example Claude-compatible wrapper CLI; setup-required.
+  - name: zclaude
+    command: zclaude
+    args:
+      - "-p"
+      - "--dangerously-skip-permissions"
+      - "--output-format"
+      - "stream-json"
+      - "--input-format"
+      - "stream-json"
+      - "--verbose"
+    input_mode: stdin-json
+    output_format: stream-json
+    check: zclaude --version
+    rate_limit_patterns:
+      - "rate limit"
+      - "token limit"
+      - "quota exceeded"
+      - "Usage limit"
+      - "hit your limit"
+      - "429"
+    priority: 4
+    state_dir: "~/.claude/projects"
+    state_pattern: "*.jsonl"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        description: "Claude model name (sonnet, opus, haiku)."
+      effort:
+        args: ["--effort", "{value}"]
+        values: [low, medium, high, max]
+        description: "Reasoning effort level."
+
+  # === devin (Priority 5 — Devin CLI / Codeium cloud) ===
+  # devin — setup-required; the dispatcher skips it if not installed.
+  # Requires: the `devin` CLI on PATH; see `docs/INSTALL.md` §3.
+  # Auth: sign in once with the devin CLI itself; pa never stores the credential.
+  # Workspace trust: --respect-workspace-trust false required for non-interactive.
+  - name: devin
+    # Only the secrets named here reach this worker's environment (secret names are
+    # [A-Z0-9_]+ keys in ~/.pa/secrets.env); omit the field to pass all of them.
+    secret_allowlist: [MY_PROVIDER_API_KEY]
+    command: devin
+    args:
+      - "--permission-mode"
+      - "dangerous"
+      - "--respect-workspace-trust"
+      - "false"
+      - "--prompt-file"
+      - "{prompt_file}"
+      - "-p"
+    input_mode: arg
+    output_format: plain-text
+    check: devin version
+    check_timeout: 15
+    rate_limit_patterns:
+      - "rate limit"
+      - "quota exceeded"
+      - "429"
+      - "usage limit"
+      - "out of credits"
+      - "insufficient balance"
+    priority: 5
+    state_dir: "~/AppData/Roaming/devin/cli"
+    state_pattern: "*.json"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        description: "Devin model (e.g. adaptive, claude-sonnet-4, claude-opus-4.6)."
+    # Usage on the Models page (optional). `command` must print the Devin status
+    # line, e.g. "Pro · 91% remaining (resets in 15h 57m)". There is NO default:
+    # /usage is interactive-only, and a guessed `devin -p /usage` may run as a
+    # billed prompt. Without `command` the block is dropped with a warning.
+    # quota:
+    #   source: devin-usage
+    #   command: ["python", "-I", "pa/scripts/devin-usage-print.py"]
+    #   poll_every_minutes: 30
+
+  # === opencode (Priority 8 — headless `run`, manual-only) ===
+  # opencode 2.1.4. `--format json` emits the typed NDJSON envelope (top-level
+  # `sessionID`, prose on `text` parts, and a typed `error` event carrying
+  # `retryAfterMs` for the free-tier window). `--standalone` uses a private
+  # server instead of the shared background service.
+  # NO `--model` pin: opencode's own default is a free model; pin one with the
+  # `model` tunable. opencode 2 has no `--variant` flag (use `model#variant`).
+  - name: opencode
+    command: node
+    args:
+      - "pa/scripts/opencode-free-models.js"
+      - run
+      - --standalone
+      - --format
+      - json
+      - --auto
+      - "{prompt}"
+    input_mode: arg
+    output_format: stream-json
+    check: opencode --version
+    check_timeout: 20
+    # The CLI logs the free-tier 429 to its own log and then HANGS (it never
+    # prints it on stderr), so pa reads that log at settle and benches the
+    # worker for its free-tier window. This deadline bounds the one slow probe.
+    first_output_ms: 45000
+    rate_limit_patterns:
+      - "rate limit"
+      - "Free usage limit"
+      - "quota"
+      - "429"
+    priority: 8
+    manual_only: true
+    state_dir: "~/.local/share/opencode"
+    state_pattern: "opencode.db"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        description: "Model in provider/model format (opencode/<name>), optionally with #variant (opencode 2 syntax). Unset = opencode's own default (a free model)."
+
+  # === kilo (Priority 9 — Kilo Code CLI headless `run`, manual-only until proven) ===
+  # Kilo Code is an opencode fork. Unlike opencode's block above, its
+  # `--format json` envelope IS parsed: worker-exec's kilo dialect reads the
+  # top-level `sessionID` (captured for resume) and `text` parts (the reply).
+  # Default model: kilo/kilo-auto/free — the auto-routed FREE pool, so no paid
+  # model is selected implicitly. Resume: `-s <sessionID>`.
+  - name: kilo
+    command: kilo
+    args:
+      - run
+      - --format
+      - json
+      - --model
+      - kilo/kilo-auto/free
+      - --auto
+      - "{prompt}"
+    input_mode: arg
+    output_format: stream-json
+    check: kilo --version
+    check_timeout: 20
+    rate_limit_patterns:
+      - "rate limit"
+      - "quota"
+      - "429"
+      - "free tier"
+    priority: 9
+    manual_only: true
+    state_dir: "~/.local/share/kilo"
+    state_pattern: "kilo.db"
+    tunables:
+      model:
+        args: ["--model", "{value}"]
+        description: "Kilo model in provider/model format. Default kilo/kilo-auto/free (auto-routed free pool); paid tiers are kilo/kilo-auto/balanced|efficient|frontier|small."
+      effort:
+        args: ["--variant", "{value}"]
+        values: [minimal, low, medium, high, max]
+        description: "Reasoning-effort variant (--variant). Provider-specific: models without variant support ignore it."
+
+# === Stuck Agent Evaluator ===
+evaluator:
+  worker: claude
+  timeout: 60
+
+# === Background Maintenance Jobs ===
+maintenance:
+  session-gc: { enabled: true, every: 6h }
+  archive-prune: { enabled: true, every: 1h }
+  # A maintenance override may only disable a job (enabled: false) or change its cadence (every).
+  nonpaged-pool-watch: { enabled: true, every: 15m }
+
+# === usage (optional) ===
+# Track token usage and set budget alerts. The `pa costs` command reports
+# usage rollups by worker, model, and skill. The budget_monthly_usd field is
+# parsed but budget alerting is not implemented yet — reserved for future budget alerts.
+# usage:
+#   budget_monthly_usd: 100   # optional monthly USD budget; alerting not implemented yet
+
+# === Model Pricing (per-million-token USD) ===
+# Optional price overrides for `pa costs` dollar estimates. All keys are worker or model names.
+# Worker-level fallbacks (agy, zclaude) price records that carry no model field.
+# Input/output/cache_read are per million tokens. Thinking bills at output rate.
+# Cache_read defaults to 0 when omitted. Values are list prices verified 2026-08-27 (gemini-3.8 verified 2026-09-04).
+# model_pricing:
+#   agy:                    { input: 0.75, output: 3.75, cache_read: 0.075 }  # = gemini-3.8-flash
+#   zclaude:                { input: 1.40, output: 4.40, cache_read: 0.26 }   # = glm-5.3
+#   claude-opus-4-6:        { input: 5,    output: 25,   cache_read: 0.50 }
+#   claude-sonnet-4-6:      { input: 3,    output: 15,   cache_read: 0.30 }
+#   claude-sonnet-5:        { input: 2,    output: 10,   cache_read: 0.20 }
+#   claude-haiku-4-5:       { input: 1,    output: 5,    cache_read: 0.10 }
+#   gemini-3.8-flash:       { input: 0.75, output: 3.75, cache_read: 0.075 }
+#   gemini-3.7-flash:       { input: 0.75, output: 3.75, cache_read: 0.075 }
+#   gemini-3.6-flash:       { input: 0.75, output: 3.75, cache_read: 0.075 }
+#   gemini-3.5-flash:       { input: 1.50, output: 9.00, cache_read: 0.15 }
+#   gemini-3.5-flash-lite:  { input: 0.30, output: 2.50, cache_read: 0.03 }
+#   gemini-2.5-flash:       { input: 0.30, output: 2.50, cache_read: 0.03 }
+#   gemini-2.5-flash-lite:  { input: 0.10, output: 0.40, cache_read: 0.01 }
+#   glm-5.3:                { input: 1.40, output: 4.40, cache_read: 0.26 }
+#   glm-5.2:                { input: 1.40, output: 4.40, cache_read: 0.26 }
+#   glm-5.1:                { input: 1.40, output: 4.40, cache_read: 0.26 }
+#   glm-5:                  { input: 1.00, output: 3.20, cache_read: 0.20 }
+#   glm-4.7:                { input: 0.60, output: 2.20, cache_read: 0.11 }
+
+# === git workflow (persona switch) ===
+# pa ships run-only by default: no skill commits, pushes, or reverts on your
+# behalf. Skills probe with: pa git-guard. When enabled, your assistant also
+# keeps its own work saved: an end-of-day commit lands once a day when you
+# are idle (git_workflow.commit), on the branch this checkout already uses.
+# This file ships run-only (enabled: false). `pa init --provision` (answer
+# yes) opts an own-repo/fork clone in; explicit false always wins over
+# auto-detection (C13 — the scaffold never auto-enables).
+git_workflow:
+  enabled: false
+  # commit: end_of_day   # end_of_day | manual | off — the nightly auto-commit
+  # report: quiet        # quiet | summary | full — what the nightly commit reports
+  # push: false         # the nightly cadence can also push origin/main once a day
+  # (through the push skill's full gate; opt-in — see docs/DEPLOYMENT.md § pa update)
+
+# Bus delivery (optional): the bus-deliver maintenance job injects queued bus mail
+# into live opencode sessions (bus inject capability). Delivery is always on;
+# the only setting is opencode.endpoint_pins.
+bus_delivery:
+  opencode:
+    endpoint_pins: []   # e.g. ["http://127.0.0.1:4096"] — loopback URLs only
+# Per-arm delivery follows each CLI's manifest `delivery` block (written by
+# `pa cli add`, kept in <PA_HOME>/cli-fleet/<name>.json):
+#   "delivery": {"arm": "http-post|claude-pipe|hook-event|drain-only",
+#                "listener_flag": "--port 0", "pipe_family": false}
+# `http-post` = the CLI ships an HTTP listener (opencode); `claude-pipe` = the
+# messaging-pipe protocol (Claude family; `pipe_family: true` joins it);
+# `hook-event` = no live injection, mail lands at the CLI's own hook events;
+# `drain-only` = queue only. A CLI with neither a built-in arm nor a manifest
+# row is `drain-only`.
+
+# === idle gate (optional) ===
+# Skills declaring run_when: idle (and maintenance jobs declaring runWhen: 'idle')
+# wait until you are idle, then run; if you never go idle they run anyway once
+# their deadline passes. Idle = no chat or app turn, no agent-session activity
+# and no keyboard or mouse input for idle_after_minutes. PA_IDLE_GATE=0 in the
+# catchup process environment switches the gate off (gated work runs on schedule).
+# idle:
+#   idle_after_minutes: 30   # quiet this long counts as idle (5-720)
+#   deadline_hours: 6        # a gated run waits at most this long after it falls due (up to 24)
+#   input_source: auto       # auto = read OS keyboard/mouse idle (Windows only); off = never
+
+# === Voice Message Transcription ===
+transcription:
+  engine_preference: auto
+  worker_mode: spawn
+  cloud_order: [groq, openai, deepgram]
+  language: null
+
+# === Conversation channels (pwa-only posture — telegram-elimination wave, 2026-11-14) ===
+# 'pwa' is the ONLY channel: voice-inbox dispatches land on pwa lanes and topic
+# mints land in the 0_<seq> lane space ("0_0" is the seeded inbox lane). A
+# literal `enabled: false` on the pwa block disables the channel engine
+# (rollback: PA_VOICE_INBOX_ENGINE=0 has the same effect). A `telegram` mint
+# request — or any non-'pwa' default_mint_channel — REFUSES (the caller falls
+# back to its --topic bucket / exits 2); frozen channel:'telegram' registry
+# rows still resolve read-only. An ABSENT `channels:` block defaults to
+# pwa-on / mint-pwa (the framework contract change of the elimination wave).
+# See docs/CONFIGURATION.md § ChannelsConfig.
+channels:
+  default_mint_channel: pwa
+  pwa:
+    enabled: true
+    default_conversation: "0_0"
+voice_inbox:
+  inbox_topic: "0_0"               # the seeded pwa inbox lane; server refuses to start without it
+
+# === Voice inbox app (projects/voice-inbox) — OPTIONAL KEYS ===
+# Optional keys below merge into the ACTIVE voice_inbox block above —
+# uncomment what you need, don't duplicate the block (a second `voice_inbox:`
+# mapping is a YAML duplicate key). Env overrides: VOICE_INBOX_PORT,
+# VOICE_INBOX_INBOX_TOPIC, VOICE_INBOX_MIN_AUDIO_BYTES, VOICE_INBOX_JWT_SECRET.
+# voice_inbox:
+#   port: 8787                      # binds 127.0.0.1 only
+#   max_upload_mb: 25
+#   session_ttl_hours: 168          # pairing session lifetime (7 days)
+#   pairing_ttl_minutes: 10         # one-time pairing-code lifetime
+#   filing_placement: shadow        # skill deliverables with no home ask the routing brain where they belong (shadow = record only; live = place them in an area; they never join an existing conversation)
+#   min_audio_bytes: 8192           # AI-223: uploads under this are rejected (400) at POST /tasks
+#   default_topic: "CHATID_THREADID" # optional; default topic for unmatched requests (default: inbox chat thread 0)
+#   needs_you_stale_ms: 86400000    # WP-8: parked asks/awaiting members decay Needs You -> Waiting (env VOICE_INBOX_NEEDS_YOU_STALE_MS; clamp 1 min - 30 d)
+#   steer_resume: false             # Redirect-now on a resumable same-CLI session stops and resumes it instead of cancelling (default false)
+
+# === Voice inbox cloud gateway (optional; projects/voice-inbox cloud-gateway wave) ===
+# Present keys enable the gateway surfaces; an absent or null block leaves every
+# gateway surface disabled (zero upgrade change). Full keys/validation:
+# docs/voice-inbox-config.md § Cloud gateway.
+# voice_inbox:
+#   gateway:
+#     url: https://<gateway-host>          # the gateway's own origin; must equal the pass iss
+#     instance_id: personal-pc             # /^[a-z0-9][a-z0-9-]{2,31}$/
+#     label: Personal                      # 1..40 chars, no control chars
+#     direct_origin: https://<node>.<tailnet>.ts.net
+#     relay_origin: https://<relay-host>   # optional
+#     pass_keys:                           # 1..4 EC P-256 public JWKs (kids unique)
+#       - { kid: k-20261120-ab12, kty: EC, crv: P-256, x: <43 b64url>, y: <43 b64url> }
+#     publish: true                        # optional, default true
+# Secrets (in ~/.pa/secrets.env, never in this file): PA_GATEWAY_ENROL_TOKEN
+# (descriptor publish) and GOOGLE_SSO_CLIENT_ID (accepted Google audience).
+# There is NO owner key: the owner link is set at enrolment
+# (gateway_setup.mjs enrol --owner, personal home only); a leftover owner:
+# line is ignored like any unknown key.
+
+# === Reading list alert destination (optional; read by the reading-list-manager
+# scripts straight from ~/.pa/config.yaml — python-only namespace, no PaConfig
+# field) ===
+# reading_list_manager:
+#   alert_conversation: "0_0"   # ^-?\d+_\d+$ key; a 0_<seq> key delivers the
+#                              # alert as a voice-inbox pwa card. Absent →
+#                              # channels.pwa.default_conversation → loud
+#                              # refusal (WP-08 ladder). Anything else
+#                              # warns+drops.
+
+# === Voice-inbox deterministic fallback (pa host job "voice-inbox-fallback") ===
+# Optional. The job's numeric thresholds are env vars — see .env.example section 9 —
+# this is the one structured knob: a transcript keyword -> topic map, checked before
+# falling back to the inbox chat's general-knowledge topic. Empty (the default) always
+# falls through.
+# voice_inbox_fallback:
+#   keyword_topics: {}
+#   # keyword_topics:
+#   #   invoice: "CHATID_THREADID"   # lowercase substring match, first match wins
+
+# === Topic routing (optional) ===
+# support: the FALLBACK topic receiving land-or-discard triage for dirty
+# working-tree paths the daily-recon sweep cannot attribute to an owner.
+# Format "<chatId>_<threadId>", e.g. "310_5".
+#
+# Before falling back to `support`, resolution consults the optional
+# topic-ownership registry at ~/.pa/topic-ownership-registry.json — a JSON
+# object keyed "<chatId>_<threadId>"; each row may list repo-relative `owned`
+# path prefixes (segment-matched: the prefix itself or anything under it), and
+# at most one row may carry role: "catch-all". Resolution order everywhere:
+# registry catch-all row -> this `support` knob -> unset. A missing or corrupt
+# registry degrades to the `support` fallback (fail-to-empty). With neither
+# set: unattributed paths are counted in daily-recon.json's unknown_n (and
+# surfaced by the weekly ops digest) but no task is filed.
+# === topic taxonomy (fixed; optional) ===
+# Standing areas come from the universal seed (pa bot setup-topics) and the
+# nightly consolidation sorts the bucket. Absent block = mint_policy fixed:
+# runtime callers never mint standing areas; a refused mint files into the
+# bucket and records an area_proposed event. See docs/topics-taxonomy.md.
+topics:
+  support: "310_5"
+#   mint_policy: fixed        # 'fixed' (default) | 'open'
+#   hidden_areas: []          # seed_ids forced hidden; "!<seed_id>" forces visible
+#   consolidation: {}         # twelve numeric knobs; defaults in docs/topics-taxonomy.md
+
+# === worker constraint rules (optional) ===
+# Deterministic worker rules applied to every dispatch (skills, chat turns,
+# app lanes) with no model call. demote = try the worker last while the
+# window is open; ban = never dispatch to it while the window is open (an
+# explicit pin cannot override a ban). Windows are UTC: days 0-6 (0 = Sunday),
+# start_hour 0-23 inclusive, end_hour 1-24 exclusive. Without a rules: key, an
+# model_router block demotes its zai_workers inside
+# cost_tier.peak_window_utc; rules: [] turns every rule off.
+# cost_tier:
+#   peak_window_utc: { days: [1, 2, 3, 4, 5], start_hour: 6, end_hour: 10 }
+#   rules:
+#     - workers: [zclaude]
+#       window: { days: [1, 2, 3, 4, 5], start_hour: 6, end_hour: 10 }
+#       action: demote
+
+# === routing policy in plain language (optional) ===
+# Write how you want assistants chosen in ~/.pa/routing-policy.md. With
+# policy.enabled the routing-policy-cycle job turns it into the settings below,
+# checks them against the real router, applies them with a one-tap undo, and
+# reports each change in the app. scoring ranks candidates by fit, likelihood,
+# remaining allowance and your order; quota tells it where allowance is read.
+# See docs/routing-policy.md. Merge into your model_router: block.
+# model_router:
+#   policy:
+#     enabled: false
+#     auto_apply: true          # false = every change waits for your tap
+#     tap_required: [ban, manual_only, priority]
+#     undo_retention_days: 7
+#   scoring:
+#     min_headroom: { default: 0.10 }
+# workers:
+#   - name: <worker>
+#     quota: { source: estimate, plan: [{ window: 7d, limit: 1200, unit: wall_minutes, reset: rolling }] }
+
+# === Capability provision (pa init --provision, 2026-09-18) ===
+# `pa init --provision` generates a workers: block for the CLIs/kinds you
+# accept (written to ~/.pa/config.yaml.provisioned for review before merging
+# here) and always keeps a local delivery floor: notifications also land as
+# files under ~/.pa/outbox/ even with no Telegram configured. The generated
+# block carries PATH-resolved commands and env-var NAMES only — never a key
+# value or an absolute machine path. See docs/CONFIGURATION.md
+# "Capability provision (pa init --provision)".
+
+# === Model router (2026-09-18; commented out = zero behavior) ===
+# Optional per-turn router (the only turn router). Block ABSENT = no router:
+# the deterministic floor (plus lane pins) serves. Block PRESENT = the router
+# decides on every surface and channel and logs each decision to
+# ~/.pa/model-router-shadow.jsonl. Pins never steer TURN DISPATCH on
+# router-decided turns (command handlers keep parsing and replying, and
+# landed pins keep working as stickiness incumbents).
+#model_router:
+#  judge: typesafe              # only supported value this wave
+#  state_max_chars: 4000        # max classified-source text fed to the classifier
+#  context_max_chars: 2000      # max prior-turn digest chars
+#  topic_max_chars: 300         # max topic name+description chars
+#  zai_workers:                 # workers billed on the shared z.ai quota — moved to the
+#    - zclaude                  #   END of the candidate order inside the peak window
+#  sticky: true                 # conversation stickiness (default ON): keep the incumbent
+#                              #   worker while the turn's needs stay inside its envelope;
+#                              #   escapes are capability-UP / unavailable / peak-zai-last only
+#  effort_ratchet:              # effort stickiness (always on): ratchet the needs
+#                              #   score per thread — up on any higher turn, down only after
+#    down_after_consecutive_lows: 2  #   k consecutive prior turns each scored below the held
+#                              #   level (default 2, clamped 1..10). Holds effort steady to
+#                              #   avoid prompt-cache busts; affects ONLY effort projection —
+#                              #   the capability envelope always sees the raw score.
+#  table:                       # policy table — config ORDER IS THE RANK; first satisfying row wins.
+#    - worker: agy              #   "cheapest" = rank order, never a price number.
+#      max_tier: quick_lookup   #   one of quick_lookup | standard | deep_reasoning | rich_toolchain
+#      max_score: 1             #   highest effort score (1-5) this row can express
+#    - worker: codex
+#      model: gpt-5-codex       # optional; omitted = the worker's configured default model
+#      max_tier: rich_toolchain
+#      max_score: 5
+#  effort_projection:           # per-worker effort-score -> native effort-knob value
+#    codex:
+#      tunable: effort          # effort | none (none = knobless worker, explicit recategorize)
+#      map: { 1: minimal, 2: low, 3: medium, 4: medium, 5: high }
+#    devin:
+#      tunable: none
+#  shadow_path: <absolute path>  # omit for the default ~/.pa/model-router-shadow.jsonl; a RELATIVE value resolves against the process CWD, not ~/.pa
+#  availability_ttl_ms: 5000   # availability-cache TTL in ms (0 disables = always fresh);
+#                              #   env PA_MODEL_ROUTER_AVAILABILITY_TTL_MS overrides
+#  placement:                  # placement-candidate caps (reader + prompt section)
+#    candidate_cap: 25         # candidates kept, most-recently-updated first (current conversation exempt)
+#    goal_chars: 80            # per-candidate goal cap in the prompt section
+#    section_chars: 2400       # whole-candidates-section cap; candidates dropped tail-first
+#    area_section_chars: 3000  # whole-areas-section cap for the placement question; areas dropped tail-first
+#  confidence_floor: 0.9        # placement-confidence label only (never escalates): below = 'low' (PA_ROUTING_CONFIDENCE)
+#  ladder:                      # fallback ladder: rung 2 = a backup judge (always on) when the classifier cannot answer
+#    judge_fallback:
+#      worker: <name>           # optional pin; default = the first healthy, non-manual-only table row
+#      timeout_ms: 90000        # the judge's whole budget; past it the deterministic floor serves (rung 3)
+#      max_concurrent: 2        # machine-wide judge slots; a busy judge skips to the floor
+
+# === self-improver systemic detection (optional, 2026-09-28) ===
+# Deterministic failure-family detectors feed a second, id-free alert-census
+# source (24h window) into the nightly self-improver report. Report-only by
+# default — no family auto-applies a code fix unless listed below. Block
+# absent = the defaults shown.
+#self_improver:
+#  systemic:
+#    enabled: true                # false disables the nightly detector pass
+#    window_hours: 24             # detector lookback window (1-72)
+#    max_catchup_hours: 72        # cap when catching up a missed window (1-168)
+#    auto_apply_families: []      # family keys allowed to auto-apply a code fix
+#    report_only_paths: []        # extra repo-relative paths forced report-only
+#    complaints:
+#      file_after_hours: 24       # hours an open complaint cluster stays unfiled
+#      lookback_days: 7           # complaint lookback window
+#      # baseline_after:          # ISO date; complaints before it are never filed
+#    backlog_max_per_night: 5     # cap on backlog fragments filed per night
+#    dlq_tail_bytes: 8388608      # DLQ tail read cap for the D5 detector (8 MiB)
+#    detector_budget_ms: 2000     # cooperative per-detector time budget

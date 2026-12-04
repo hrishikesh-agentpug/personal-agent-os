@@ -1,0 +1,22 @@
+# Edge relay for voice-inbox (or any localhost HTTP service): a stable
+# <name>.<subdomain>.workers.dev URL backed by long-poll pull. The home
+# machine's poller (scripts/relay_poller.mjs) fetches work; nothing inbound
+# ever reaches the home network. Free tier only: SQLite-backed Durable Object,
+# R2 bucket, workers.dev URL.
+#
+# Copy to wrangler.toml (gitignored) — scripts/relay_setup.mjs does this and
+# fills the live values. bucket_name below is a placeholder the setup rewrites.
+# NO wrangler migration needed — hibernating WS is runtime API on the existing
+# SQLite-backed Mailbox class; [[migrations]] must not be added.
+name = "voice-inbox-relay"
+main = "worker.js"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "MAILBOX"
+class_name = "Mailbox"
+
+[[r2_buckets]]
+binding = "RELAY_BUCKET"
+bucket_name = "voice-inbox-relay-bucket"

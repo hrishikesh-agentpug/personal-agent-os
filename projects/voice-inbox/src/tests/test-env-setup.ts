@@ -1,0 +1,19 @@
+// vi suite preload (account-isolation WP-17, SPEC §3.12 item 4): pins the WHOLE RUN's PA_HOME
+// to a per-process temp dir before any test file loads, mirroring pa/tests/test-env-setup.ts's
+// unconditional pin. Without it, a test that never sets PA_HOME (or a fire-and-forget write
+// that outlives its test) reaches the real ~/.pa. Tests that set their own PA_HOME are
+// unaffected; per-test overrides still win. DO NOT REGRESS to a conditional guard.
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const suiteHome = mkdtempSync(join(tmpdir(), 'vi-suite-'));
+process.env.PA_HOME = suiteHome;
+
+process.on('exit', () => {
+  try {
+    rmSync(suiteHome, { recursive: true, force: true });
+  } catch {
+    // Leftover temp dir is harmless; the OS reclaims it.
+  }
+});

@@ -1,0 +1,11 @@
+# Member dispatch fence
+
+Detail moved out of pa/CLAUDE.md (2026-12-01 shorten pass); pointer: pa/CLAUDE.md "Member dispatch fence".
+
+## § member-dispatch-fence — member env, CLI gate and consumer-side enforcement (2026-11-23/24)
+
+Moved verbatim from pa/CLAUDE.md, 2026-12-01.
+
+- **Member dispatch fence (privacy-fence follow-ups, 2026-11-23/24; state: plans/2026-11-19-member-tenant-leak-LANDING-STATE.md (archived; not in this repo))**: `lib/member-env.ts` = default-deny secret allowlist + `memberEnvBlanks` (personal keys, server credentials incl. `VOICE_INBOX_JWT_SECRET`); a member path MUST pass an OBJECT env, because `workers.ts` treats undefined as every secret. `lib/member-cli-gate.ts` = `pa` deny-by-default except four shapes (`browser ensure`, `ping`, `run-tracked`, `watch add`; member capabilities wave 2026-11-30), each scoped to her own tenant/tasks/notes folder through `lib/member-scope.ts`; the read-guard hook mirrors the table (`MEMBER_PA_SUBCOMMANDS`, pinned equal by `member-cli-gate.test.ts`; adding a shape is a design decision). A command-text env fence in the hook is defeatable (quote-splitting, a script from her own folder), so every scope/port/path a member command reads is enforced in the CONSUMER too (bridge pins the vi port, `isInsideMemberSpace` realpaths, live `navigate` refuses private hosts for members); the hook's run-tracked walk mirrors `parseRunTrackedArgs`' value-taking options — update both together. `lib/member-gate.ts`: typed-route role reads fail CLOSED and member rows skip the rung-2 judge (`'no-judge'`); fixtures with no ledger inject `tenantRoleFn: () => 'operator'`. Flipping a fail-open default to closed: run EVERY suite importing the module (`grep -l <module> pa/tests/*.ts`), never just the builder's list (12 reds went unseen once).
+
+- **The read-guard is a command-text filter, never a member security boundary.** It runs on the same OS user as the member's shell, so inline interpreters (`node -e`, `python -c`) that clear the member role variable, quote or glob splits of a guarded path, and a shell that reaches the browser debugging port all get past it. A hard boundary needs a separate OS account; until then the consumer-side enforcement above is the real fence and the hook only narrows accidents.

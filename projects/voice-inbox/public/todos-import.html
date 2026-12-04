@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Generic same-origin to-do transfer page (WP-1, 2026-11-13). The payload
+       rides the URL hash as a URL-encoded JSON array of strings; todos-import.js
+       merges it into the app's local to-do list and clears the hash. No
+       third-party origins, no inline script/style, no stylesheet link - the
+       page renders unstyled by design. All dynamic content is built with
+       createElement/textContent only. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+  <title>Add to-dos</title>
+  <script src="./todos-import.js" defer></script>
+</head>
+<body>
+  <h1>Add to-dos</h1>
+  <main id="app"></main>
+</body>
+</html>

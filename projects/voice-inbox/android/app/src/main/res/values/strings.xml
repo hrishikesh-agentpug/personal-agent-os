@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">Voice Inbox</string>
+  <string name="service_notification_title">Voice Inbox</string>
+  <string name="service_notification_text">Watching for questions and answers</string>
+  <string name="signin_notification_title">Voice Inbox needs you to sign in</string>
+  <string name="signin_notification_text">Notifications are paused. Open the app and enter a pairing code.</string>
+  <string name="hide_notice_title">Hide the always-on notice?</string>
+  <string name="hide_notice_text">Voice Inbox keeps a small line in your notification panel while it watches for new questions and answers in the background. You can switch that line off — it is one toggle on the next screen. Alerts for new questions and answers keep arriving either way.</string>
+  <string name="hide_notice_action">Hide it</string>
+  <string name="hide_notice_later">Not now</string>
+  <string name="hide_notice_done">The always-on notice is off. New alerts still arrive.</string>
+  <string name="dictation_bubble_enabled">Dictation bubble enabled</string>
+  <string name="dictation_recording">Recording…</string>
+  <string name="dictation_complete">Dictation complete</string>
+  <string name="dictation_failed">Dictation failed</string>
+  <string name="dictation_copied">Copied — paste where you were typing</string>
+  <string name="dictation_channel_name">Dictation</string>
+  <string name="dictation_notif_processing">Turning speech into text…</string>
+  <string name="dictation_notif_starting">Dictation starting…</string>
+  <string name="dictation_bubble_content_desc">Dictation bubble — tap to start or stop voice input</string>
+  <string name="dictation_accessibility_service_description">Types the dictated text into the field you were in. It never reads keystrokes.</string>
+  <string name="dictation_need_mic_permission">Microphone permission is off — open the app to allow it</string>
+  <string name="dictation_need_signin">Sign in to the Voice Inbox app first</string>
+  <string name="dictation_record_failed">Recording failed</string>
+  <string name="dictation_still_transcribing">Still transcribing — try again shortly</string>
+  <string name="dictation_still_working">Still working on your last clip — one moment</string>
+  <string name="dictation_setup_title">Set up dictation</string>
+  <string name="dictation_setup_overlay_missing">Allow \'Display over other apps\' so the mic bubble can float over other apps.</string>
+  <string name="dictation_setup_a11y_missing">Turn on the Voice Inbox accessibility service so your words land in the field you are typing in.</string>
+  <string name="dictation_setup_a11y_restricted">If Voice Inbox is greyed out with \'Restricted setting\', open App info, tap the three-dot menu, and choose \'Allow restricted settings\' first.</string>
+  <string name="dictation_setup_btn_overlay">Allow display over other apps</string>
+  <string name="dictation_setup_btn_a11y">Turn on accessibility service</string>
+  <string name="dictation_setup_btn_later">Not now</string>
+  <string name="dictation_setup_a11y_toast">In the list that opens, find Voice Inbox and turn it on.</string>
+  <string name="unreachable_title">Can\'t reach %1$s</string>
+  <string name="unreachable_body">Your assistant\'s computer is not answering. Check that it is on, then try again.</string>
+  <string name="unreachable_retry">Try again</string>
+  <string name="backup_toast">Using the backup connection</string>
+  <string name="direct_back_toast">Tailscale is back — using it again</string>
+  <string name="profiles_title">Profiles</string>
+  <string name="profiles_dictation">Dictation goes to: %1$s</string>
+  <string name="profiles_add">Sign in to another account</string>
+  <string name="profile_shortcut_missing">That profile is no longer on this phone.</string>
+  <string name="signin_failed">Sign-in did not finish. Try again.</string>
+</resources>

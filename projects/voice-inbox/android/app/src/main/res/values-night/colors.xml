@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark scheme: the PWA's own dark ground (#0e1217 — its dark theme-color
+     meta), so the window behind the WebView matches the app. -->
+<resources>
+  <color name="ground">#0e1217</color>
+</resources>

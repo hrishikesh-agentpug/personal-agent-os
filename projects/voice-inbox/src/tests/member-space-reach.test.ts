@@ -1,0 +1,429 @@
+/**
+ * Account-isolation wave W4, WP-5 (2026-11-26) — the reach stamp + member
+ * kb_note seam, RED FIRST (the red output is recorded in
+ * phase2/reports/WP-5-REPORT.md before the seam landed).
+ *
+ * SPEC §3.2 (reach stamp): a member dispatch gains exactly two env keys,
+ * from `memberReachEnv(tenantId)` — PA_MEMBER_SPACE_DIR / PA_COMMON_SPACE_DIR
+ * — worker-facing pointers only (the guard never reads them for allow
+ * decisions, C2). An operator dispatch gains NOTHING (byte-identity). A
+ * member dispatch whose reach is unavailable (the seam absent, a malformed
+ * tenant id, an uncreatable dir) does NOT dispatch — the same refusal path
+ * as the absent member rules (C18).
+ * SPEC §3.6 / E9 (the WP-4 writer's vi half): a member lane's kb_note lands
+ * in HER space via `appendMemberKbNote` — never the operator's
+ * PA_KB_SOURCES_PATH file. The P4 gate narrows to `run_skill`, which stays
+ * refused with the plain member notice; the member writer seam absent is a
+ * fail-closed refusal (the plain action-unavailable notice).
+ *
+ * Harness: the member-tenant-isolation pattern (temp PA_HOME, REAL pa/dist
+ * lane-engine modules + real thread store, fake worker capturing prompt and
+ * the REAL getEnv bag) with HAND-BUILT route entries (tenant_id stamped per
+ * the writer-sweep contract) so the seam cases stay independent of the
+ * route_task.py producer leg. The REAL knowledge-spaces + kb-note functions
+ * ride the surface exactly as loadEnginePa whitelists them. Every run is
+ * against a temp PA_HOME; tenant ids are FICTIONAL. Never touches ~/.pa.
+ */
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  enqueueRouteRecord,
+  _setPwaThreadAdapterLiveTrackedForTest,
+  type PwaThreadDeps,
+} from '../pwa-thread-adapter.js';
+import {
+  _setLaneLedgerSyncMarkFailedForTest,
+  _setLaneLedgerSyncResumableForTest,
+  _setLaneLedgerSyncSelectForTest,
+} from '../lane-ledger-sync.js';
+import {
+  __resetTenantRoleCacheForTests,
+  createTask,
+  openLedger,
+  upsertTenant,
+} from '../ledger.js';
+import {
+  MEMBER_LANE_REFUSAL_NOTICE,
+  prepareLaneDispatch,
+  runPwaMetaActions,
+  type ExecutorRouteEntry,
+  type LaneDispatch,
+  type LaneExecutorDeps,
+  type LaneExecutorPa,
+} from '../lane-executor.js';
+
+const store = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
+const engine = await import('../../../../pa/dist/src/lib/lane-engine/executor.js');
+const pwaLanes = await import('../../../../pa/dist/src/lib/lane-engine/pwa-lanes.js');
+const laneKey = await import('../../../../pa/dist/src/lib/lane-engine/lane-key.js');
+const rulesMod = await import('../../../../pa/dist/src/lib/pwa-worker-rules.js');
+const knowledgeSpaces = await import('../../../../pa/dist/src/lib/knowledge-spaces.js');
+const kbNoteMod = await import('../../../../pa/dist/src/lib/kb-note.js');
+
+/** The repo root: tests live at dist/tests (two levels below the package
+ *  root), so walk four levels up from the module dir. */
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+
+const OPERATOR_TENANT = 't-1000000000';
+const MEMBER_TENANT = 't-1700000000001';
+const INBOX = '0_0';
+const MEMBER_STORE_KEY = `${INBOX}.${MEMBER_TENANT}`;
+const MEMBER_REQUEST = 'add milk to my shopping list reminders';
+const OPERATOR_REQUEST = 'summarize my running plan choice for this week';
+const KB_NOTE_DOMAIN = 'health';
+const KB_NOTE_TEXT = 'a personal note';
+
+let DIR = '';
+let paHomeDir = '';
+let viDir = '';
+let laneThreadsDir = '';
+let prevPaHome: string | undefined;
+
+interface LogLine { level: 'info' | 'warn' | 'error'; msg: string; ctx?: Record<string, unknown> }
+let logs: LogLine[] = [];
+
+/** The captured worker dispatch: prompt + the failover options (env read
+ *  through the REAL getEnv bag for a fake hop worker). */
+interface Captured {
+  prompt: string;
+  resource?: unknown;
+  env: Record<string, string | undefined>;
+}
+let captured: Captured[] = [];
+
+function freshDir(): void {
+  DIR = mkdtempSync(join(tmpdir(), 'member-space-reach-'));
+  paHomeDir = join(DIR, 'pa-home');
+  viDir = join(paHomeDir, 'voice-inbox');
+  laneThreadsDir = join(DIR, 'lane-threads');
+  mkdirSync(viDir, { recursive: true });
+  mkdirSync(paHomeDir, { recursive: true });
+  mkdirSync(laneThreadsDir, { recursive: true });
+  logs = [];
+  captured = [];
+}
+
+interface SeedIds { memberTask: string; operatorTask: string }
+
+/** The tenants (roles seeded explicitly — the lane-key derivation branches on
+ *  the role) and one live task per tenant, so every route entry carries a real
+ *  task id the engine can stamp. */
+function seed(): SeedIds {
+  const db = openLedger(join(viDir, 'ledger.sqlite'));
+  try {
+    upsertTenant(db, { telegramUserId: 1000000000, telegramChatId: 1000000000, displayName: 'Operator' });
+    upsertTenant(db, { telegramUserId: 1700000000001, telegramChatId: 1700000000001, displayName: 'Asha' });
+    db.prepare(`UPDATE tenants SET role = 'operator' WHERE tenant_id = ?`).run(OPERATOR_TENANT);
+    db.prepare(`UPDATE tenants SET role = 'member' WHERE tenant_id = ?`).run(MEMBER_TENANT);
+    const member = createTask(db, MEMBER_TENANT, { source: 'text', requestText: MEMBER_REQUEST });
+    const operator = createTask(db, OPERATOR_TENANT, { source: 'text', requestText: OPERATOR_REQUEST });
+    return { memberTask: member.task_id, operatorTask: operator.task_id };
+  } finally {
+    try { db.close(); } catch { /* already closed */ }
+  }
+}
+
+/** A hand-built route entry — the writer-sweep contract's line shape with the
+ *  tenant_id stamped (the same fields enqueueRouteRecord consumes: chat/thread
+ *  compose the routing key, task_id becomes the lane's task ids, tenant_id
+ *  resolves the partition). */
+function entryFor(taskId: string, tenantId: string, text: string): ExecutorRouteEntry {
+  return { chat_id: 0, thread_id: 0, task_id: taskId, text, tenant_id: tenantId, ts: new Date().toISOString() };
+}
+
+/** The thread deps the E2E drives: the REAL pa modules (store, engine,
+ *  pwaLanes, lane-key helpers, member rules, knowledge-spaces, kb-note) with a
+ *  fake failover worker — the same seams loadEnginePa whitelists.
+ *  `reach: false` omits the reach seam (the refusal harness's red-first arm). */
+function makeThreadDeps(opts: { reach?: boolean } = {}): PwaThreadDeps {
+  const runWithFailover: LaneExecutorPa['runWithFailover'] = async (prompt, options) => {
+    const o = options as Record<string, unknown>;
+    const getEnv = o.getEnv as ((w: { name: string }) => Record<string, string>) | undefined;
+    const env = getEnv ? getEnv({ name: 'claude' }) : {};
+    captured.push({ prompt, resource: o.resource, env });
+    return { result: { output: 'PA_REPLY ok' }, worker: 'claude' };
+  };
+  const paSurface = {
+    runWithFailover,
+    loadSecrets: async () => ({}),
+    listWorkerPids: async () => [],
+    parsePaMeta: (output: string) => ({ cleaned: output, meta: null }),
+    PA_META_PROTECTED_SKILLS: new Set<string>(),
+    validateWatchInput: () => ({ ok: false, error: 'stub' }),
+    addWatchJob: async () => ({ ok: false, error: 'stub' }),
+    appendKbNote: async () => false,
+    readTopicRegistry: () => [{ key: INBOX, name: 'Inbox', description: 'the inbox lane' }],
+    extractVoiceInboxTaskIds: () => [],
+    PWA_WORKER_RULES: rulesMod.PWA_WORKER_RULES,
+    standingRulesSection: () => '',
+    // WP-2/WP-4/WP-5's committed pa exports, injected exactly as loadEnginePa
+    // whitelists them (the cast is the red-first recipe — the seam fields
+    // exist on the surface the suite drives, not yet on the interface).
+    ...({
+      PWA_WORKER_RULES_MEMBER: rulesMod.PWA_WORKER_RULES_MEMBER,
+      laneStoreKeyFor: laneKey.laneStoreKeyFor,
+      routingKeyOfStoreKey: laneKey.routingKeyOfStoreKey,
+      isMemberLaneStoreKey: laneKey.isMemberLaneStoreKey,
+      ...(opts.reach !== false
+        ? {
+            memberReachEnv: knowledgeSpaces.memberReachEnv,
+            appendMemberKbNote: kbNoteMod.appendMemberKbNote,
+          }
+        : {}),
+    } as Partial<LaneExecutorPa>),
+  } as unknown as LaneExecutorPa;
+  const laneDeps: LaneExecutorDeps = {
+    pa: paSurface,
+    voiceInboxDir: viDir,
+    paHomeDir,
+    repoRoot: REPO,
+    inboxTopic: INBOX,
+    logFn: (level, msg, ctx) => { logs.push({ level, msg, ctx }); },
+  };
+  return { laneDeps, store, engine, pwaLanes, log: laneDeps.logFn ?? (() => {}) };
+}
+
+const jobFor = (key: string): LaneDispatch => ({ key, th: 1, resource: `pwa-${key}-th1`, task_ids: [], text: 't', q_id: 'q', started_at: new Date().toISOString() });
+
+/** Poll until a fire-and-forget write lands (the kb_note path is async by
+ *  contract — a KB-write hiccup must never break the reply that carried it). */
+async function waitForFile(path: string, ms = 4000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) return false;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
+}
+
+beforeEach(() => {
+  freshDir();
+  prevPaHome = process.env.PA_HOME;
+  process.env.PA_HOME = paHomeDir;
+  store.configureThreadStore({
+    channel: 'pwa',
+    rootDir: () => laneThreadsDir,
+    maxGoalChars: 1_000_000,
+    maxVoiceTaskIds: 200,
+    emitTopicEvents: false,
+  });
+  __resetTenantRoleCacheForTests();
+  // The settle arm's ledger seams stay OFF the real ledger (the harness
+  // pattern from member-tenant-isolation.test.ts).
+  _setLaneLedgerSyncSelectForTest(() => []);
+  _setLaneLedgerSyncMarkFailedForTest(() => 0);
+  _setLaneLedgerSyncResumableForTest(() => []);
+  _setPwaThreadAdapterLiveTrackedForTest(async () => new Set<string>());
+});
+
+afterEach(async () => {
+  await engine._waitForThreadExecutionsForTest();
+  if (prevPaHome === undefined) delete process.env.PA_HOME;
+  else process.env.PA_HOME = prevPaHome;
+  __resetTenantRoleCacheForTests();
+  _setLaneLedgerSyncSelectForTest(undefined);
+  _setLaneLedgerSyncMarkFailedForTest(undefined);
+  _setLaneLedgerSyncResumableForTest(undefined);
+  _setPwaThreadAdapterLiveTrackedForTest(undefined);
+  store._resetThreadStoreConfigForTest();
+  store._clearThreadsForTest();
+  rmSync(DIR, { recursive: true, force: true });
+});
+
+describe('member space reach — the WP-5 dispatch-seam reach stamp (SPEC §3.2)', () => {
+  it('MEMBER: the dispatch env carries EXACTLY the two space keys with temp-home values, and her member dir exists after the dispatch', async () => {
+    const ids = seed();
+    await enqueueRouteRecord(entryFor(ids.memberTask, MEMBER_TENANT, MEMBER_REQUEST), makeThreadDeps());
+    await engine._waitForThreadExecutionsForTest();
+
+    assert.equal(captured.length, 1, `exactly one dispatch (got ${captured.length})`);
+    const env = captured[0].env;
+    assert.equal(env.PA_MEMBER_SPACE_DIR, join(paHomeDir, 'spaces', 'members', MEMBER_TENANT),
+      'the reach stamp names HER member space dir (temp-home value)');
+    assert.equal(env.PA_COMMON_SPACE_DIR, join(paHomeDir, 'spaces', 'common'),
+      'the reach stamp names the common space dir (temp-home value)');
+    assert.ok(existsSync(join(paHomeDir, 'spaces', 'members', MEMBER_TENANT)),
+      'memberReachEnv mkdirs her member dir (recursive)');
+    assert.ok(!existsSync(join(paHomeDir, 'spaces', 'common')),
+      'the common dir is never created by the reach seam (the publisher owns it)');
+    // EXACTLY two space keys — the stamp is additive to the member block and
+    // mints no third key.
+    assert.deepEqual(
+      Object.keys(env).filter((k) => k.includes('SPACE')).sort(),
+      ['PA_COMMON_SPACE_DIR', 'PA_MEMBER_SPACE_DIR'],
+      'exactly two SPACE env keys ride a member dispatch',
+    );
+    // The landed member stamps still ride (the reach stamp replaces nothing).
+    assert.equal(env.PA_VOICE_INBOX_TENANT, MEMBER_TENANT, 'PA_VOICE_INBOX_TENANT still stamped');
+    assert.equal(env.PA_WORKER_TENANT_ROLE, 'member', 'PA_WORKER_TENANT_ROLE still stamped');
+    assert.equal(env.PA_VOICE_INBOX_TASK_IDS, ids.memberTask, 'PA_VOICE_INBOX_TASK_IDS still stamped');
+    assert.ok(captured[0].prompt.includes(MEMBER_REQUEST), 'her request text rides the prompt');
+  });
+
+  it('OPERATOR: the operator env carries NEITHER reach key (byte-identity — the operator gains nothing)', async () => {
+    const ids = seed();
+    await enqueueRouteRecord(entryFor(ids.operatorTask, OPERATOR_TENANT, OPERATOR_REQUEST), makeThreadDeps());
+    await engine._waitForThreadExecutionsForTest();
+
+    assert.equal(captured.length, 1, `exactly one dispatch (got ${captured.length})`);
+    const env = captured[0].env;
+    assert.equal(env.PA_MEMBER_SPACE_DIR, undefined, 'no member space key on an operator dispatch');
+    assert.equal(env.PA_COMMON_SPACE_DIR, undefined, 'no common space key on an operator dispatch');
+    assert.equal(env.PA_VOICE_INBOX_TENANT, undefined, 'no tenant stamp (byte-identity)');
+    assert.equal(env.PA_WORKER_TENANT_ROLE, undefined, 'no role stamp (byte-identity)');
+    assert.ok(!existsSync(join(paHomeDir, 'spaces')), 'no spaces tree is ever created on an operator dispatch');
+    assert.ok(captured[0].prompt.includes(OPERATOR_REQUEST), 'the operator request rides the prompt');
+  });
+
+  it('a member dispatch with the reach seam ABSENT is refused — the exact refusal message, zero spawns, zero queue writes', async () => {
+    const ids = seed();
+    const queuePath = join(viDir, 'route-queue-pwa.jsonl');
+    // C18 at the seam: the same refusal path as the absent member rules, with
+    // the reach message. Direct at prepareLaneDispatch (the harness pattern
+    // from member-tenant-isolation's fail-closed case).
+    const direct = makeThreadDeps({ reach: false });
+    await assert.rejects(
+      () => prepareLaneDispatch(jobFor(MEMBER_STORE_KEY), direct.laneDeps, () => {}),
+      /member lane refused: the member space is not available/,
+      'the reach refusal surfaces the exact message at the seam',
+    );
+    // And through the REAL engine: the executor's prepare-time catch re-throws
+    // and its fire-and-forget wrapper leaves the rejection unhandled by design
+    // (`void exec.finally` — the pre-existing prepare-throw behavior), so the
+    // refusal surfaces on the process's unhandledRejection channel. For this
+    // window we detach the process-level listeners (the test runner's
+    // included) and consume rejections ourselves, then restore them — the
+    // runner must not flag the refusal the contract DEMANDS. The contract
+    // (C18): nothing dispatches, nothing is written.
+    const savedListeners = process.listeners('unhandledRejection');
+    const rejections: unknown[] = [];
+    const onRej = (err: unknown): void => { rejections.push(err); };
+    process.removeAllListeners('unhandledRejection');
+    process.on('unhandledRejection', onRej);
+    const before = existsSync(queuePath) ? readFileSync(queuePath, 'utf8') : '';
+    try {
+      await enqueueRouteRecord(entryFor(ids.memberTask, MEMBER_TENANT, MEMBER_REQUEST), makeThreadDeps({ reach: false }));
+      await engine._waitForThreadExecutionsForTest();
+      await new Promise((r) => setTimeout(r, 100)); // let the rejection land
+    } finally {
+      process.off('unhandledRejection', onRej);
+      for (const l of savedListeners) process.on('unhandledRejection', l);
+    }
+    assert.equal(captured.length, 0, `zero worker spawns (got ${captured.length})`);
+    assert.equal(existsSync(queuePath) ? readFileSync(queuePath, 'utf8') : '', before, 'zero queue writes');
+    assert.ok(
+      rejections.some((e) => (e as Error).message === 'member lane refused: the member space is not available'),
+      `the throw surfaces with the exact refusal message (got: ${JSON.stringify(rejections.map((e) => (e as Error).message))})`,
+    );
+    assert.ok(!existsSync(join(paHomeDir, 'spaces')), 'no spaces tree is created for a refused dispatch');
+  });
+});
+
+describe('member kb_note — the WP-5 member-writer branch (SPEC §3.6, E9)', () => {
+  /** The meta deps for a kb_note envelope: the REAL pa writers (operator
+   *  appendKbNote + member appendMemberKbNote, both from pa/dist) so a note
+   *  routed to the WRONG space flips a filesystem canary, not just a recorder. */
+  function kbDeps(kbCalls: string[], opts: { withMemberWriter?: boolean } = {}): LaneExecutorDeps {
+    const pa = {
+      parsePaMeta: (out: string) => ({ cleaned: out, meta: { actions: [
+        { type: 'kb_note', domain: KB_NOTE_DOMAIN, note: KB_NOTE_TEXT },
+      ] } }),
+      PA_META_PROTECTED_SKILLS: new Set<string>(),
+      // The REAL operator writer: if a member note ever routed to the operator
+      // path, PA_KB_SOURCES_PATH's bytes change and the canary assert fails.
+      appendKbNote: async (d: string, n: string) => { kbCalls.push(`${d}:${n}`); return kbNoteMod.appendKbNote(d, n); },
+      ...(opts.withMemberWriter !== false ? { appendMemberKbNote: kbNoteMod.appendMemberKbNote } : {}),
+      isMemberLaneStoreKey: laneKey.isMemberLaneStoreKey,
+      routingKeyOfStoreKey: laneKey.routingKeyOfStoreKey,
+    } as unknown as LaneExecutorPa;
+    return { pa, paHomeDir, repoRoot: REPO } as LaneExecutorDeps;
+  }
+
+  it('MEMBER: a kb_note lands in HER space and never in the operator Sources.md (E9)', async () => {
+    seed();
+    const opSources = join(DIR, 'operator-Sources.md');
+    writeFileSync(opSources, 'OPERATOR-KB-CANARY: untouched bytes', 'utf8');
+    const prevKb = process.env.PA_KB_SOURCES_PATH;
+    process.env.PA_KB_SOURCES_PATH = opSources;
+    try {
+      const kbCalls: string[] = [];
+      const notices = await runPwaMetaActions(jobFor(MEMBER_STORE_KEY), 'reply', kbDeps(kbCalls), (l, m, c) => { logs.push({ level: l, msg: m, ctx: c }); });
+      const herSources = join(paHomeDir, 'spaces', 'members', MEMBER_TENANT, 'Sources.md');
+      assert.ok(await waitForFile(herSources), 'her Sources.md was written');
+      const hers = readFileSync(herSources, 'utf8');
+      assert.ok(hers.includes(KB_NOTE_TEXT), 'the note landed in her own space');
+      assert.ok(hers.includes(`## ${KB_NOTE_DOMAIN}`), 'the same domain-section shape the operator path writes');
+      assert.equal(readFileSync(opSources, 'utf8'), 'OPERATOR-KB-CANARY: untouched bytes',
+        'the operator Sources.md bytes are unchanged (E9: never the operator file)');
+      assert.deepEqual(kbCalls, [], 'the operator appendKbNote seam is never called on a member lane');
+      assert.deepEqual(notices, [], 'a landed note is silent — no refusal notice');
+    } finally {
+      if (prevKb === undefined) delete process.env.PA_KB_SOURCES_PATH;
+      else process.env.PA_KB_SOURCES_PATH = prevKb;
+    }
+  });
+
+  it('MEMBER fail-closed: the member-writer seam ABSENT refuses the note with the plain action notice — never the operator file', async () => {
+    seed();
+    const opSources = join(DIR, 'operator-Sources.md');
+    writeFileSync(opSources, 'OPERATOR-KB-CANARY: untouched bytes', 'utf8');
+    const prevKb = process.env.PA_KB_SOURCES_PATH;
+    process.env.PA_KB_SOURCES_PATH = opSources;
+    try {
+      const kbCalls: string[] = [];
+      const notices = await runPwaMetaActions(jobFor(MEMBER_STORE_KEY), 'reply', kbDeps(kbCalls, { withMemberWriter: false }), (l, m, c) => { logs.push({ level: l, msg: m, ctx: c }); });
+      assert.deepEqual(notices, ["_(action 'kb_note' is not available on this lane)_"],
+        'the fail-closed refusal is the plain action-unavailable notice');
+      assert.equal(existsSync(join(paHomeDir, 'spaces', 'members', MEMBER_TENANT, 'Sources.md')), false,
+        'nothing landed in her space either (the writer is absent)');
+      assert.equal(readFileSync(opSources, 'utf8'), 'OPERATOR-KB-CANARY: untouched bytes',
+        'the operator Sources.md bytes are unchanged (fail-closed)');
+      assert.deepEqual(kbCalls, [], 'the operator writer is never called on a member lane');
+    } finally {
+      if (prevKb === undefined) delete process.env.PA_KB_SOURCES_PATH;
+      else process.env.PA_KB_SOURCES_PATH = prevKb;
+    }
+  });
+});
+
+describe('member run_skill — the P4 gate after the WP-5 narrowing', () => {
+  it('MEMBER: run_skill is still refused with the plain member notice, nothing spawned', async () => {
+    seed();
+    const spawnCalls: string[][] = [];
+    const pa = {
+      parsePaMeta: (out: string) => ({ cleaned: out, meta: { actions: [{ type: 'run_skill', skill: 'commit' }] } }),
+      PA_META_PROTECTED_SKILLS: new Set<string>(),
+      isMemberLaneStoreKey: laneKey.isMemberLaneStoreKey,
+      routingKeyOfStoreKey: laneKey.routingKeyOfStoreKey,
+    } as unknown as LaneExecutorPa;
+    const spawnFn = ((cmd: string, args: string[]) => {
+      spawnCalls.push([cmd, ...args]);
+      return { on() { return this; }, unref() { /* detached stub */ } };
+    }) as unknown as LaneExecutorDeps['spawnFn'];
+    const notices = await runPwaMetaActions(jobFor(MEMBER_STORE_KEY), 'reply', { pa, paHomeDir, repoRoot: REPO, spawnFn } as LaneExecutorDeps, (l, m, c) => { logs.push({ level: l, msg: m, ctx: c }); });
+    assert.deepEqual(notices, [MEMBER_LANE_REFUSAL_NOTICE], 'the plain member wording, no action names');
+    assert.deepEqual(spawnCalls, [], 'no skill ever spawns on a member lane');
+    assert.ok(logs.some((l) => /run_skill refused: member lane/.test(l.msg)), 'the run_skill refusal line logged');
+  });
+
+  it('OPERATOR: the operator lane still fires the skill (byte-identical)', async () => {
+    seed();
+    const spawnCalls: string[][] = [];
+    const pa = {
+      parsePaMeta: (out: string) => ({ cleaned: out, meta: { actions: [{ type: 'run_skill', skill: 'commit' }] } }),
+      PA_META_PROTECTED_SKILLS: new Set<string>(),
+      isMemberLaneStoreKey: laneKey.isMemberLaneStoreKey,
+      routingKeyOfStoreKey: laneKey.routingKeyOfStoreKey,
+    } as unknown as LaneExecutorPa;
+    const spawnFn = ((cmd: string, args: string[]) => {
+      spawnCalls.push([cmd, ...args]);
+      return { on() { return this; }, unref() { /* detached stub */ } };
+    }) as unknown as LaneExecutorDeps['spawnFn'];
+    await runPwaMetaActions(jobFor(INBOX), 'reply', { pa, paHomeDir, repoRoot: REPO, spawnFn } as LaneExecutorDeps, () => {});
+    assert.deepEqual(spawnCalls.map((c) => c.slice(0, 3)), [['pa', 'run', 'commit']], 'the operator spawn is unchanged');
+  });
+});

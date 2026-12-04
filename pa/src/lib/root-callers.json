@@ -1,0 +1,633 @@
+{
+  "version": 1,
+  "enforce": {},
+  "files": {
+    "pa/bin/pa.ts": {
+      "sites": [
+        {
+          "fn": "mcpManifestCommand",
+          "class": "F",
+          "why": "builds the path to pa/mcp/server.mjs, a framework asset"
+        }
+      ]
+    },
+    "pa/src/commands/auth.ts": {
+      "sites": [
+        {
+          "fn": "waitSubcommand",
+          "class": "F",
+          "why": "loads projects/voice-inbox modules from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/commands/backlog.ts": {
+      "sites": [
+        {
+          "fn": "backlogCommand",
+          "class": "P",
+          "why": "backlog verbs read and write BACKLOG.md and backlog/ in the profile repo"
+        }
+      ]
+    },
+    "pa/src/commands/claim.ts": {
+      "sites": [
+        {
+          "fn": "recentActivity",
+          "class": "SET",
+          "why": "git status of the working tree for recent activity, per repo"
+        }
+      ]
+    },
+    "pa/src/commands/cli-add.ts": {
+      "sites": [
+        {
+          "fn": "generate",
+          "class": "F",
+          "why": "writes the sync wrapper under the framework pa/scripts"
+        }
+      ]
+    },
+    "pa/src/commands/docs-lint.ts": {
+      "sites": [
+        {
+          "fn": "docsLintCommand",
+          "class": "P",
+          "why": "lints CLAUDE.md, BACKLOG.md, FILE_INVENTORY.md and backlog/ docs that live in the profile repo (also pa/CLAUDE.md, docs/ in F)"
+        }
+      ]
+    },
+    "pa/src/commands/doctor.ts": {
+      "sites": [
+        {
+          "fn": "collectProbes",
+          "class": "F",
+          "why": "reports the framework checkout path in the probe profile"
+        }
+      ]
+    },
+    "pa/src/commands/public-sync.ts": {
+      "sites": [
+        {
+          "fn": "publicSyncCommand",
+          "class": "F",
+          "why": "syncs the framework tree to the nested pa-public mirror"
+        }
+      ]
+    },
+    "pa/src/commands/reconcile.ts": {
+      "sites": [
+        {
+          "fn": "reconcileCommand",
+          "class": "SET",
+          "why": "tree-drift check, restore and merge run git per repo"
+        }
+      ]
+    },
+    "pa/src/commands/run.ts": {
+      "sites": [
+        {
+          "fn": "resolvePushLandingRepoRoot",
+          "class": "WORKDIR",
+          "why": "default cwd of the push landing check when the skill sets no cwd"
+        }
+      ]
+    },
+    "pa/src/commands/svc.ts": {
+      "sites": [
+        {
+          "fn": "darwinRelayOp",
+          "class": "F",
+          "why": "resolves voice-inbox dist/scripts for service ops"
+        },
+        {
+          "fn": "darwinViOp",
+          "class": "F",
+          "why": "resolves voice-inbox dist/scripts for service ops"
+        },
+        {
+          "fn": "defaultScriptsDir",
+          "class": "F",
+          "why": "resolves voice-inbox dist/scripts for service ops"
+        }
+      ]
+    },
+    "pa/src/commands/update.ts": {
+      "sites": [
+        {
+          "fn": "updateCommand",
+          "class": "F",
+          "why": "updates the framework checkout itself (git pull + rebuild)"
+        }
+      ]
+    },
+    "pa/src/commands/verify-install.ts": {
+      "sites": [
+        {
+          "fn": "defaultRunSkill",
+          "class": "F",
+          "why": "runs the example skill command with PA_FRAMEWORK_ROOT set to the root"
+        }
+      ]
+    },
+    "pa/src/lib/auth/auto-relogin.ts": {
+      "sites": [
+        {
+          "fn": "maybeAutoRelogin",
+          "class": "F",
+          "why": "loads voice-inbox modules from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/auth/broker-api.ts": {
+      "sites": [
+        {
+          "fn": "openModulesAndDb",
+          "class": "F",
+          "why": "loads projects/voice-inbox modules (ledger) from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/brain-sweep.ts": {
+      "sites": [
+        {
+          "fn": "runBrainSweep",
+          "class": "SET",
+          "why": "git status/add/commit of brain files per repo"
+        }
+      ]
+    },
+    "pa/src/lib/bus-queue.ts": {
+      "sites": [
+        {
+          "fn": "resolveSessionBusAddress",
+          "class": "F",
+          "why": "derives the bus address repo slug from the framework checkout name (identity only, no path read)"
+        }
+      ]
+    },
+    "pa/src/lib/conversation-events.ts": {
+      "sites": [
+        {
+          "fn": "recordConversationOps",
+          "class": "F",
+          "why": "runs projects/voice-inbox/scripts/task_steer.py"
+        }
+      ]
+    },
+    "pa/src/lib/decision-card.ts": {
+      "sites": [
+        {
+          "fn": "resolveRepoRoot",
+          "class": "F",
+          "why": "local helper resolving the framework root for voice-inbox modules and task_complete.py"
+        }
+      ]
+    },
+    "pa/src/lib/dictation-cleanup.ts": {
+      "sites": [
+        {
+          "fn": "loadDictationNameCorpus",
+          "class": "F",
+          "why": "reads pa/data/name_corpus.json"
+        }
+      ]
+    },
+    "pa/src/lib/git-guard.ts": {
+      "sites": [
+        {
+          "fn": "checkGitWorkflowAllowed",
+          "class": "SET",
+          "why": "git workflow guard runs in each repo"
+        }
+      ]
+    },
+    "pa/src/lib/idle-gate.ts": {
+      "sites": [
+        {
+          "fn": "announceGatedStart",
+          "class": "F",
+          "why": "root used only for the bus address repo slug (provisional SET corrected: no git or path access)"
+        }
+      ]
+    },
+    "pa/src/lib/integrations/catalog.ts": {
+      "sites": [
+        {
+          "fn": "repoRootDefault",
+          "class": "P",
+          "why": "mixed: overlay dir inventory/integrations-private is P, pa/integrations/catalog is F; the overlay default must move"
+        }
+      ]
+    },
+    "pa/src/lib/integrations/stubs.ts": {
+      "sites": [
+        {
+          "fn": "claudeSkillsDir",
+          "class": "P",
+          "why": "project-level <root>/.claude/skills stub dir is profile-scoped"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/backlog-fragments-drain.ts": {
+      "sites": [
+        {
+          "fn": "runBacklogFragmentsDrain",
+          "class": "P",
+          "why": "drains and commits backlog/ fragments in the profile repo"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/bus-drain.ts": {
+      "sites": [
+        {
+          "fn": "runBusDrain",
+          "class": "WORKDIR",
+          "why": "root becomes the spawned worker cwd (executeWorker)"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/clobber-sentinel.ts": {
+      "sites": [
+        {
+          "fn": "runClobberSentinel",
+          "class": "SET",
+          "why": "git tree snapshot and revert per repo"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/daily-recon.ts": {
+      "sites": [
+        {
+          "fn": "runDailyRecon",
+          "class": "P",
+          "why": "git status plus projects README lines (both roots per spec 5.7)"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/end-of-day-commit.ts": {
+      "sites": [
+        {
+          "fn": "runEndOfDayCommit",
+          "class": "SET",
+          "why": "git commit of the day per repo"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/lane-progress-watch.ts": {
+      "sites": [
+        {
+          "fn": "defaultCardFn",
+          "class": "F",
+          "why": "runs projects/voice-inbox/scripts/task_complete.py"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/lane-silence-watchdog.ts": {
+      "sites": [
+        {
+          "fn": "LANE_REPO_ROOT",
+          "class": "F",
+          "why": "scratch logs and pa/scripts/free-stack launcher paths under the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/nonpaged-pool-watch.ts": {
+      "sites": [
+        {
+          "fn": "defaultSampleFn",
+          "class": "F",
+          "why": "runs pa/scripts/pool_tags.py"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/push-flow-resume.ts": {
+      "sites": [
+        {
+          "fn": "runPushFlowResume",
+          "class": "SET",
+          "why": "resumes push cadence with cwd = repo, per repo"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/rate-limit-interpreter.ts": {
+      "sites": [
+        {
+          "fn": "defaultRunDigest",
+          "class": "F",
+          "why": "runs projects/pa-maintenance/scripts/rate_limit_digest.py"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/redteam-recurring.ts": {
+      "sites": [
+        {
+          "fn": "runRedteamRecurring",
+          "class": "F",
+          "why": "runs pa/scripts/redteam_injection.py"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/reminder-resume-drain.ts": {
+      "sites": [
+        {
+          "fn": "resumeVoiceInboxConversation",
+          "class": "F",
+          "why": "runs voice-inbox scripts to resume conversations"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/restore-drill.ts": {
+      "sites": [
+        {
+          "fn": "runRestoreDrill",
+          "class": "F",
+          "why": "runs pa/scripts/run_restore_drill.py"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/routing-policy-cycle.ts": {
+      "sites": [
+        {
+          "fn": "backlogAddSpawn",
+          "class": "F",
+          "why": "spawns pa/dist/bin/pa.js, a framework asset"
+        },
+        {
+          "fn": "repoHasBacklogDefault",
+          "class": "P",
+          "why": "probes <root>/backlog, which lives in the profile repo"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/self-improver-review.ts": {
+      "sites": [
+        {
+          "fn": "defaultCompleteTask",
+          "class": "F",
+          "why": "loads voice-inbox modules and task_complete.py from the framework checkout"
+        },
+        {
+          "fn": "getRepoRootFn",
+          "class": "F",
+          "why": "loads voice-inbox modules and task_complete.py from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/voice-inbox-fallback.ts": {
+      "sites": [
+        {
+          "fn": "runVoiceInboxFallback",
+          "class": "F",
+          "why": "loads voice-inbox modules and scripts from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/model-router/policy/compile.ts": {
+      "sites": [
+        {
+          "fn": "spawnCompile",
+          "class": "F",
+          "why": "spawns the compile script from the framework pa/dist"
+        }
+      ]
+    },
+    "pa/src/lib/model-router/profile-research.ts": {
+      "sites": [
+        {
+          "fn": "spawnResearch",
+          "class": "F",
+          "why": "spawns the research script from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/model-router/steer-resolve.ts": {
+      "sites": [
+        {
+          "fn": "resolveSteerAuto",
+          "class": "WORKDIR",
+          "why": "root is passed as the lane dispatch workdir"
+        }
+      ]
+    },
+    "pa/src/lib/observations.ts": {
+      "sites": [
+        {
+          "fn": "appendObservation",
+          "class": "SET",
+          "why": "repo identity slug of the observed edit; observations are per repo in the set"
+        },
+        {
+          "fn": "readLiveOwners",
+          "class": "SET",
+          "why": "repo identity slug of the observed edit; observations are per repo in the set"
+        },
+        {
+          "fn": "readObserved",
+          "class": "SET",
+          "why": "repo identity slug of the observed edit; observations are per repo in the set"
+        }
+      ]
+    },
+    "pa/src/lib/operator-output.ts": {
+      "sites": [
+        {
+          "fn": "deliverOperatorOutput",
+          "class": "F",
+          "why": "passes root to the PWA card transport that loads projects/voice-inbox dist and task_complete.py"
+        }
+      ]
+    },
+    "pa/src/lib/orphan-watch.ts": {
+      "sites": [
+        {
+          "fn": "landOrphanGroup",
+          "class": "SET",
+          "why": "git snapshot, orphan landing and commit per repo"
+        },
+        {
+          "fn": "runOrphanEditWatch",
+          "class": "SET",
+          "why": "git snapshot, orphan landing and commit per repo"
+        }
+      ]
+    },
+    "pa/src/lib/provision.ts": {
+      "sites": [
+        {
+          "fn": "runProvisionLadder",
+          "class": "F",
+          "why": "hook entries point at pa/scripts/hooks in the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/rollback-exec.ts": {
+      "sites": [
+        {
+          "fn": "spawnPushSkill",
+          "class": "SET",
+          "why": "spawns the push skill with cwd = repo; rollback is per repo"
+        }
+      ]
+    },
+    "pa/src/lib/self-improver-decisions.ts": {
+      "sites": [
+        {
+          "fn": "getRepoRoot",
+          "class": "SET",
+          "why": "git exec bound to the repo (rollback and decision commands)"
+        }
+      ]
+    },
+    "pa/src/lib/self-improver-review.ts": {
+      "sites": [
+        {
+          "fn": "getRepoRootFn",
+          "class": "F",
+          "why": "loads voice-inbox modules and card transport from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/topic-tasks.ts": {
+      "sites": [
+        {
+          "fn": "BRAIN_CONTRACT_DOC",
+          "class": "F",
+          "why": "reads pa/docs/thread-brain-turn-contract.md"
+        }
+      ]
+    },
+    "pa/src/lib/voice-inbox-route-retry.ts": {
+      "sites": [
+        {
+          "fn": "returnVoiceTaskForRouting",
+          "class": "F",
+          "why": "loads voice-inbox modules from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/voice-inbox-split-siblings.ts": {
+      "sites": [
+        {
+          "fn": "createSplitSiblings",
+          "class": "F",
+          "why": "loads voice-inbox modules from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/voice-inbox-transcribe-drain.ts": {
+      "sites": [
+        {
+          "fn": "createVoiceInboxTranscribeDrain",
+          "class": "F",
+          "why": "runs projects/voice-inbox transcribe scripts"
+        }
+      ]
+    },
+    "pa/src/lib/voice-inbox-typed-route-drain.ts": {
+      "sites": [
+        {
+          "fn": "createVoiceInboxTypedRouteDrain",
+          "class": "F",
+          "why": "passes root to routeVoiceInboxTaskTyped (voice-inbox package)"
+        }
+      ]
+    },
+    "pa/src/lib/voice-running-stamp.ts": {
+      "sites": [
+        {
+          "fn": "voiceInboxWorkerScriptPath",
+          "class": "F",
+          "why": "resolves projects/voice-inbox/scripts worker script path"
+        }
+      ]
+    },
+    "pa/src/lib/watch-jobs.ts": {
+      "sites": [
+        {
+          "fn": "defaultQueueExpiryEscalation",
+          "class": "F",
+          "why": "runs voice-inbox create_conversation_task.py"
+        }
+      ]
+    },
+    "pa/src/lib/worker-edit-audit.ts": {
+      "sites": [
+        {
+          "fn": "closeWindow",
+          "class": "SET",
+          "why": "git status snapshot audit per repo"
+        },
+        {
+          "fn": "openWindow",
+          "class": "SET",
+          "why": "git status snapshot audit per repo"
+        },
+        {
+          "fn": "sharedTickSnapshot",
+          "class": "SET",
+          "why": "git status snapshot audit per repo"
+        }
+      ]
+    },
+    "pa/src/scheduler.ts": {
+      "sites": [
+        {
+          "fn": "expectedCatchupWatchdogArtifact",
+          "class": "F",
+          "why": "service task arms and watchdog artifact live in the framework checkout"
+        },
+        {
+          "fn": "syncSchedulesWindows",
+          "class": "F",
+          "why": "service task arms and watchdog artifact live in the framework checkout"
+        }
+      ]
+    },
+    "pa/src/self-improver.ts": {
+      "sites": [
+        {
+          "fn": "generateProposals",
+          "class": "P",
+          "why": "census file checks are F but proposals and systemic findings write backlog fragments under the root"
+        },
+        {
+          "fn": "nightlyRun",
+          "class": "P",
+          "why": "census file checks are F but proposals and systemic findings write backlog fragments under the root"
+        },
+        {
+          "fn": "nightlyRun ]",
+          "class": "P",
+          "why": "census file checks are F but proposals and systemic findings write backlog fragments under the root"
+        }
+      ]
+    },
+    "pa/src/lib/chains.ts": {
+      "sites": [
+        {
+          "fn": "spawnPa",
+          "class": "F",
+          "why": "builds the absolute path to pa/dist/bin/pa.js, a framework asset (node-abi wp1: spawnPa must pass process.execPath + the absolute launcher path)"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/name-corpus-refresh.ts": {
+      "sites": [
+        {
+          "fn": "nameCorpusRefreshJob",
+          "class": "F",
+          "why": "runs projects/voice-inbox/scripts/generate_name_corpus.py from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/lib/member-area-templates.ts": {
+      "sites": [
+        {
+          "fn": "memberAreaTemplatesPath",
+          "class": "F",
+          "why": "reads examples/topics-template.json (the member-area standing-row templates) from the framework checkout"
+        }
+      ]
+    }
+  }
+}

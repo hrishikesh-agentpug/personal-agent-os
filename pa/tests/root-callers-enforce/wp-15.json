@@ -1,0 +1,4 @@
+[
+  "pa/src/commands/backlog.ts",
+  "pa/src/lib/maintenance/jobs/backlog-fragments-drain.ts"
+]

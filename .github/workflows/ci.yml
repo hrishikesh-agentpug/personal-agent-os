@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  # ci.yml is tracked in BOTH repos this project shares a working tree with
+  # (see CLAUDE.md's Public CI section). Both now use `main` as their default
+  # branch (unified 2026-07-22 -- the private deployment repo was previously
+  # on `master`, which is why this trigger silently never ran there at all
+  # despite Actions being enabled and the workflow file present).
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # Computes which parts of the tree changed so the heavy jobs below can
+  # skip themselves on docs/plans-only changes. Deliberately conservative:
+  # `pa/scripts/**` (Python) is a SUBSET of `pa/**`, so a Python-only change
+  # still marks `pa=true` and re-runs the Node suite too -- that's an
+  # intentional over-trigger, not a bug; the one thing this must never do is
+  # under-trigger. `workflow=true` forces every job below to run whenever
+  # ci.yml itself changes, so a change to the skip logic is always validated
+  # in full. Branch-protection required checks are matched by job/check
+  # NAME (e.g. "Build + test (windows-latest)"), which comes from `name:` +
+  # the matrix values below and is unaffected by adding `if:` conditions --
+  # do not rename `test`/`test-python` or change their matrix values
+  # without also updating pa-framework's required-status-checks list, or
+  # PRs will block forever on a check that never gets reported. A skipped
+  # required check is treated as passing by GitHub branch protection — but
+  # ONLY when the check-run posts under its expanded name; a job-level
+  # `if:` on a matrix job reports one collapsed literal-name run instead
+  # (2026-09-21 PR #43 wedge), so REQUIRED jobs gate at step level
+  # (`RUN_STEPS`), never at job level. Non-required jobs may still skip.
+  changes:
+    name: Detect affected paths
+    runs-on: ubuntu-24.04  # pinned 2026-10-10: ubuntu-latest migrates to Ubuntu 26 (runner-images#14748) - the Detect job died at runner startup, no steps, 4s
+    outputs:
+      pa: ${{ steps.filter.outputs.pa }}
+      python: ${{ steps.filter.outputs.python }}
+      workflow: ${{ steps.filter.outputs.workflow }}
+      vi: ${{ steps.filter.outputs.vi }}
+    steps:
+      # fetch-depth 0: dorny computes the diff LOCALLY from full history. In
+      # default shallow mode it compares via the GitHub API, which fails on
+      # large pushes (2026-10-05: a 690-commit push errored the filter, which
+      # skipped every build/test step and failed the run without running them).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            pa:
+              - 'pa/**'
+            python:
+              - 'pa/scripts/**'
+            workflow:
+              - '.github/workflows/ci.yml'
+            vi:
+              - 'projects/voice-inbox/**'
+
+  test:
+    name: Build + test (${{ matrix.os }})
+    needs: changes
+    runs-on: ${{ matrix.os }}
+    # REQUIRED-CHECK RULE (2026-09-21, PR #43 wedge): branch protection
+    # requires "Build + test (<expanded os>)" — a job-level `if:` that skips
+    # a MATRIX job posts ONE collapsed check-run under the literal
+    # '${{ matrix.os }}' name, so the required contexts stay "Expected"
+    # forever and every filtered-out PR wedges (observed live). This job
+    # therefore ALWAYS runs and gates at STEP level via RUN_STEPS below;
+    # jobs that are NOT required checks (test-python) may keep a job-level
+    # `if:` — skipping them blocks nothing.
+    env:
+      RUN_STEPS: ${{ needs.changes.outputs.pa == 'true' || needs.changes.outputs.vi == 'true' || needs.changes.outputs.workflow == 'true' }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        node-version: [22]
+
+    steps:
+      - uses: actions/checkout@v4
+        if: env.RUN_STEPS == 'true'
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        if: env.RUN_STEPS == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: |
+            pa/package-lock.json
+
+      # Order is load-bearing — do not parallelize into separate jobs: the
+      # Build order is the dependency DAG (2026-10-05, two CI failures to get
+      # here): pa BUILD first (vi's TS type-checks against ../../../pa/dist/src/
+      # - bridge-writer.ts, channel-engine.ts), then voice-inbox BUILD (its dist
+      # is imported by pa's e2e tests), then PA TESTS (need vi/dist), then
+      # voice-inbox TESTS (needs pa/dist and vi/dist).
+      # (The fourth step — the bot build, needing pa/dist AND vi/dist — died
+      # with projects/telegram-bot at WP-12.)
+      - name: Build pa orchestrator
+        if: env.RUN_STEPS == 'true'
+        working-directory: pa
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build voice-inbox
+        if: env.RUN_STEPS == 'true'
+        working-directory: projects/voice-inbox
+        run: |
+          npm ci
+          npm run build
+
+      - name: Test pa orchestrator
+        if: env.RUN_STEPS == 'true'
+        working-directory: pa
+        run: |
+          npm test
+
+      - name: Test voice-inbox
+        if: env.RUN_STEPS == 'true'
+        working-directory: projects/voice-inbox
+        timeout-minutes: 30
+        run: |
+          npm test
+
+      # Non-blocking npm audit for pa (informational until baseline is clean)
+      - name: npm audit (pa)
+        if: env.RUN_STEPS == 'true'
+        continue-on-error: true
+        working-directory: pa
+        run: npm audit --audit-level=high
+
+      # (The "Build and test Telegram bot" + "npm audit (bot)" steps died with
+      # projects/telegram-bot at WP-12.)
+
+  # Split out of the `test` job on 2026-08-04. Unlike the Node steps above,
+  # this suite has NO dependency on pa or the bot being installed/built
+  # (verified: no test_*.py references pa/dist, node_modules, or shells out
+  # to npm) — it was only ever sequential because it was easiest to write
+  # that way when it was added 2026-07-23. As its own matrix job it runs
+  # CONCURRENTLY with `test` instead of after it, cutting real wall-clock
+  # with no added risk. Do not merge it back into `test` "for simplicity" —
+  # that reintroduces the exact wait this split removes.
+  test-python:
+    name: Python tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.workflow == 'true'
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 2026-07-23: before this job existed, the Node-only CI job (the one
+      # required by branch protection) never ran the Python suite at all --
+      # pre-push-pii-guard, pii_ci_scan.py, and friends only ever got tested
+      # by someone remembering to run them by hand. Runs across all 3
+      # platforms deliberately: the guard's own tests exercise both the
+      # win32 (.cmd shim) and POSIX (chmod/killpg) code paths.
+      # verify_pii_guard_agy_e2e.py is deliberately NOT run here -- it needs
+      # a real agy binary that doesn't exist on these runners and is a
+      # manual/on-demand harness by design.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Python test dependencies are declared in pa/scripts/requirements.txt
+      # (pinned to currently-installed versions; use pip show to query).
+      # These are the only non-stdlib imports across all test_*.py files:
+      # - test_backup_secrets.py needs cryptography
+      # - test_finish_google_reauth.py needs google-auth-oauthlib
+      - name: Install Python test dependencies
+        run: pip install -r pa/scripts/requirements.txt
+
+      - name: Run Python test suite (PII guard + related tooling)
+        run: python -m unittest discover -s pa/scripts/tests -p "test_*.py"
+        env:
+          PYTHONIOENCODING: utf-8
