@@ -126,6 +126,16 @@
           "fn": "defaultRunSkill",
           "class": "F",
           "why": "runs the example skill command with PA_FRAMEWORK_ROOT set to the root"
+        },
+        {
+          "fn": "exampleSkillDir",
+          "class": "F",
+          "why": "builds the path to examples/skills, a framework asset"
+        },
+        {
+          "fn": "verifyRepoRoot",
+          "class": "F",
+          "why": "framework root the install verification inspects when the caller injects none"
         }
       ]
     },
@@ -626,6 +636,29 @@
           "fn": "memberAreaTemplatesPath",
           "class": "F",
           "why": "reads examples/topics-template.json (the member-area standing-row templates) from the framework checkout"
+        }
+      ]
+    },
+    "pa/src/commands/bus.ts": {
+      "sites": [
+        {
+          "fn": "busHooks",
+          "class": "F",
+          "why": "locates the launcher and hook scripts shipped in the framework checkout to install them into settings"
+        },
+        {
+          "fn": "busReceiver",
+          "class": "F",
+          "why": "locates the bus receiver script shipped in the framework checkout to install it"
+        }
+      ]
+    },
+    "pa/src/lib/maintenance/jobs/inbox-idle-restart.ts": {
+      "sites": [
+        {
+          "fn": "getDistPaths",
+          "class": "F",
+          "why": "builds the dist directories of the framework checkout whose mtime marks a stale build"
         }
       ]
     }

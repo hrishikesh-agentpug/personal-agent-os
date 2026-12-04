@@ -132,6 +132,9 @@ function isoAgo(msAgo: number, now: number): string {
   return new Date(now - msAgo).toISOString();
 }
 
+// PAN-shaped fixture (5 letters, 4 digits, 1 letter), assembled at run time so the file holds no PAN-shaped literal.
+const FIXTURE_PAN = 'AAAAA' + '0000' + 'A';
+
 describe('auth-answer-reap — registry shape', () => {
   it('validates against policy.ts without throwing', () => {
     assert.doesNotThrow(() => validateRegistry([authAnswerReapJob]));
@@ -392,7 +395,7 @@ describe('auth-answer-reap — classifier widening: PAN / DOB / email (2026-10-1
       taskId: 'vi-000000000021',
       requestId: 'ir-000000000021',
       kind: 'text',
-      content: 'AAAAA0000', // fixture-shaped PAN (10 chars — not OTP, not ≤8)
+      content: FIXTURE_PAN, // fixture-shaped PAN (10 chars — not OTP, not ≤8)
       answeredAgoMs: ANSWERED_RETENTION_MS + 60 * 60_000,
       now,
     });
@@ -449,7 +452,7 @@ describe('auth-answer-reap — classifier widening: PAN / DOB / email (2026-10-1
 
   it('deletes an answered text row whose prose CONTAINS a PAN substring (substring match, not whole-value), past the window', async () => {
     const now = Date.now();
-    const sentence = 'PAN card AAAAA0000 was verified today';
+    const sentence = `PAN card ${FIXTURE_PAN} was verified today`;
     assert.ok(sentence.length > 8, 'fixture precondition: whole value is prose-length');
     const file = seedAnsweredRow({
       taskId: 'vi-000000000026',

@@ -16,7 +16,7 @@ function home(name: string, config: string | null): string {
 }
 
 before(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'profile-roots-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'profile-roots-')));
   for (const k of ['HOME', 'USERPROFILE', 'PA_HOME']) saved[k] = process.env[k];
   process.env.HOME = base;
   process.env.USERPROFILE = base;

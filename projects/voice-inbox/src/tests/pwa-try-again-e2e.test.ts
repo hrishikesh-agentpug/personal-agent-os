@@ -8,15 +8,12 @@
  * (`candidateOrder` + `getEnv(...).PA_WORKER_MODEL`, the same env the worker CLI
  * would see) and only the router decision is stubbed (a fixed bag).
  *
- *   T1: hold, hold -> exhausted ask -> operator answers "Try again" through
- *       answerAndResume -> dispatch #3 runs a DIFFERENT model than #1/#2, with
- *       a progress line naming it;
- *   T2: that run also stops -> a new ask -> "Try again" -> dispatch #4 steps to
- *       the NEXT helper in the chain (the first worker has no model left), the
- *       progress line names its model, and a worker that tries to close with the
- *       choice label ("answer 'Try again'") is refused by task_complete.py and
- *       then closes with a real answer (junk-echo guard over real producer
- *       output);
+ *   T1/T2: hold, hold (the nudge) -> the two bounded auto-rescues step to the
+ *       next model and then the next helper -> the exhausted ask -> the operator
+ *       answers "Try again" through answerAndResume -> the retry carries the
+ *       try-again note; a worker that tries to close with the choice label
+ *       ("answer 'Try again'") is refused by task_complete.py and then closes
+ *       with a real answer (junk-echo guard over real producer output);
  *   T3: "Answer with what you have" does NOT move to another model (same hop).
  */
 
@@ -411,51 +408,37 @@ async function bootAndSubmit(fx: Fixture, fake: FakeHarness, h: SurfaceHarness) 
 }
 
 describe('Try-again wave: the exhausted ask re-dispatches on a different model (PWA, unified engine)', () => {
-  it('T1/T2: Try again steps model, then helper; the progress lines name them; a choice-echo close is refused', async () => {
+  it('T1/T2: the bounded auto-rescues step model then helper; Try again after them re-dispatches with the retry note; a choice-echo close is refused', async () => {
     const fx = makeFixture();
     const restore = pinEnv(fx.dir);
+    // Four holds: the first run, the nudge, and the two auto-rescues; the fifth run (Try again) answers.
     const fake = makeFake(fx, ['hold', 'hold', 'hold', 'hold', 'echo-then-answer']);
     const h = await makeSurface(fx, fake);
     writeCatalog(fx, ['m-a', 'm-b']);
     const { engine, taskId } = await bootAndSubmit(fx, fake, h);
     try {
-      // Two holds spend the close-resume bound -> the exhausted ask.
+      // Hold, hold (the nudge) spend the close-resume bound; since the auto-rescue
+      // wave (2026-11-13) AUTO_RESCUE_MAX rescue runs follow BEFORE the operator ask.
       await waitFor(() => { engine.kick(); return pendingAskId(fx, taskId) !== undefined; }, 'the first exhausted ask');
-      assert.equal(fake.calls.length, 2);
-      assert.deepEqual(fake.calls.map((c) => c.model), ['m-a', 'm-a'], 'both runs used the router model');
-      const rec1 = records(fx, LANE)['t-1'] as { excludedHops?: unknown };
-      assert.deepEqual(rec1.excludedHops, [{ worker: 'claude', model: 'm-a' }], 'the model that stopped is recorded');
+      assert.equal(fake.calls.length, 2 + closeResume.AUTO_RESCUE_MAX);
+      assert.deepEqual(fake.calls.map((c) => c.model), ['m-a', 'm-a', 'm-b', 'z-a'],
+        'runs 1-2 use the router model; each auto-rescue steps to the next hop (next model, then next helper)');
+      assert.deepEqual(fake.calls.map((c) => c.worker), ['claude', 'claude', 'claude', 'zclaude']);
+      assert.ok(!fake.calls[0]!.prompt.includes(closeResume.AUTO_RESCUE_NOTE) && !fake.calls[1]!.prompt.includes(closeResume.AUTO_RESCUE_NOTE),
+        'the first run and the nudge carry no rescue note');
+      assert.ok(fake.calls[2]!.prompt.includes(closeResume.AUTO_RESCUE_NOTE), 'rescue 1 carries the auto-rescue note');
+      assert.ok(fake.calls[3]!.prompt.includes(closeResume.AUTO_RESCUE_NOTE), 'rescue 2 carries the auto-rescue note');
+      assert.ok(progressSteps(fx, taskId).includes(closeResume.CLOSE_RESUME_PROGRESS_NOTE), 'the rescues post the picking-this-back-up progress line');
 
-      // Operator presses Try again -> dispatch #3 runs a different model.
+      // Operator presses Try again: every hop has been tried, so the chain starts over at
+      // the router's first hop, and the worker is told the choice is an instruction.
       await answerAsk(fx, taskId, 'Try again');
-      await waitFor(() => { engine.kick(); return fake.calls.length >= 3; }, 'dispatch #3 after Try again');
-      assert.equal(fake.calls[2]!.worker, 'claude');
-      assert.equal(fake.calls[2]!.model, 'm-b', 'Try again moved to the next catalog model of the same CLI');
-      assert.ok(fake.calls[2]!.prompt.includes('Try again'), 'the worker is told what the answer means');
-      assert.ok(fake.calls[2]!.prompt.includes('not the answer to the task'), 'the choice label is framed as an instruction');
-      await waitFor(() => progressSteps(fx, taskId).some((s) => s.includes('m-b')), 'a progress line naming m-b');
-
-      // The answer steer spawned a FRESH record (an answered task is a
-      // redelivery for the continuation decider); its nudge turn must stay on
-      // the model the retry moved to, and its stop records m-b for the next round.
-      await waitFor(() => { engine.kick(); return fake.calls.length >= 4; }, 'the nudge turn of the retry record');
-      assert.equal(fake.calls[3]!.model, 'm-b', 'the nudge turn of the retry record does not slide back to m-a');
-
-      // The new model stops too -> a new ask; a further Try again keeps stepping
-      // (claude has no model left -> the next helper in the chain).
-      await waitFor(() => { engine.kick(); return pendingAskId(fx, taskId) !== undefined; }, 'the second exhausted ask');
-      const all = Object.values(records(fx, LANE)) as Array<{ excludedHops?: unknown }>;
-      assert.deepEqual(
-        all.flatMap((r) => (r.excludedHops as unknown[] | undefined) ?? []),
-        [{ worker: 'claude', model: 'm-a' }, { worker: 'claude', model: 'm-b' }],
-        'each stopped model is recorded once, on the record whose run stopped',
-      );
-      await answerAsk(fx, taskId, 'Try again');
-      await waitFor(() => { engine.kick(); return taskState(fx, taskId) === 'done'; }, 'the task to finish on the next helper');
+      await waitFor(() => { engine.kick(); return taskState(fx, taskId) === 'done'; }, 'the task to finish after Try again');
       assert.equal(fake.calls.length, 5);
-      assert.deepEqual(fake.calls[4]!.candidateOrder, ['zclaude'], 'claude left the order; the next helper heads it');
-      assert.equal(fake.calls[4]!.model, 'z-a');
-      assert.ok(progressSteps(fx, taskId).some((s) => s.includes('z-a')), 'a progress line names the helper model z-a');
+      assert.equal(fake.calls[4]!.worker, 'claude');
+      assert.equal(fake.calls[4]!.model, 'm-a', 'with every hop tried the retry starts over at the router first hop');
+      assert.ok(fake.calls[4]!.prompt.includes('Try again'), 'the worker is told what the answer means');
+      assert.ok(fake.calls[4]!.prompt.includes('not the answer to the task'), 'the choice label is framed as an instruction');
 
       // Junk echo: the worker's first close attempt (the choice label as the
       // answer) was REFUSED by the real task_complete.py; the real answer landed.
@@ -474,7 +457,8 @@ describe('Try-again wave: the exhausted ask re-dispatches on a different model (
   it('T3: "Answer with what you have" stays on the same model (no exclusion applied)', async () => {
     const fx = makeFixture();
     const restore = pinEnv(fx.dir);
-    const fake = makeFake(fx, ['hold', 'hold', 'answer']);
+    // Hold, nudge, two auto-rescues, then the exhausted ask; the answer-now run answers.
+    const fake = makeFake(fx, ['hold', 'hold', 'hold', 'hold', 'answer']);
     const h = await makeSurface(fx, fake);
     writeCatalog(fx, ['m-a', 'm-b']);
     const { engine, taskId } = await bootAndSubmit(fx, fake, h);
@@ -482,9 +466,9 @@ describe('Try-again wave: the exhausted ask re-dispatches on a different model (
       await waitFor(() => { engine.kick(); return pendingAskId(fx, taskId) !== undefined; }, 'the exhausted ask');
       await answerAsk(fx, taskId, 'Answer with what you have');
       await waitFor(() => { engine.kick(); return taskState(fx, taskId) === 'done'; }, 'the task to finish');
-      assert.equal(fake.calls.length, 3);
-      assert.equal(fake.calls[2]!.model, 'm-a', 'the answer-now choice keeps the hop that holds the context');
-      assert.ok(fake.calls[2]!.prompt.includes('Answer with what you have'));
+      assert.equal(fake.calls.length, 5);
+      assert.equal(fake.calls[4]!.model, 'm-a', 'the answer-now choice keeps the hop that holds the context');
+      assert.ok(fake.calls[4]!.prompt.includes('Answer with what you have'));
     } finally {
       await teardown(engine, fake, restore, fx);
     }

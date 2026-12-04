@@ -341,10 +341,11 @@ class TenantReadGuardTestCase(unittest.TestCase):
         self._set_member()
         code, _out, _err = self._run_hook(self._read_payload(self._pa('data/profile.json')))
         self.assertEqual(code, 2)
-        backslashed = os.path.join(self._pa('data'), 'profile.json')
-        self.assertIn('\\', backslashed)
-        code, _out, _err = self._run_hook(self._read_payload(backslashed))
-        self.assertEqual(code, 2)
+        if os.name == 'nt':  # a backslash spelling is only a path separator on Windows
+            backslashed = os.path.join(self._pa('data'), 'profile.json')
+            self.assertIn('\\', backslashed)
+            code, _out, _err = self._run_hook(self._read_payload(backslashed))
+            self.assertEqual(code, 2)
 
     def test_proof2i_write_edit_grep_glob_denied_too(self):
         # Defense in depth: mutation tools share the fence.
@@ -527,8 +528,12 @@ class TenantReadGuardTestCase(unittest.TestCase):
                 self.assertEqual(code, 2)
         # Slash-direction / drive-letter-case spellings of the same path.
         kb = str(n / 'Ecosystem KB' / 'People & Contacts.md')
-        for spelling in (kb.replace('\\', '/'), kb.replace('/', '\\'),
-                         kb[0].swapcase() + kb[1:]):
+        spellings = [kb.replace('\\', '/'), kb[0].swapcase() + kb[1:]]
+        if os.name == 'nt':
+            # Backslash paths are a Windows path shape; on POSIX `\tmp\x` is just a
+            # relative file name, not the notes tree.
+            spellings.append(kb.replace('/', '\\'))
+        for spelling in spellings:
             with self.subTest(spelling=spelling):
                 code, _o, _e = self._run_hook(self._read_payload(spelling))
                 self.assertEqual(code, 2)
@@ -537,8 +542,12 @@ class TenantReadGuardTestCase(unittest.TestCase):
         self._set_member()
         base = str(self.notes_root / 'Ecosystem KB' / 'People & Contacts.md')
         fwd = base.replace('\\', '/')
-        msys = '/' + fwd[0].lower() + fwd[2:]
-        for spelling in (base, fwd, msys, fwd.lower(), base.replace('/', '\\')):
+        spellings = [base, fwd]
+        if os.name == 'nt':
+            # Drive-letter (MSYS), case-folded and backslash spellings only name the
+            # same file on Windows; on POSIX they are different (or no) paths.
+            spellings += ['/' + fwd[0].lower() + fwd[2:], fwd.lower(), base.replace('/', '\\')]
+        for spelling in spellings:
             for tmpl in ('cat "{p}"', "type '{p}'", 'grep -r secret {p}', 'ls {p}'):
                 with self.subTest(cmd=tmpl.format(p=spelling)):
                     code, _o, _e = self._run_hook(self._bash_payload(tmpl.format(p=spelling)))

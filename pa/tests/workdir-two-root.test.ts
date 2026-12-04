@@ -69,7 +69,7 @@ async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Pr
 }
 
 before(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'workdir-two-root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'workdir-two-root-')));
   P = join(base, 'profile');
   mkdirSync(P, { recursive: true });
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: P }).status, 0, 'git init for profile root');

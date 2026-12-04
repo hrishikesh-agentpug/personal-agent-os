@@ -43,6 +43,7 @@
   --select:             oklch(0.72 0.13 295);
   --select-glow:        color-mix(in oklch, var(--select) 30%, transparent);
   --select-tint:        color-mix(in oklch, var(--select) 8%, transparent);
+  --select-edge:        color-mix(in oklch, var(--select) 35%, transparent);
   --scrim:              oklch(0.18 0.012 250);
   --scrim-alpha:        0.72;
   --shadow-strong:      color-mix(in oklch, var(--scrim) 18%, transparent);
@@ -88,6 +89,7 @@
     --select:             oklch(0.5 0.13 295);
     --select-glow:        color-mix(in oklch, var(--select) 50%, transparent);
     --select-tint:        color-mix(in oklch, var(--select) 12%, transparent);
+    --select-edge:        color-mix(in oklch, var(--select) 35%, transparent);
     --scrim:              oklch(0.22 0.015 250);
     --scrim-alpha:        0.4;
     --shadow-strong:      color-mix(in oklch, var(--scrim) 18%, transparent);
@@ -2816,7 +2818,7 @@ button.system-row:active { background-color: var(--raised-hover); }
 .turn-part.ask-card {
   width: auto; margin: 0; opacity: 1;
   font-size: inherit; color: inherit;
-  border: 1px solid color-mix(in oklch, var(--select) 35%, transparent);
+  border: 1px solid var(--select-edge);
   border-left: 3px solid var(--select);
   background: var(--select-tint);
   border-radius: var(--r-sm);

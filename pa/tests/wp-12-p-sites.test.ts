@@ -42,7 +42,7 @@ async function mode<T>(two: boolean, fn: () => Promise<T>): Promise<T> {
 }
 
 before(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'wp12-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'wp12-')));
   mkdirSync(join(base, 'home'));
   P = join(base, 'profile');
   mkdirSync(join(P, 'backlog'), { recursive: true });

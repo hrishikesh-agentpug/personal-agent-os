@@ -49,7 +49,7 @@ function fragCount(root: string): number {
 }
 
 before(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'wp15-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'wp15-')));
   for (const k of ENV_KEYS) SAVED[k] = process.env[k];
   process.env.PA_HOME = join(base, 'home');
   mkdirSync(process.env.PA_HOME);

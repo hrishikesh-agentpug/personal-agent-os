@@ -79,7 +79,11 @@ const MEMBER_EVENT = JSON.stringify({
 
 async function writeStreamJsonStub(baseName: string): Promise<string> {
   const path = join(scratchDir, `${baseName}.cmd`);
-  await writeFile(path, `#!/bin/sh\necho '${MEMBER_EVENT}'\necho 'plain reply text'\n`, 'utf8');
+  // A .cmd file runs under cmd.exe on Windows, so the stub is a batch file there.
+  const body = process.platform === 'win32'
+    ? `@echo off\r\necho ${MEMBER_EVENT}\r\necho plain reply text\r\n`
+    : `#!/bin/sh\necho '${MEMBER_EVENT}'\necho 'plain reply text'\n`;
+  await writeFile(path, body, 'utf8');
   await chmod(path, 0o755);
   return path;
 }

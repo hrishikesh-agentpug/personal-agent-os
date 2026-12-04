@@ -60,8 +60,9 @@ const STRANGER_SESSION = 'stickydrop';
 // realpath (/private/var/folders...) — spell the skill's cwd AND the chdir target in the
 // same realpath'd form or projectRelDir comes out as a ../.. skew.
 async function createStrangerRepo(): Promise<string> {
-  const repo = realpathSync(await mkdtemp(join(tmpdir(), 'pa-stranger-paths-')));
+  const repo = realpathSync.native(await mkdtemp(join(tmpdir(), 'pa-stranger-paths-')));
   await runGit(repo, ['init', '-q', '-b', 'main']);
+  await runGit(repo, ['config', 'core.autocrlf', 'false']); // a Windows default would rewrite reverted files to CRLF
   await runGit(repo, ['config', 'user.email', 'pa-test@example.com']);
   await runGit(repo, ['config', 'user.name', 'pa test']);
   await writeFile(join(repo, A_PATH), A_COMMITTED, 'utf8');
@@ -109,7 +110,7 @@ function strangerReservation(): Reservation {
 }
 
 async function createDemoSkill(repo: string): Promise<DraftProposal> {
-  await createTempSkill(dir, 'demo-app', `---\ncwd: "${repo}"\ncmd: "python app.py"\n---\n\nBody.`);
+  await createTempSkill(dir, 'demo-app', `---\ncwd: ${JSON.stringify(repo)}\ncmd: "python app.py"\n---\n\nBody.`);
   return {
     name: 'stranger-paths-fix', reason: 'Recurring crash in the demo app runner.',
     source_message_ids: [], frontmatter: {}, prompt: '(unused for code fixes)',

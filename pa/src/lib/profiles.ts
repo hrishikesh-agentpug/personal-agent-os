@@ -82,7 +82,8 @@ function canonicalPath(p: string): string {
   const tail: string[] = [];
   for (;;) {
     try {
-      const rp = realpathSync(cur);
+      // .native expands Windows 8.3 short names (RUNNER~1) the way git does
+      const rp = realpathSync.native(cur);
       return tail.length === 0 ? rp : join(rp, ...tail);
     } catch {
       const parent = dirname(cur);

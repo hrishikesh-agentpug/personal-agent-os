@@ -59,7 +59,7 @@ async function withRootsEnv<T>(vars: Record<string, string | undefined>, fn: () 
 }
 
 beforeEach(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'pa-obs-2root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pa-obs-2root-')));
   home = await createTempPaHome();
   F = await frameworkRoot(__filename);
   slugF = busRepoSlug(F);

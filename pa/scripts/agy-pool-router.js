@@ -42,7 +42,7 @@ const COOLDOWN_DEFAULT_MS = 15 * 60 * 1000;
 function resolveShim() {
   const configured = process.env.AGY_SHIM_PATH;
   if (configured && fs.existsSync(configured)) return configured;
-  return 'agy.cmd';
+  return process.platform === 'win32' ? 'agy.cmd' : 'agy';
 }
 const SHIM = resolveShim();
 const PA_HOME = process.env.PA_HOME || path.join(os.homedir(), '.pa');
@@ -260,6 +260,8 @@ function quoteArg(a) {
 }
 
 function shimArgv(args) {
+  // POSIX: the shim is an ordinary executable - spawn it directly (no cmd wrapper exists there).
+  if (process.platform !== 'win32') return { cmd: SHIM, args, verbatim: false };
   const comspec = process.env.comspec || process.env.ComSpec || 'cmd.exe';
   const line = [SHIM, ...args].map(quoteArg).join(' ');
   return { cmd: comspec, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true };

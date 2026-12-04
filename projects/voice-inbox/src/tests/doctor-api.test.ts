@@ -17,6 +17,7 @@
 
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
@@ -733,6 +734,13 @@ describe('doctor run over a real process', () => {
   const realEnginePath = (): string =>
     resolve(process.cwd(), '..', '..', 'pa', 'scripts', 'doctor', 'doctor.sh');
 
+  /** The real engine needs bash 4+ (associative arrays, mapfile) and says so up front: where only bash 3.2
+   *  exists (stock macOS, no newer bash installed) the REAL-battery arms cannot run at all. */
+  const DOCTOR_ENGINE_SKIP: string | false =
+    process.platform !== 'win32' && spawnSync('bash', [realEnginePath(), '--help'], { encoding: 'utf8' }).status !== 0
+      ? 'doctor.sh needs bash 4+, which this machine does not provide'
+      : false;
+
   /** The real engine text with `injected` placed right before its --app-json dispatch. */
   function realEngineWith(injected: string): string {
     const realScript = realEnginePath();
@@ -790,7 +798,7 @@ describe('doctor run over a real process', () => {
     'probe_candidate() { if [ ! -e "$PROBE_FLAG" ]; then : > "$PROBE_FLAG"; echo alive; else echo skip; fi; }',
   ].join('\n');
 
-  it('REAL battery: the helper line-up could not be built, so the check says it could not run its probes — never that helpers are down', async () => {
+  it('REAL battery: the helper line-up could not be built, so the check says it could not run its probes — never that helpers are down', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     const { deps, cards } = await runRealBattery(NO_LINE_UP);
     const st = statusOf(deps);
     assert.equal(st.lastRun!.key, 'BLOCKED');
@@ -809,7 +817,7 @@ describe('doctor run over a real process', () => {
     assert.ok(cards[0].args.join('\n').includes('--short\nCould not finish'));
   });
 
-  it('REAL battery: live probes ran and every helper failed — "None of the AI helpers responded", BLOCKED', async () => {
+  it('REAL battery: live probes ran and every helper failed — "None of the AI helpers responded", BLOCKED', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     const { deps, cards } = await runRealBattery(ALL_FAIL);
     const st = statusOf(deps);
     assert.equal(st.lastRun!.key, 'BLOCKED');
@@ -824,7 +832,7 @@ describe('doctor run over a real process', () => {
     assert.ok(cards[0].args.join('\n').includes('--short\nCould not finish'));
   });
 
-  it('REAL battery: one helper answered, the rest failed — Warnings about the failures, never "working normally"', async () => {
+  it('REAL battery: one helper answered, the rest failed — Warnings about the failures, never "working normally"', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     rmSync(probeFlagPath, { force: true });
     const { deps, cards } = await runRealBattery(ONE_ALIVE_THEN_FAIL);
     assert.ok(existsSync(probeFlagPath), 'the stub sent exactly one live probe');
@@ -839,7 +847,7 @@ describe('doctor run over a real process', () => {
     assert.ok(cards[0].args.join('\n').includes('--short\nNeeds your decision'));
   });
 
-  it('REAL battery: one answered, one is low on quota, two failed — still Warnings, never "Fixed"', async () => {
+  it('REAL battery: one answered, one is low on quota, two failed — still Warnings, never "Fixed"', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     rmSync(probeFlagPath, { force: true });
     const { deps } = await runRealBattery(MIXED);
     const st = statusOf(deps);
@@ -850,7 +858,7 @@ describe('doctor run over a real process', () => {
     );
   });
 
-  it('REAL battery: every helper is resting or low on quota, so none could be tested — no "responded" claim, no reassurance, BLOCKED', async () => {
+  it('REAL battery: every helper is resting or low on quota, so none could be tested — no "responded" claim, no reassurance, BLOCKED', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     rmSync(probeFlagPath, { force: true });
     const { deps } = await runRealBattery(ALL_LOW_ON_QUOTA);
     assert.ok(!existsSync(probeFlagPath), 'no live probe was sent');
@@ -864,7 +872,7 @@ describe('doctor run over a real process', () => {
     );
   });
 
-  it('REAL battery: every probed helper answered — Healthy', async () => {
+  it('REAL battery: every probed helper answered — Healthy', { skip: DOCTOR_ENGINE_SKIP }, async () => {
     const { deps, cards } = await runRealBattery(ALL_ALIVE);
     const st = statusOf(deps);
     assert.equal(st.lastRun!.key, 'HEALTHY');

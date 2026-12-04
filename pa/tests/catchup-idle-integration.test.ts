@@ -137,6 +137,8 @@ describe('catchup x idle gate integration (phase 2, WP-B)', () => {
         // it also spawns the python pending-turn selector against the REAL PA_HOME
         // conversation archive, which no fixture here owns. Same disable, same reason.
         'thread-brain-turns': { enabled: false },
+        // model-arrival-autopilot: a later runWhen:'idle' registry job, same class (2 !== 1 gated-start envelopes).
+        'model-arrival-autopilot': { enabled: false },
       },
     });
     process.env.PA_IDLE_GATE = '1';

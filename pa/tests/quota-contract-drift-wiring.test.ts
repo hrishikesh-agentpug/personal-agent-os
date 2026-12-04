@@ -357,7 +357,7 @@ describe('quota-contract-drift wiring — draftQuotaContractDriftPatches (unit, 
     await writeLedger(PA_HOME, [
       ledgerRow('claude-secret', NOW - 3 * H), ledgerRow('claude-secret', NOW - 2 * H), ledgerRow('claude-secret', NOW - H),
     ]);
-    const secret = 'test-scrubbed-value';
+    const secret = 'ghp_' + '0'.repeat(24); // built at run time; long enough for the redactor's ghp_ shape (20+ chars)
     const outcomes = await draftQuotaContractDriftPatches({
       paHome: PA_HOME,
       sinceMs: NOW - 24 * H,

@@ -146,7 +146,8 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         row = reg.get('claude@t#2')
         self.assertIsInstance(row, dict)
         # KNOWN-BAD witness pre-hook-edit: caps were bare ['hooks'], no pipe field.
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        # Claude-family rows outside worker mode also advertise `watch` (FileChanged wake hook).
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertEqual(row['worker'], 'claude')
         self.assertEqual(row['claudePipe'], _TEST_PIPE)
 
@@ -154,7 +155,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         self._seed_session_pipe(_TEST_PIPE)
         reg = self._fire_registered('kgclaude@t#2b', {'KGCLAUDE_SESSION': '1'}, 'sess-2b')
         row = reg.get('kgclaude@t#2b')
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertEqual(row['worker'], 'kgclaude')
         self.assertEqual(row['claudePipe'], _TEST_PIPE)
 
@@ -167,7 +168,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         row = reg.get('kgzclaude@t#2e')
         self.assertIsInstance(row, dict)
         self.assertEqual(row['worker'], 'kgzclaude')
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertEqual(row['claudePipe'], _TEST_PIPE)
 
     def test_kgqclaude_registers_claude_pipe(self):
@@ -177,14 +178,14 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         row = reg.get('kgqclaude@t#2f')
         self.assertIsInstance(row, dict)
         self.assertEqual(row['worker'], 'kgqclaude')
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertEqual(row['claudePipe'], _TEST_PIPE)
 
     def test_zclaude_registers_claude_pipe(self):
         self._seed_session_pipe(_TEST_PIPE)
         reg = self._fire_registered('zclaude@t#2c', {'PA_WORKER': 'zclaude'}, 'sess-2c')
         row = reg.get('zclaude@t#2c')
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertEqual(row['claudePipe'], _TEST_PIPE)
 
     def test_opencode_row_never_gains_claude_pipe(self):
@@ -200,7 +201,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         reg = self._fire_registered('claude@t#2e', {'CLAUDECODE': '1'}, 'sess-2e')
         row = reg.get('claude@t#2e')
         # The cap is still gained (the daemon's fallback scan covers the miss).
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertNotIn('claudePipe', row)
 
     # ---- same-pid upgrade path ----
@@ -249,7 +250,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         reg = self._fire_registered('claude@t#4', {'CLAUDECODE': '1'}, 'sess-4')
         row = reg['claude@t#4']
         # KNOWN-BAD witness: the opencode `inject` cap must never land on a claude row.
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
         self.assertNotIn('inject', row['capabilities'])
         self.assertEqual(row['createdAt'], '2026-01-01T00:00:00.000Z', 'createdAt preserved')
 
@@ -265,7 +266,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         self._seed_session_pipe(_TEST_PIPE)
         reg = self._fire_registered('claude@t#4b', {'CLAUDECODE': '1'}, 'sess-4b')
         row = reg.get('claude@t#4b')
-        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe'], 'cap appended on the same-pid fire')
+        self.assertEqual(row['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'], 'cap appended on the same-pid fire')
         self.assertEqual(row['claudePipe'], _TEST_PIPE, 'pipe backfilled on the same-pid fire')
         self.assertEqual(row['createdAt'], '2026-01-01T00:00:00.000Z', 'createdAt preserved')
         self.assertEqual(row['termKey'], 'WT_SESSION=abc', 'termKey preserved')
@@ -347,7 +348,7 @@ class SessionStartInjectCapTestCase(unittest.TestCase):
         self._seed_session_pipe(_TEST_PIPE)
         os.environ.pop('PA_WORKER', None)  # the first fire's pin must not leak into the claude fire
         reg = self._fire_registered('claude@t#g5', {'CLAUDECODE': '1'}, 'sess-g5c')
-        self.assertEqual(reg['claude@t#g5']['capabilities'], ['hooks', 'inject-claude-pipe'])
+        self.assertEqual(reg['claude@t#g5']['capabilities'], ['hooks', 'inject-claude-pipe', 'watch'])
 
 
 class HostPidKaggleTestCase(unittest.TestCase):

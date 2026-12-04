@@ -49,7 +49,7 @@ async function expectCode(code: ProfileRootCode, env: NodeJS.ProcessEnv, configP
 }
 
 before(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'roots-e2e-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'roots-e2e-')));
   F = join(base, 'framework');
   mkdirSync(join(F, 'pa', 'dist', 'src', 'lib'), { recursive: true });
   writeFileSync(join(F, 'pa', 'package.json'), '{}');

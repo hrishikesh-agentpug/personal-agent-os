@@ -49,7 +49,8 @@ export const SQLITE_SPLIT_ALERT_BODY =
 
 const moduleAlertState: { alerted: boolean } = { alerted: false };
 
-const DATABASE_JS = /[\\/]better-sqlite3[\\/]lib[\\/]database\.js$/;
+// Capture the package root textually: node:path's dirname() cannot split a Windows-style key on POSIX.
+const DATABASE_JS_ROOT = /^(.*[\\/]better-sqlite3)[\\/]lib[\\/]database\.js$/;
 const ADDON = /better_sqlite3\.node$/i;
 const ADDON_LAYOUT = /^(.*[\\/]better-sqlite3)[\\/]build[\\/]Release[\\/]better_sqlite3\.node$/i;
 
@@ -70,8 +71,9 @@ function loadedCopiesOf(keys: string[], realpath: (p: string) => string): string
   for (const raw of keys) {
     const key = stripLongPrefix(raw);
     let root: string | undefined;
-    if (DATABASE_JS.test(key)) {
-      root = dirname(dirname(key));
+    const dbm = DATABASE_JS_ROOT.exec(key);
+    if (dbm) {
+      root = dbm[1];
     } else if (ADDON.test(key)) {
       const m = ADDON_LAYOUT.exec(key);
       root = m ? m[1] : key;

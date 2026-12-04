@@ -120,12 +120,14 @@ function comparisonFns() {
     // P6: comparisonCards calls surfaceLayoutClass for the asking-device
     // modifier — omit it and every call here ReferenceErrors lexically.
     'surfaceLayoutClass', 'comparisonCards', 'renderComparison',
+    // linkTargetFor picks each link action's anchor target (free identifier of renderActionButton).
+    'linkTargetFor',
   ];
   const slice = names.map((n) => sliceFn(src, n)).join('');
   for (const n of names) assert.ok(slice.includes(`function ${n}(`), `slice missing ${n}`);
   const notices: string[] = [];
   const factory = new Function(
-    'h', 'renderLines', 'stripAnswerMarkers', 'showNotice', 'state', 'navigator',
+    'h', 'renderLines', 'stripAnswerMarkers', 'showNotice', 'state', 'navigator', 'location',
     `${slice}\n; return { structuredLeadText, comparisonAttributeKeys, renderActionButton, renderActionButtons, comparisonCards, renderComparison };`
   );
   const api = factory(
@@ -137,6 +139,7 @@ function comparisonFns() {
     { share: () => Promise.resolve() }, // navigator stub: node's navigator has
                                         // no .share — the share control must
                                         // still render
+    { href: 'https://app.example.test/', origin: 'https://app.example.test' }, // location stub for linkTargetFor
   ) as {
     structuredLeadText: (d: Record<string, unknown>) => string;
     comparisonAttributeKeys: (items: unknown[]) => string[];

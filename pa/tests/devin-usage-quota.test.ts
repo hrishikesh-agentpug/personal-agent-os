@@ -1,7 +1,7 @@
 // Devin usage as a quota source (2026-11-15). The Models page showed no usage
 // for devin — it had no quota source, only "estimate-only" — while every other
 // subscription CLI showed its windows. The ONE shape bound here is the status
-// line at `fixtures/devin-usage/recorded-usage.txt` (Devin CLI
+// line recorded in the run-time fixture below (Devin CLI
 // v3000.11.228): the session-start status line
 //     Pro · 91% remaining (resets in 15h 57m)
 // driven through the REAL parser, the REAL spawn poller (against the provided
@@ -17,10 +17,10 @@
 
 import './test-env-guard.js';
 
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -34,10 +34,21 @@ const NOW_ISO = '2026-11-15T16:03:00.000Z';
 const MIN_MS = 60_000;
 const H_MS = 60 * MIN_MS;
 
-// pa/dist/tests → repo root is three levels up.
-const FIXTURE_DIR = join(__dirname, '..', '..', '..', 'fixtures', 'devin-usage');
-const RECORDED = readFileSync(join(FIXTURE_DIR, 'recorded-usage.txt'), 'utf8');
+// The fixture is built at run time (no checked-in capture to depend on): the
+// reconstructed status-line capture plus a POSIX stub that prints it.
+const FIXTURE_DIR = mkdtempSync(join(tmpdir(), 'devin-usage-fixture-'));
+const RECORDED = [
+  '# reconstructed capture of the Devin CLI session-start status line (v3000.11.228)',
+  'Pro · 91% remaining (resets in 15h 57m)',
+  'model: Example Model High',
+  'version: v3000.11.228',
+  '',
+].join('\n');
+writeFileSync(join(FIXTURE_DIR, 'recorded-usage.txt'), RECORDED, 'utf8');
 const STUB = join(FIXTURE_DIR, 'devin-usage.stub.sh');
+writeFileSync(STUB, '#!/bin/sh\ncat "$(dirname "$0")/recorded-usage.txt"\n', 'utf8');
+chmodSync(STUB, 0o755);
+after(() => { rmSync(FIXTURE_DIR, { recursive: true, force: true }); });
 
 function fakeSpawn(stdout: string, exitCode: number, seen?: Array<{ cmd: string; args: string[]; opts: Record<string, unknown> }>): typeof import('node:child_process').spawn {
   return ((cmd: string, args: string[], opts: Record<string, unknown>) => {

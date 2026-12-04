@@ -1416,20 +1416,58 @@ def _clean_env(extra=None):
 
 
 def _git(repo, *args, env=None, check=True, input=None):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                        env=env or _clean_env(), input=input)
     if check and r.returncode != 0:
         raise AssertionError(f"git {args} failed: {r.stderr}")
     return r
 
 
+def _find_sh():
+    """A POSIX sh for the Windows stub wrapper: PATH first, then the one Git for
+    Windows bundles next to git.exe. None when neither exists."""
+    found = shutil.which("sh")
+    if found:
+        return found
+    git = shutil.which("git")
+    if git:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(git)))
+        for rel in (("usr", "bin", "sh.exe"), ("bin", "sh.exe")):
+            cand = os.path.join(root, *rel)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 def _stub(dirpath, name, body):
-    """A fake agy: a /bin/sh script. $PF is the prompt file path (the -p @file arg)."""
+    """A fake agy: a /bin/sh script. $PF is the prompt file path (the -p @file arg).
+    Windows cannot exec a #!/bin/sh file (WinError 193), so there the script gets a
+    .cmd wrapper that runs it with Git for Windows' sh; the guard already runs
+    .cmd shims through cmd /c, exactly like the real agy shim."""
+    # On Windows the .cmd wrapper hands the last argument over in $STUB_LAST: msys sh
+    # expands a command-line "@file" argument as a response file, which would eat the
+    # "-p @<prompt file>" value before the stub could read it.
+    last = 'last=$STUB_LAST\n' if os.name == "nt" else 'for a in "$@"; do last=$a; done\n'
     script = ("#!/bin/sh\n"
-              'for a in "$@"; do last=$a; done\n'
-              'PF=$(printf %s "$last" | sed "s/^@//")\n'
+              + last
+              + 'PF=$(printf %s "$last" | sed "s/^@//")\n'
               + body)
-    return _write(os.path.join(dirpath, name), script, 0o755)
+    path = _write(os.path.join(dirpath, name), script, 0o755)
+    if os.name != "nt":
+        return path
+    sh = _find_sh()
+    if sh is None:
+        raise unittest.SkipTest("no POSIX sh available to run the stub engine")
+    # the stub body uses sed/grep/wc/tr: put Git for Windows' coreutils dir on PATH
+    shdir = os.path.dirname(sh)
+    tools = [c for c in (shdir, os.path.join(shdir, "..", "usr", "bin"),
+                         os.path.join(shdir, "..", "..", "usr", "bin"))
+             if os.path.isfile(os.path.join(c, "sed.exe"))]
+    wrapper = path + ".cmd"
+    with open(wrapper, "w", encoding="utf-8", newline="\r\n") as f:
+        f.write('@echo off\nset "PATH=%s;%%PATH%%"\nfor %%%%a in (%%*) do set "STUB_LAST=%%%%~a"\n"%s" "%%~dp0%s"\n'
+                % (os.path.normpath(tools[0]) if tools else shdir, sh, name))
+    return wrapper
 
 
 class StubMixin:
@@ -1443,7 +1481,8 @@ class StubMixin:
 
     def stub(self, name, body):
         # one appended line per call (atomic under --jobs N); $n = calls so far
-        return _stub(self.tmp, name, 'echo x >> "' + self.count + '"; n=$(wc -l < "' + self.count
+        count = self.count.replace("\\", "/")  # forward slashes: safe inside sh double quotes on Windows
+        return _stub(self.tmp, name, 'echo x >> "' + count + '"; n=$(wc -l < "' + count
                      + '" | tr -d " ")\n' + body)
 
     def calls(self):
@@ -1650,7 +1689,7 @@ class TestCommitMode(RepoMixin, unittest.TestCase):
         msg = os.path.join(self.tmp, "msg")
         _write(msg, "subject\n# " + HOME_PATH + "\n")
         r = subprocess.run([sys.executable, GUARD_PATH, "--commit-msg", msg], cwd=self.repo,
-                           env=self.env, capture_output=True, text=True)
+                           env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_pathspec_commit_checks_the_temporary_index_only(self):
@@ -1697,7 +1736,7 @@ class TestCommitMode(RepoMixin, unittest.TestCase):
         msg = os.path.join(self.tmp, "msg")
         _write(msg, "subject\n")
         r = subprocess.run([sys.executable, GUARD_PATH, "--commit-msg", msg], cwd=self.repo,
-                           env=dict(self.env, GIT_INDEX_FILE=bad), capture_output=True, text=True)
+                           env=dict(self.env, GIT_INDEX_FILE=bad), capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("cannot read the staged", r.stderr)
         self.assertIn("refusing", r.stderr)
@@ -1725,7 +1764,7 @@ class TestPrivateRemote(RepoMixin, unittest.TestCase):
         sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
         stdin = f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n"
         return subprocess.run([sys.executable, GUARD_PATH, remote, "git@example.com:x/y.git"],
-                              cwd=self.repo, env=self.env, input=stdin, capture_output=True, text=True)
+                              cwd=self.repo, env=self.env, input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def setUp(self):
         super().setUp()
@@ -1756,7 +1795,7 @@ class TestPushStructuralLayer(RepoMixin, unittest.TestCase):
         sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
         r = subprocess.run([sys.executable, GUARD_PATH, "origin", "u"], cwd=self.repo, env=self.env,
                            input=f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n",
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 1)
         self.assertIn("structural scanner missing at", r.stderr)
         self.assertIn("— refusing", r.stderr)
@@ -1765,7 +1804,7 @@ class TestPushStructuralLayer(RepoMixin, unittest.TestCase):
         self.make_repo(with_scanner=False)
         r = subprocess.run([sys.executable, GUARD_PATH, "--full", "--no-llm"], cwd=self.repo,
                            env=dict(self.env, GIT_DIR=os.path.join(self.repo, ".git")),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("structural regex layer", r.stdout)
 
@@ -1776,7 +1815,7 @@ class TestPushStructuralLayer(RepoMixin, unittest.TestCase):
         _git(self.repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "p")
         r = subprocess.run([sys.executable, GUARD_PATH, "--full", "--no-llm"], cwd=self.repo,
                            env=dict(self.env, GIT_DIR=os.path.join(self.repo, ".git")),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertIn("plans/q/r.md [PATH] structural: private-plan-record", r.stdout)
 
 
@@ -1797,7 +1836,7 @@ class StrictBase(RepoMixin):
         e = dict(self.env, AGY_CMD=stub, PA_PII_STRICT_BACKOFF="0,0,0", **(env or {}))
         return subprocess.run([sys.executable, GUARD_PATH, "--full", "--strict", "--repo", self.repo,
                                "--commit", "HEAD", "--state", self.state, *extra],
-                              env=e, capture_output=True, text=True, timeout=300)
+                              env=e, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
     def rows(self):
         out = []
@@ -1840,7 +1879,7 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         e = dict(self.env, AGY_CMD=self.stub("agy", "echo CLEAN\n"))
         r = subprocess.run([sys.executable, GUARD_PATH, "--strict", "--repo", self.repo,
                             "--commit", "HEAD", "--state", self.state],
-                           env=e, capture_output=True, text=True, timeout=60, input="")
+                           env=e, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, input="")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("strict: --strict requires --full", r.stderr)
         self.assertFalse(os.path.exists(self.state + ".verdict.json"))
@@ -1866,9 +1905,28 @@ class TestStrictMode(StrictBase, unittest.TestCase):
 
     def test_kill_then_resume_calls_only_the_remainder(self):
         self.commit_tree(FOUR_DIRS)
-        killer = self.stub("kill", 'if [ "$n" -eq 4 ]; then kill -9 $PPID; sleep 5; fi\necho CLEAN\n')
+        if os.name == "nt":
+            # No SIGKILL/$PPID on Windows: the stub walks up from its own process to the
+            # nearest python.exe (the guard) and force-terminates it.
+            ps1 = _write(os.path.join(self.tmp, "killguard.ps1"),
+                         "param([int]$p)\n"
+                         "while ($p) {\n"
+                         "  $i = Get-CimInstance Win32_Process -Filter \"ProcessId=$p\"\n"
+                         "  if (-not $i) { break }\n"
+                         "  if ($i.Name -like 'python*') { Stop-Process -Id $p -Force; break }\n"
+                         "  $p = $i.ParentProcessId\n"
+                         "}\n")
+            kill = ('powershell -NoProfile -ExecutionPolicy Bypass -File "%s" "$(ps -W -p $$ | awk \'NR==2{print $4}\')"'
+                    % ps1.replace("\\", "/"))
+        else:
+            kill = "kill -9 $PPID"
+        killer = self.stub("kill", 'if [ "$n" -eq 4 ]; then ' + kill + '; sleep 5; fi\necho CLEAN\n')
         r = self.strict(killer, "--jobs", "1")
-        self.assertLess(r.returncode, 0, "the guard must have been SIGKILLed: " + r.stdout)
+        self.assertNotIn("STRICT RESULT", r.stdout, "the guard must have been killed mid-run: " + r.stdout)
+        if os.name == "nt":
+            self.assertNotEqual(r.returncode, 0)  # TerminateProcess exit status is positive
+        else:
+            self.assertLess(r.returncode, 0, "the guard must have been SIGKILLed: " + r.stdout)
         self.assertEqual(len(self.rows()), 3)
         _write(self.count, "")
         r = self.strict(self.stub("agy2", "echo CLEAN\n"), "--jobs", "1")
@@ -1970,14 +2028,14 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         p = self.stub("agy", 'if grep -q "+91" "$PF"; then echo "VIOLATION: private record"; else echo CLEAN; fi\n')
         e = dict(self.env, AGY_CMD=p)
         cmd = [sys.executable, GUARD_PATH, "--full", "--strict", "--self-test"]
-        r = subprocess.run(cmd, env=e, capture_output=True, text=True)
+        r = subprocess.run(cmd, env=e, capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "STRICT SELF-TEST PASS"))
         r = subprocess.run(cmd, env=dict(e, AGY_CMD=self.stub("agy2", "echo CLEAN\n")),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 3)
         self.assertIn("STRICT SELF-TEST FAIL private-record", r.stdout)
         r = subprocess.run(cmd, env=dict(e, AGY_CMD=self.stub("agy3", 'echo "uh"\n')),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 4)
         self.assertIn("STRICT STOP class=unparseable", r.stdout)
 
@@ -1985,7 +2043,7 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         # Tripwire list is "Secretname"; an engine that prints it back on a sign-in failure
         stub = self.stub("agy", 'echo "not logged in, sign in please: Secretname" >&2\nexit 1\n')
         r = subprocess.run([sys.executable, GUARD_PATH, "--full", "--strict", "--self-test"],
-                           env=dict(self.env, AGY_CMD=stub), capture_output=True, text=True)
+                           env=dict(self.env, AGY_CMD=stub), capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertIn("STRICT STOP class=sign-in", r.stdout)
         self.assertNotIn("Secretname", r.stdout + r.stderr)
@@ -1997,7 +2055,7 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         r = subprocess.run([sys.executable, GUARD_PATH, "--full"], cwd=self.repo,
                            env=dict(self.env, AGY_CMD=self.stub("agy", "echo CLEAN\n"),
                                     GIT_DIR=os.path.join(self.repo, ".git")),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0)
         self.assertIn("sampled", r.stdout)
 

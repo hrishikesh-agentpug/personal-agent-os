@@ -253,7 +253,8 @@ describe('shared-tmp-sweep job', () => {
   });
 
   // --- Per-user OS temp dir sweep (PA_HOST_TMP_DIR, non-Windows) — 2026-11-28 ---
-  describe('per-user temp dir sweep (PA_HOST_TMP_DIR, non-Windows)', () => {
+  // POSIX-only by design: the job's per-user temp arm is gated on platform() !== 'win32'.
+  describe('per-user temp dir sweep (PA_HOST_TMP_DIR, non-Windows)', { skip: process.platform === 'win32' }, () => {
     it('Tier A: deletes a 7h-old ie-misc-doctor-* dir, keeps a 1h-old one', async () => {
       await withHostTmpFixture(async (fixture) => {
         const oldDir = join(fixture, 'ie-misc-doctor-old');

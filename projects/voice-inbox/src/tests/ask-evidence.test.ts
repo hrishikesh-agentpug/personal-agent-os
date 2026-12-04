@@ -149,9 +149,12 @@ describe('ask-evidence', () => {
         sessions: [{ label: 'Session One', lines: ['ran npm test'] }],
       }));
       assert.ok(ev);
-      assert.equal(statSync(ev.dir).mode & 0o777, 0o700);
-      assert.equal(statSync(f.rootDir).mode & 0o777, 0o700);
-      for (const p of walk(ev.dir)) assert.equal(statSync(p).mode & 0o777, 0o600, p);
+      // NTFS has no POSIX mode bits: the 0700/0600 modes are only observable off Windows
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(ev.dir).mode & 0o777, 0o700);
+        assert.equal(statSync(f.rootDir).mode & 0o777, 0o700);
+        for (const p of walk(ev.dir)) assert.equal(statSync(p).mode & 0o777, 0o600, p);
+      }
       assert.ok(askEvidenceInUse().has(ev.dir));
       for (const rel of ['live.md', 'asks.md', 'notes.md', 'conversation/index.md', 'conversation/turn-0001.md', 'sessions/01-session-one.md', 'files/attachments/' + done.taskId + '/notes.txt', 'INDEX.md']) {
         if (rel === 'asks.md' || rel === 'notes.md') continue;
@@ -291,7 +294,7 @@ describe('ask-evidence', () => {
       assert.ok(!blob.includes('OUTSIDE-CANARY') && !blob.includes('FOREIGN') && !blob.includes('A=1') && !blob.includes('twin'));
       assert.equal(read(ev.dir, 'files/named/pa-home/plans/x.md'), 'plan text');
       assert.equal(read(ev.dir, 'files/named/repo/src/ok.ts'), 'export const ok = 1;');
-      assert.equal(all.filter((p) => relative(ev.dir, p).startsWith('files/named/')).length, 2);
+      assert.equal(all.filter((p) => relative(ev.dir, p).replace(/\\/g, '/').startsWith('files/named/')).length, 2);
       await releaseAskEvidence(ev.dir);
       // namedPathAllowed directly
       assert.deepEqual(namedPathAllowed(okRepo, { repoRoot: f.repo, paHomeDir: f.paHome, role: 'operator', denyGlobs }), { ok: true, root: 'repo', rel: 'src/ok.ts' });

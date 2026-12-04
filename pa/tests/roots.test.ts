@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProfileRootError, SUPPORTED_PROFILE_CONTRACT, PROFILE_MANIFEST, resolveRoots, resetRootsCacheForTests } from '../src/lib/roots.js';
 
-function tmp(): string { return realpathSync(mkdtempSync(join(tmpdir(), 'roots-unit-'))); }
+function tmp(): string { return realpathSync.native(mkdtempSync(join(tmpdir(), 'roots-unit-'))); }
 
 test('constants match the contract', () => {
   assert.equal(SUPPORTED_PROFILE_CONTRACT, 1);

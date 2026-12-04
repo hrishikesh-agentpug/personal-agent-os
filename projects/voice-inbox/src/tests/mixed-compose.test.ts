@@ -101,7 +101,7 @@ describe('mixed compose: the recording chip is live feedback (fix pass F4)', () 
       'the live take chip discards through stopCapture(true)');
     assert.ok(sheet.includes("'aria-label': 'Discard the recording'"),
       'the X says Discard while the take is live');
-    assert.match(sheet, /onclick: \(\) => removeItem\(i\),/,
+    assert.match(sheet, /pillX\('Remove this recording', \(\) => \{ stopTakePreview\(\); removeItem\(i\); \}\)/,
       'a staged take\'s X removes the part — the take is no longer live');
     const fin = sliceFn(APP_SRC, 'finalizeCapture');
     assert.match(fin, /composer\.items\.push\(\{ kind: 'voice', blob/,

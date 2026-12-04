@@ -126,7 +126,7 @@ describe('worker-exec spawn-failed observability (B2 crash class) — account-is
   it('a non-zero exit logs spawnDurationMs, childPid and full REDACTED stderr; stderr_excerpt stays intact', async () => {
     // Generic-shape token (redact.ts's ghp_ pattern) so the assert exercises the
     // real scrub without needing secrets.env plumbing.
-    const token = 'ghp_0000000000';
+    const token = 'ghp_' + '0'.repeat(24); // built at run time; long enough for the redactor's ghp_ shape (20+ chars)
     const stubPath = join(scriptDir, 'crashb2.cmd');
     if (process.platform === 'win32') {
       await writeFile(stubPath, `@echo off\r\necho first crash line 1>&2\r\necho token ${token} 1>&2\r\nexit /b 1\r\n`, 'utf8');

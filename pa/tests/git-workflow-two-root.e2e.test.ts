@@ -43,7 +43,7 @@ function backdate(d: string, file: string, ageMs: number): void {
 before(() => {
   process.env.GIT_AUTHOR_NAME = process.env.GIT_COMMITTER_NAME = 't';
   process.env.GIT_AUTHOR_EMAIL = process.env.GIT_COMMITTER_EMAIL = 't@example.com';
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'wp13-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'wp13-')));
   process.env.PA_HOME = join(base, 'home');
   mkdirSync(process.env.PA_HOME, { recursive: true });
   F = newRepo('framework');
@@ -138,7 +138,7 @@ test('G13 git-guard covers every repo: a non-work-tree profile root refuses and 
   assert.equal(ok.allowed, true);
   const bad = await checkGitWorkflowAllowed({ ...cfg, repoSetFn: async () => [{ id: 'framework', root: F }, { id: 'profile', root: notGit }] });
   assert.equal(bad.allowed, false);
-  assert.match(bad.reason, new RegExp(`not inside a git work tree \\(${notGit}\\)`));
+  assert.match(bad.reason, new RegExp(`not inside a git work tree \\(${notGit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
   // a framework-only check ignores P, a single-root set is today's behaviour
   const fOnly = await checkGitWorkflowAllowed({ ...cfg, repo: 'framework', repoSetFn: async () => [{ id: 'framework', root: F }, { id: 'profile', root: notGit }] });
   assert.equal(fOnly.allowed, true);

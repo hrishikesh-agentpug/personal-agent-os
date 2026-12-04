@@ -186,7 +186,11 @@ describe('MS1 member-scope helpers fail closed on the dispatch stamps', () => {
     assert.equal(isInsideMemberSpace(join(space, 'link', 'new.txt'), env), false, 'missing file through the link');
     assert.equal(isInsideMemberSpace(join(space, 'real.txt'), env), true);
     assert.equal(isInsideMemberSpace(join(space, 'sub', 'not-yet.txt'), env), true, 'not-yet-existing file inside');
-    assert.equal(isInsideMemberSpace(join(space, 'real.txt').toUpperCase(), env), process.platform === 'win32', 'case folds on win32 only');
+    // Case folds only where the filesystem itself is case-insensitive (win32 and default macOS volumes);
+    // probe the real FS rather than assuming a platform.
+    const upper = join(space, 'real.txt').toUpperCase();
+    const fsFoldsCase = process.platform === 'win32' || existsSync(upper);
+    assert.equal(isInsideMemberSpace(upper, env), fsFoldsCase, 'case folds exactly where the filesystem does');
   });
 });
 

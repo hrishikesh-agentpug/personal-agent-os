@@ -124,7 +124,7 @@ async function readWorkerTranscriptTail(
           const brainMd = fsReadFileSync(brainPath, 'utf8');
           const m = /## Project pointers\n([\s\S]+?)(?=\n##|\nOther topics:|\nCentral brain:|$)/i.exec(brainMd);
           if (m) {
-            const ptrMatch = m[1].match(/^\s*-\s+([A-Za-z]:\/.*\/CLAUDE\.md)$/m);
+            const ptrMatch = m[1].match(/^\s*-\s+((?:[A-Za-z]:)?\/.*\/CLAUDE\.md)$/m);
             if (ptrMatch) {
               const lastSlash = ptrMatch[1].lastIndexOf('/');
               projectDir = ptrMatch[1].substring(0, lastSlash);

@@ -258,7 +258,7 @@ const AGY_ROUTER_SCRIPT = join(__dirname, '..', '..', 'scripts', 'agy-pool-route
  *  model to the other pool's default, claude-sonnet-4-6 — not gemini-*). */
 async function writeRouterShim(name: string, geminiBranch: string, fallbackBranch: string): Promise<string> {
   const script = join(scriptDir, `${name}.mjs`);
-  const cmd = join(scriptDir, `${name}.cmd`);
+  const cmd = join(scriptDir, process.platform === 'win32' ? `${name}.cmd` : `${name}.sh`);
   const content = `const args = process.argv.slice(2);\n`
     + `const mi = args.indexOf('--model');\n`
     + `const model = mi >= 0 ? String(args[mi + 1] ?? '') : '';\n`
@@ -267,7 +267,12 @@ async function writeRouterShim(name: string, geminiBranch: string, fallbackBranc
   // The router runs the shim through `cmd /d /s /c "<SHIM> args"` — a .cmd
   // entry that re-executes node (same seam the heartbeat stubs solve for
   // worker-exec, adapted to the router's cmd-wrapper spawn shape).
-  await writeFile(cmd, `@"${process.execPath}" "${script}" %*\r\n`, 'utf8');
+  if (process.platform === 'win32') {
+    await writeFile(cmd, `@"${process.execPath}" "${script}" %*\r\n`, 'utf8');
+  } else {
+    // POSIX: the router spawns the shim directly, so the entry is an executable sh script.
+    await writeFile(cmd, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+  }
   return cmd;
 }
 
@@ -298,7 +303,7 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
       const t0 = Date.now();
       const res = runRouter(['--model', 'gemini-3.8-flash-high', 'test prompt'], {
         PA_HOME: tempDir,
-        AGY_POOL_ROUTER_SHIM: shim,
+        AGY_SHIM_PATH: shim,
         PA_AGY_ZEROBYTE_FAIL_MS: '1500',
       });
       const wallMs = Date.now() - t0;
@@ -338,7 +343,7 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
       }), 'utf8');
       const res = runRouter(['--model', 'gemini-3.8-flash-high', 'test prompt'], {
         PA_HOME: tempDir,
-        AGY_POOL_ROUTER_SHIM: shim,
+        AGY_SHIM_PATH: shim,
       });
       assert.equal(res.status, 0, `fallback must answer after the quota death; stderr: ${res.stderr}`);
       const health = readHealthFile(tempDir);

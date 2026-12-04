@@ -7,8 +7,9 @@
 import './test-env-guard.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { createTempPaHome, cleanup } from './helpers.js';
 import {
   buildCatchupWatchdogVbs,
@@ -230,8 +231,14 @@ describe('POSIX watchdog PATH pin + service-env seam (profiles phase 2, spike G1
   it('expectedCatchupWatchdogArtifact posix branch carries the PATH pin + env seam', { skip: process.platform !== 'darwin' && process.platform !== 'linux' }, async () => {
     const altHome = await createTempPaHome();
     const prev = process.env.PA_HOME;
+    const prevPath = process.env.PATH;
+    // Hermetic: the artifact resolves `pa` via `which pa`; put a stub on PATH so the
+    // test never depends on a globally installed pa (absent on CI runners).
+    const stubDir = mkdtempSync(join(tmpdir(), 'pa-envpin-stub-'));
+    writeFileSync(join(stubDir, 'pa'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     try {
       process.env.PA_HOME = altHome;
+      process.env.PATH = `${stubDir}${delimiter}${prevPath ?? ''}`;
       const artifact = await expectedCatchupWatchdogArtifact();
       assert.ok(artifact.ok, `artifact not ok: ${!artifact.ok ? artifact.errorMessage : ''}`);
       if (!artifact.ok) return;
@@ -242,6 +249,9 @@ describe('POSIX watchdog PATH pin + service-env seam (profiles phase 2, spike G1
     } finally {
       if (prev === undefined) delete process.env.PA_HOME;
       else process.env.PA_HOME = prev;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(stubDir, { recursive: true, force: true });
       await cleanup(altHome);
     }
   });

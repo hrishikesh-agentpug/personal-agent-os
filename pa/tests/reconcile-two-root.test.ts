@@ -77,7 +77,7 @@ async function withRootsEnv<T>(vars: Record<string, string | undefined>, fn: () 
 }
 
 beforeEach(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'pa-rec-2root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pa-rec-2root-')));
   home = await createTempPaHome();
   anchor = makeRepo('anchor');
   P = makeRepo('profile');

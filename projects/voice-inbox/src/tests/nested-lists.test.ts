@@ -123,7 +123,8 @@ for (const srcInfo of SOURCES) {
       let slice = [...constLines, ...fnNames.map((n) => sliceFn(src, n))].join('\n');
       const returns = ['extractMarkdownLinks', 'extractLinks', 'parseInlineText', 'renderLines'];
       if (srcInfo.which === 'app') {
-        slice += '\n' + sliceFn(src, 'renderListBlock') + '\n' + sliceFn(src, 'renderLabelValueBlock');
+        // linkTargetFor (app.js only) is a free identifier of parseInlineText's anchor sites.
+        slice += '\n' + sliceFn(src, 'linkTargetFor') + '\n' + sliceFn(src, 'renderListBlock') + '\n' + sliceFn(src, 'renderLabelValueBlock');
         returns.push('renderListBlock', 'renderLabelValueBlock');
       } else {
         slice += '\n' + sliceFn(src, 'renderShareShape');
@@ -132,10 +133,12 @@ for (const srcInfo of SOURCES) {
       // Stubs for the renderers' free identifiers: an empty body never takes
       // the re-dispatch branches, so the stubs only need to exist.
       const factory = new Function(
-        'h', 'document', 'renderBlocks', 'splitAnswerBlocks', 'renderShareBlocks', 'ANSWER_MAX_DEPTH', 'SHARE_ANSWER_MAX_DEPTH',
+        'h', 'document', 'location', 'renderBlocks', 'splitAnswerBlocks', 'renderShareBlocks', 'ANSWER_MAX_DEPTH', 'SHARE_ANSWER_MAX_DEPTH',
         `${slice}\n; return { ${returns.join(', ')} };`
       );
-      return factory(h, document, () => [], () => [], () => {}, 2, 2) as Record<string, (...args: unknown[]) => unknown>;
+      // location stub: linkTargetFor compares a link's origin with the page origin.
+      const location = { href: 'https://app.example.test/', origin: 'https://app.example.test' };
+      return factory(h, document, location, () => [], () => [], () => {}, 2, 2) as Record<string, (...args: unknown[]) => unknown>;
     };
 
     // Same call signature on both sides: app's renderListBlock and share's

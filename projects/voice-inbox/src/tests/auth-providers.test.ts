@@ -10,13 +10,18 @@ import { OAUTH_PROVIDERS } from '../contracts.js';
 import {
   AUTH_PROVIDER_CONFIGS,
   getProviderConfig,
+  isLoginProvider,
   isScriptHttpProvider,
   renderArgv,
 } from '../auth-providers.js';
 
 describe('auth provider registry — completeness and argv rendering', () => {
   it('registers exactly the OAUTH_PROVIDERS list, each keyed by its own name', () => {
-    assert.deepEqual(Object.keys(AUTH_PROVIDER_CONFIGS), [...OAUTH_PROVIDERS]);
+    // Login providers (isLogin: true, e.g. 'google-login') are browser sign-ins, a separate
+    // class registered alongside the widget providers and not part of OAUTH_PROVIDERS.
+    const widgetKeys = Object.keys(AUTH_PROVIDER_CONFIGS).filter((k) => !isLoginProvider(AUTH_PROVIDER_CONFIGS[k]));
+    assert.deepEqual(widgetKeys, [...OAUTH_PROVIDERS]);
+    assert.deepEqual(Object.keys(AUTH_PROVIDER_CONFIGS).filter((k) => isLoginProvider(AUTH_PROVIDER_CONFIGS[k])), ['google-login']);
     for (const key of Object.keys(AUTH_PROVIDER_CONFIGS)) {
       assert.equal(AUTH_PROVIDER_CONFIGS[key].name, key);
     }

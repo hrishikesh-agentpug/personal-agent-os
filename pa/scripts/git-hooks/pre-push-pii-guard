@@ -1175,7 +1175,8 @@ def require_structural():
     path = structural_scanner_path()
     mod = load_structural(path)
     if mod is None:
-        print(f"pii-guard: structural scanner missing at {path} — refusing",
+        shown = path.replace(os.sep, "/")
+        print(f"pii-guard: structural scanner missing at {shown} — refusing",
               file=sys.stderr)
     return mod
 

@@ -3,6 +3,18 @@
 # Usage: bash pa/scripts/doctor/doctor.sh [--probe-only [--head N]] [--ladder] [--dry-run] [--cli NAME --model ID] [--timeout SEC] [--report-dir DIR] [--app-json] [--json]
 set -u
 
+# Needs bash 4+ (associative arrays, mapfile). macOS ships 3.2: re-exec a newer bash when one
+# is installed, else stop with a plain message instead of failing partway through.
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+  for _newer_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    if [ -x "$_newer_bash" ] && [ "$("$_newer_bash" -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" -ge 4 ] 2>/dev/null; then
+      exec "$_newer_bash" "${BASH_SOURCE[0]}" "$@"
+    fi
+  done
+  echo "doctor.sh needs bash 4 or newer (found ${BASH_VERSION}); on macOS: brew install bash" >&2
+  exit 2
+fi
+
 # Repo root derives from this script's own location (never a hardcoded machine
 # path); cygpath keeps the same D:/-form the native children expect.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"

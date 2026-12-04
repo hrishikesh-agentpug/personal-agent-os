@@ -842,7 +842,8 @@ describe('installBusReceiver', () => {
       const out = await m.installBusReceiver({ repoRoot: repo, platform: 'darwin' });
       assert.equal(out.receiverPath, join(home, 'bus', 'bin', 'bus-receiver.sh'));
       assert.equal(readFileSync(out.receiverPath, 'utf8'), '#!/bin/sh\necho receiver\n');
-      assert.equal(statSync(out.receiverPath).mode & 0o777, 0o755);
+      // NTFS has no POSIX mode bits; the 0755 copy is only observable off Windows
+      if (process.platform !== 'win32') assert.equal(statSync(out.receiverPath).mode & 0o777, 0o755);
       assert.match(out.sha256, /^[0-9a-f]{64}$/);
       assert.deepEqual(out.wrappers, []);
       assert.equal(out.forcedCommands.length, 1);

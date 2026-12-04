@@ -24,12 +24,15 @@ function runLauncher(args: string[], env: Record<string, string | undefined>, st
     delete full.NODE_TEST_CONTEXT;
     delete full.NODE_OPTIONS;
     for (const k of Object.keys(env)) if (env[k] === undefined) delete full[k];
+    // Python's expanduser reads USERPROFILE on Windows, HOME elsewhere: keep both on the fake home.
+    if (env.HOME !== undefined) full.USERPROFILE = env.HOME;
     const child = spawn('sh', [LAUNCHER, ...args], { env: full, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
     child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
-    child.on('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    // Python's text-mode stdio writes CRLF on Windows; the notice text itself is what is asserted.
+    child.on('close', (code) => resolve({ code: code ?? -1, stdout: stdout.replace(/\r\n/g, '\n'), stderr: stderr.replace(/\r\n/g, '\n') }));
     child.on('error', (err) => resolve({ code: -1, stdout, stderr: stderr + String(err) }));
     child.stdin.write(stdin);
     child.stdin.end();

@@ -269,7 +269,11 @@ class FlowCase(unittest.TestCase):
                 sh.chmod(0o755)
             except OSError:
                 pass
-        dirs = [str(self.shim), str(Path(_PY).parent), str(Path(_NODE).parent)]
+        # The flow prepends dirname(process.execPath) - the REAL path of node (a symlinked
+        # Homebrew/toolcache node resolves into its Cellar) - ahead of the pin unless that
+        # dir is already on the pin PATH, where a real npm would shadow the npm shim.
+        dirs = [str(self.shim), str(Path(_PY).parent), str(Path(_NODE).parent),
+                str(Path(os.path.realpath(_NODE)).parent)]
         git = shutil.which('git')
         if git:
             dirs.append(str(Path(git).parent))

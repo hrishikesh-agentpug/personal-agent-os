@@ -42,7 +42,8 @@ function runHook(script: string, paHome: string, payload: Record<string, unknown
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
     child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
-    child.on('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    // Python's text-mode stdio writes CRLF on Windows; the notice text itself is what is asserted.
+    child.on('close', (code) => resolve({ code: code ?? -1, stdout: stdout.replace(/\r\n/g, '\n'), stderr: stderr.replace(/\r\n/g, '\n') }));
     child.on('error', (err) => resolve({ code: -1, stdout, stderr: stderr + String(err) }));
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();

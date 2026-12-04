@@ -111,7 +111,7 @@ function writeRegistry(home: string): void {
 function paConfig(): PaConfig {
   return {
     workers: [{ name: 'wa' }, { name: 'wb' }],
-    model_router: { table: TABLE, shadow_path: 'unused-by-this-test' },
+    model_router: { table: TABLE, shadow_path: join(home, 'model-router-shadow.jsonl') },
   } as unknown as PaConfig;
 }
 

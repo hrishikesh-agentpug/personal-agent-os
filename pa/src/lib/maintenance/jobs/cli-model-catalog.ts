@@ -824,7 +824,7 @@ export async function loadModelsDev(opts: BuildCatalogOptions, home: string, now
       const parsed: unknown = JSON.parse(raw);
       if (validModelsDev(parsed)) {
         const fetchedAt = new Date(now).toISOString();
-        try { writeFileAtomic(cachePath, `${JSON.stringify({ fetchedAt, body: parsed })}\n`); } catch { /* cache is best-effort */ }
+        try { await writeFileAtomic(cachePath, `${JSON.stringify({ fetchedAt, body: parsed })}\n`); } catch { /* cache is best-effort */ }
         return { data: parsed, fetchedAt };
       }
     } catch { /* invalid JSON ⇒ try the cache */ }

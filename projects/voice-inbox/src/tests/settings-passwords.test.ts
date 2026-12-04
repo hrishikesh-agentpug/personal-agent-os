@@ -33,6 +33,7 @@ const PKG_ROOT = join(TEST_DIR, '..', '..'); // projects/voice-inbox
 // Obviously fake values — the stub is the only source of "secrets" here.
 const STUB_PASSWORD = 'stub-pw-0001-not-a-real-secret';
 const STUB_FIELD_VALUE = 'stub-field-0002-not-real';
+const STUB_PASSWORD_3 = 'stub-pw-0003-placeholder';
 
 // ---------------------------------------------------------------------------
 // Stub vault CLI
@@ -42,7 +43,7 @@ const STUB_SOURCE = `
 const args = process.argv.slice(2);
 const entries = {
   'acme-portal': { username: 'op@example.test', note: 'Main login. Second sentence is hidden.', updated_at: '2026-11-01T10:00:00Z', password: ${JSON.stringify(STUB_PASSWORD)}, fields: { security_answer: ${JSON.stringify(STUB_FIELD_VALUE)} } },
-  'bank.demo': { username: 'demo-user', note: '', updated_at: '2026-10-15T08:30:00Z', password: 'test-scrubbed-value', fields: {} },
+  'bank.demo': { username: 'demo-user', note: '', updated_at: '2026-10-15T08:30:00Z', password: ${JSON.stringify(STUB_PASSWORD_3)}, fields: {} },
 };
 if (args[0] === 'list') {
   // A bait "password" key: the server must strip it even if the CLI ever sent one.
@@ -449,9 +450,9 @@ describe('Settings → Passwords UI', () => {
 
         await click(buttonNamed(b, 'Show'));
         await flush();
-        assert.ok(textOf(b).includes('stub-pw-0003-not-real'));
+        assert.ok(textOf(b).includes('stub-pw-0003-placeholder'));
         pw.passwordsHideAll();
-        assert.ok(!textOf(b).includes('stub-pw-0003-not-real'), 'leaving the section removes the value');
+        assert.ok(!textOf(b).includes('stub-pw-0003-placeholder'), 'leaving the section removes the value');
       } finally {
         mock.timers.reset();
       }

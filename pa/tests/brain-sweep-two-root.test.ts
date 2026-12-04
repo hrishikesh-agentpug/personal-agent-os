@@ -72,7 +72,7 @@ function backdate(file: string): void {
 }
 
 beforeEach(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'pa-sweep-2root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pa-sweep-2root-')));
   home = await createTempPaHome();
   F = await frameworkRoot(__filename);
   P = join(base, 'profile');

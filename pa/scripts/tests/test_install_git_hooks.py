@@ -79,7 +79,8 @@ class TestInstall(Base):
             p = self.hooks / name
             self.assertFalse(p.is_symlink(), "copy-only: never a symlink")
             self.assertEqual(p.read_text(encoding="utf-8"), SOURCE_CONTENT)
-            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755)
+            if os.name == "posix":  # Windows has no POSIX exec bit; chmod is a no-op there
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755)
         self.assertEqual(git(self.target, "config", "pa.home").stdout.strip(), str(self.home))
 
     def test_only_commit_msg(self):

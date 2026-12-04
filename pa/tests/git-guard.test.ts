@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'child_process';
 import { readFile } from 'fs/promises';
 import { readFileSync, existsSync } from 'fs';
-import { join } from 'path';
+import { join, normalize } from 'path';
 import { parse as parseYaml } from 'yaml';
 import { createTempPaHome, createTempConfig, cleanup } from './helpers.js';
 import { initCommand } from '../src/commands/init.js';
@@ -183,7 +183,8 @@ describe('checkGitWorkflowAllowed — repo-root resolution (AI-399)', () => {
     assert.strictEqual(result.allowed, true);
     // Resolves correctly whether running compiled in pa/dist/tests or source in pa/tests.
     const expectedRoot = await repoRootFromModule(join(__dirname, '..', 'src', 'lib', 'git-guard.ts'));
-    assert.deepEqual(probed, [expectedRoot],
+    // the root resolver hands out the platform spelling (git prints forward slashes on Windows)
+    assert.deepEqual(probed, [normalize(expectedRoot)],
       `the default cwd must be the pa repo root, not process.cwd() (${process.cwd()})`);
   });
 

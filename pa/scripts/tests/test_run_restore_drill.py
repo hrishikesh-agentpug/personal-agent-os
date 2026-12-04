@@ -377,7 +377,7 @@ class TestNoDataFilterFallback(unittest.TestCase):
 
         def capture(out_dir):
             seen["files"] = sorted(
-                str(p.relative_to(out_dir)) for p in out_dir.rglob("*") if p.is_file() or p.is_symlink()
+                p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*") if p.is_file() or p.is_symlink()
             )
             seen["escape"] = (out_dir.parent / "escape.env").exists()
             return []
@@ -404,7 +404,7 @@ class TestNoDataFilterFallback(unittest.TestCase):
                     patch.dict(os.environ, {"PA_BACKUP_PASSPHRASE": "p" * 16}), \
                     patch('restore_secrets.decrypt', return_value=self._archive()):
                 rc = restore_secrets.main()
-            found = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file() or p.is_symlink())
+            found = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file() or p.is_symlink())
             assert rc == 0
             assert found == ["pa/secrets.env"], found
             assert not (Path(tmp) / "escape.env").exists()

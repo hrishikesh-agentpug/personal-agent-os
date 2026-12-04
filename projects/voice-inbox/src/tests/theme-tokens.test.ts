@@ -51,7 +51,7 @@ const COLOUR_TOKENS = [
   '--ground', '--raised', '--raised-hover', '--ink', '--dim', '--faint',
   '--ring', '--hairline', '--accent', '--on-accent', '--accent-ink', '--on-accent-ink',
   '--accent-tint-soft', '--accent-tint', '--accent-tint-hover', '--accent-tint-active',
-  '--accent-glow', '--accent-mark', '--danger', '--danger-ink', '--accent-work', '--accent-work-ink', '--accent-work-tint', '--raised-scrim', '--select', '--select-glow', '--select-tint',
+  '--accent-glow', '--accent-mark', '--danger', '--danger-ink', '--accent-work', '--accent-work-ink', '--accent-work-tint', '--raised-scrim', '--select', '--select-glow', '--select-tint', '--select-edge',
   '--scrim', '--scrim-alpha',
   '--shadow-strong',
 ];

@@ -1359,8 +1359,8 @@ describe('GET /api/v1/settings/models — availability-module read model (WP-E)'
 // The Models page showed devin with no usage block (it had no quota source),
 // and per-variant prices never reached the page. End to end: pa's REAL
 // `devin models list --format json` parser writes the catalog, pa's REAL
-// devin usage parser reads the REAL recorded capture
-// (fixtures/devin-usage/recorded-usage.txt) into the quota-state file, and
+// devin usage parser reads the recorded capture
+// (an inline reconstruction of the status-line capture) into the quota-state file, and
 // the page is read through the router.
 // ---------------------------------------------------------------------------
 
@@ -1438,7 +1438,14 @@ function devinQuotaFile(stdout: string): Record<string, unknown> {
   return { ...paDevin().parseDevinUsage(stdout, Date.now()), worker: 'devin' };
 }
 
-const RECORDED_DEVIN_USAGE = readFileSync(join(REPO_ROOT, 'fixtures/devin-usage/recorded-usage.txt'), 'utf8');
+// Built inline (no checked-in capture file): the reconstructed status-line capture pa's parser binds.
+const RECORDED_DEVIN_USAGE = [
+  '# reconstructed capture of the Devin CLI session-start status line (v3000.11.228)',
+  'Pro · 91% remaining (resets in 15h 57m)',
+  'model: Example Model High',
+  'version: v3000.11.228',
+  '',
+].join('\n');
 
 describe('GET /api/v1/settings/models — devin usage, tiers and per-effort prices (2026-11-15)', () => {
   it('the recorded devin status line shows as a usage window scoped to paid models', async () => {

@@ -33,7 +33,7 @@ async function lines(env: NodeJS.ProcessEnv, configPath: string): Promise<string
 }
 
 before(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'doctor-roots-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'doctor-roots-')));
   F = join(base, 'framework');
   mkdirSync(join(F, 'pa', 'dist', 'src', 'lib'), { recursive: true });
   writeFileSync(join(F, 'pa', 'package.json'), '{}');

@@ -73,6 +73,7 @@ export const EXTERNAL_SIGNAL_RES: readonly string[] = [
   "\\bpr\\s?#?\\d+\\b",
   "\\b(?:issue|bug)\\s?#?\\d+\\b",
   "[A-Za-z]:[\\\\/]",
+  "(?:^|[\\s'\"`(])/[\\w.@~+-]+(?:/[\\w.@~+-]+)+",
   "\\b[\\w./\\\\-]+\\.(?:log|json|jsonl|md|ts|js|mjs|py|txt|sqlite|yaml|yml|csv|lock)\\b",
 ];
 

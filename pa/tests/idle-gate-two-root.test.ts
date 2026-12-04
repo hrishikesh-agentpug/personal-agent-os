@@ -68,7 +68,7 @@ async function captureFrom(deps: { repoRootFn?: () => Promise<string> }): Promis
 }
 
 beforeEach(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'pa-idle-2root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pa-idle-2root-')));
   P = join(base, 'profile');
   mkdirSync(P, { recursive: true });
   const r = spawnSync('git', ['init', '-q'], { cwd: P, encoding: 'utf8' });

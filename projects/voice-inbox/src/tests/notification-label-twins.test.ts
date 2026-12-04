@@ -21,11 +21,11 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url)); // dist/tests
 const PKG_ROOT = join(TEST_DIR, '..', '..'); // projects/voice-inbox
 const APP_SRC = readFileSync(join(PKG_ROOT, 'public', 'app.js'), 'utf8');
 const PLANNER_SRC = readFileSync(
-  join(PKG_ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'exampleterm11', 'voiceinbox', 'NotificationPlanner.java'),
+  join(PKG_ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'personalagentos', 'voiceinbox', 'NotificationPlanner.java'),
   'utf8',
 );
 const SERVICE_SRC = readFileSync(
-  join(PKG_ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'exampleterm11', 'voiceinbox', 'NotificationService.java'),
+  join(PKG_ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'personalagentos', 'voiceinbox', 'NotificationService.java'),
   'utf8',
 );
 

@@ -61,7 +61,7 @@ async function withRootsEnv<T>(vars: Record<string, string | undefined>, fn: () 
 }
 
 beforeEach(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'pa-claim-2root-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pa-claim-2root-')));
   home = await createTempPaHome();
   anchor = makeRepo('anchor');
   writeFileSync(join(anchor, 'tracked.md'), 'original\n', 'utf8');

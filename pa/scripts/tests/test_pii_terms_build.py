@@ -231,7 +231,7 @@ class TermsBuildTest(unittest.TestCase):
         self.assertIn(re.escape(PERSON), txt)
 
     def test_output_mode_and_pre_split_copy_once(self):
-        with open(self.out, "w") as f:
+        with open(self.out, "w", newline="\n") as f:
             f.write("legacy-line\n")
         run(self.args)
         pre = self.out + ".pre-split"

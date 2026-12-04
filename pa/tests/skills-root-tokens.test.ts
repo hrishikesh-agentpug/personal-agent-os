@@ -14,7 +14,7 @@ let base: string;
 beforeEach(() => {
   saved = {};
   for (const k of KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'skills-tokens-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'skills-tokens-')));
   process.env.PA_HOME = join(base, 'home'); // empty home: no config.yaml, so single mode by default
   resetRootsCacheForTests();
 });

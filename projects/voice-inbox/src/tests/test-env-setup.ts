@@ -10,6 +10,12 @@ import { join } from 'node:path';
 const suiteHome = mkdtempSync(join(tmpdir(), 'vi-suite-'));
 process.env.PA_HOME = suiteHome;
 
+// Bind the process-wide SQLite driver exactly as the server host does (server.ts), so the vi ledger
+// and the pa modules the E2E suites load share ONE better-sqlite3 image: two copies in one process
+// split the WAL on POSIX (a close by one copy drops the other's locks). See src/sqlite-driver.ts.
+const { bindSqliteDriver } = await import('../sqlite-driver.js');
+bindSqliteDriver();
+
 process.on('exit', () => {
   try {
     rmSync(suiteHome, { recursive: true, force: true });

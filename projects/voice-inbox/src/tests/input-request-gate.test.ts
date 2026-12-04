@@ -16,7 +16,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,7 +95,9 @@ function collectSourceFiles(): string[] {
     }
   }
   walkSources(join(REPO_ROOT, 'pa', 'src'), out);
-  walkSources(join(REPO_ROOT, 'projects', 'telegram-bot', 'src'), out);
+  // projects/telegram-bot was excised from the tree; scan it only where it still exists.
+  const botSrc = join(REPO_ROOT, 'projects', 'telegram-bot', 'src');
+  if (existsSync(botSrc)) walkSources(botSrc, out);
   return out;
 }
 

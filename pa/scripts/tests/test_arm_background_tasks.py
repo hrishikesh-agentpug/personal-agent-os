@@ -8,7 +8,8 @@ SCRIPT_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..', 'arm-background-tasks.ps1')
 )
 
-ACCOUNT = os.environ['COMPUTERNAME'] + '\\' + os.environ['USERNAME']
+# Only consumed by the Windows-only tests below; .get keeps module import portable.
+ACCOUNT = os.environ.get('COMPUTERNAME', '') + '\\' + os.environ.get('USERNAME', '')
 
 
 def run_arm(*args, input_text=''):

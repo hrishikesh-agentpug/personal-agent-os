@@ -53,18 +53,10 @@ interface EnvGuardAllowlistEntry {
 /**
  * Opt-out for a triggering file that deliberately does not carry the guard
  * import first (mirrors TIMER_ALLOWLIST). Was empty 2026-08-23→2026-10-16
- * (the WP-D sweep guarded every file the gate then found triggering).
+ * (the WP-D sweep guarded every file the gate then found triggering) and is empty again: the one
+ * 2026-10-16 entry went stale once that file gained the guard import and dropped its workers.js import.
  */
-export const ENV_GUARD_ALLOWLIST: EnvGuardAllowlistEntry[] = [
-  {
-    file: 'pa/tests/run-commit-fastpath.test.ts',
-    reason:
-      'Imports workers.js ONLY for the NO_WORKERS_AVAILABLE_ERROR string constant (a verdict-text assertion); ' +
-      'it spawns no workers and drives no send paths of its own, and the suite-wide preload (dist/tests/' +
-      'test-env-setup.js, applied by the npm test script) already disables real sends. Import-order fix not ' +
-      'taken now because the file is mid-wave under an active builder claim (AI-436, 2026-10-16).',
-  },
-];
+export const ENV_GUARD_ALLOWLIST: EnvGuardAllowlistEntry[] = [];
 
 interface ScanResult {
   relKey: string;

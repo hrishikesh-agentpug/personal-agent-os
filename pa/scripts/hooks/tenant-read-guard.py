@@ -704,6 +704,13 @@ def _check_file_tool(payload: dict) -> int:
     return 2
 
 
+# A command may spell a path with either separator on any OS (cmd / PowerShell
+# `%USERPROFILE%\.pa\x`, pwsh on POSIX): the Bash layer denies BOTH, never
+# just the host's own. Items are normcased, so on Windows both fold to the
+# same string (deduped or harmlessly repeated).
+_BASH_SEPS = ('/', '\\')
+
+
 def _bash_denied_strings():
     """(normcased-string, class) pairs covering every denied path, in both
     absolute and `~`-expanded spellings. Best-effort by design."""
@@ -714,11 +721,14 @@ def _bash_denied_strings():
 
     def add_rel(rel, klass):
         for base in home_spells:
-            for sep in ('/', os.sep):
-                s = _norm(base + sep + rel.replace('/', sep))
-                if s not in seen:
-                    seen.add(s)
-                    items.append((s, klass))
+            for sep in _BASH_SEPS:
+                # The home-variable bases carry a `/` (`%USERPROFILE%/.pa`): fold it
+                # to the same separator so `%USERPROFILE%\.pa\x` matches whole.
+                for b in dict.fromkeys((base, base.replace('/', sep))):
+                    s = _norm(b + sep + rel.replace('/', sep))
+                    if s not in seen:
+                        seen.add(s)
+                        items.append((s, klass))
 
     for rel in PA_EXACT_FILES:
         add_rel(rel, 'db' if rel in _DB_FILES else 'other')
@@ -747,10 +757,12 @@ def _bash_denied_strings():
     # the absolute form was matched, so `cat ~/.claude/projects/...` passed).
     for ch_spell in _claude_home_spells():
         ch_n = _norm(ch_spell)
-        items.append((ch_n + os.sep + _norm('projects/'), 'other'))
-        items.append((ch_n + os.sep + _norm('brain/'), 'other'))
-        for rel in CLAUDE_EXACT_FILES:
-            items.append((ch_n + os.sep + _norm(rel), 'other'))
+        for sep in _BASH_SEPS:
+            for cb in dict.fromkeys((ch_n, ch_n.replace('/', sep))):
+                items.append((_norm(cb + sep + 'projects' + sep), 'other'))
+                items.append((_norm(cb + sep + 'brain' + sep), 'other'))
+                for rel in CLAUDE_EXACT_FILES:
+                    items.append((_norm(cb + sep + rel.replace('/', sep)), 'other'))
 
     # The notes tree in every spelling (absolute both separators + MSYS).
     # Any mention denies — no allow-out, no sub-path distinction.
@@ -760,10 +772,11 @@ def _bash_denied_strings():
 
     for rr in _with_msys(str(REPO_ROOT)):
         rr_n = _norm(rr)
-        for prefix in REPO_DIR_PREFIXES:
-            items.append((rr_n + os.sep + _norm(prefix), 'other'))
-        for rel in REPO_EXACT_FILES:
-            items.append((rr_n + os.sep + _norm(rel), 'other'))
+        for sep in _BASH_SEPS:
+            for prefix in REPO_DIR_PREFIXES:
+                items.append((_norm(rr_n + sep + prefix.replace('/', sep)), 'other'))
+            for rel in REPO_EXACT_FILES:
+                items.append((_norm(rr_n + sep + rel.replace('/', sep)), 'other'))
     return items
 
 

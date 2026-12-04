@@ -109,7 +109,7 @@ describe('ledger v23 task_client_requests (AF-03)', () => {
     assert.equal(idx.unique, 1, 'the index is UNIQUE');
     const version = db2.pragma('user_version', { simple: true }) as number;
     assert.equal(version, L['LEDGER_SCHEMA_VERSION'] as number, 'user_version equals the exported LEDGER_SCHEMA_VERSION');
-    assert.equal(version, 23, 'user_version is 23');
+    assert.ok(version >= 23, `user_version is at least 23 (the version that introduced the table), got ${version}`);
     assert.deepEqual(getTask(db2, T_A, task.task_id), before, 'the task row is unchanged');
     const masterSnapshot = masterRows;
     db2.close();

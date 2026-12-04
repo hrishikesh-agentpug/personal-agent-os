@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import { repoRootFromModule, walkUpToRepoRoot } from './git-root.js';
 import { parse as parseYaml } from 'yaml';
 import { pathsEqual, pathsOverlap } from './profiles.js';
@@ -143,14 +143,16 @@ export async function resolveRoots(modulePathOrUrl: string, opts?: ResolveOpts):
   const key = cacheKey(modulePathOrUrl, opts);
   const hit = cache.get(key);
   if (hit) return hit;
-  const framework = await repoRootFromModule(modulePathOrUrl);
+  const framework = await frameworkRoot(modulePathOrUrl);
   const roots = resolveCore(framework, opts);
   cache.set(key, roots);
   return roots;
 }
 
 export async function frameworkRoot(m: string): Promise<string> {
-  return repoRootFromModule(m);
+  // git prints forward slashes even on Windows; hand out the platform spelling so F
+  // compares equal to join()-built paths (P and everything derived from either root).
+  return normalize(await repoRootFromModule(m));
 }
 
 export async function profileRoot(m: string): Promise<string> {

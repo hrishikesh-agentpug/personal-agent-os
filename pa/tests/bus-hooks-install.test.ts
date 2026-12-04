@@ -56,7 +56,7 @@ describe('bus hook installer (P3)', () => {
     assert.equal(r.launcherPath, join(home, '.claude', 'hooks', 'pa-hook.sh'));
     assert.equal(r.recordChanged, true);
     assert.equal(r.launcherChanged, true);
-    assert.equal(readFileSync(r.recordPath, 'utf8'), `${join(repo, 'pa', 'scripts', 'hooks')}\n`);
+    assert.equal(readFileSync(r.recordPath, 'utf8'), `${join(repo, 'pa', 'scripts', 'hooks').replace(/\\/g, '/')}\n`);
     assert.equal(readFileSync(r.launcherPath, 'utf8'), LAUNCHER);
     if (process.platform !== 'win32') assert.equal(statSync(r.launcherPath).mode & 0o777, 0o755);
     assert.equal(readFileSync(join(home, '.pa-home'), 'utf8'), `${paHomeDir}\n`);
