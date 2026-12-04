@@ -30,6 +30,8 @@ import {
 import { publishLaneStatuses, _resetLaneStatusesForTest } from '../lane-status.js';
 
 const threadStore = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
+const laneExecutor = await import('../../../../pa/dist/src/lib/lane-engine/executor.js');
+const conversationEvents = await import('../../../../pa/dist/src/lib/conversation-events.js');
 const laneReconcileMod = await import('../../../../pa/dist/src/lib/lane-engine/lane-liveness.js');
 // lane-reconcile lives in projects/voice-inbox/src, not pa/dist; import via relative
 import * as laneReconcileSrc from '../lane-reconcile.js';
@@ -66,7 +68,8 @@ function makeFixture(): Fixture {
     db,
     cleanup: () => {
       try { db.close(); } catch { /* already closed */ }
-      rmSync(dir, { recursive: true, force: true });
+      // Windows can release an exited child's file handles slightly late.
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
 }
@@ -394,7 +397,11 @@ async function teardown(
     for (const hnd of driver.holds.values()) hnd.release();
   }
   await engine.stop();
-  try { await (threadStore as unknown as { _waitForThreadExecutionsForTest?: () => Promise<void> })._waitForThreadExecutionsForTest?.(); } catch { /* noop */ }
+  // stop() leaves dispatches running, and they spawn python scripts that hold the
+  // ledger open; Windows cannot unlink an open file. Executions settle first because
+  // they queue record ops; an empty op list returns the tail of the task_steer.py chain.
+  await laneExecutor._waitForThreadExecutionsForTest();
+  await conversationEvents.recordConversationOps([]);
   threadStore._resetThreadStoreConfigForTest();
   threadStore._clearThreadsForTest();
   restore();
