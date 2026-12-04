@@ -241,6 +241,10 @@ describe('waiting sweep - finished blockers start the waiting follow-up', () => 
       stamp(fx, root, ago(now, 300));
       stamp(fx, first, ago(now, 200));
       stamp(fx, second, ago(now, 190));
+      // Both waiters can be created in the same millisecond; pin distinct created_at values so
+      // "oldest" (ORDER BY created_at) is decided by the fixture, not by a random task id tie-break.
+      fx.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(ago(now, 200), first);
+      fx.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(ago(now, 190), second);
 
       assert.deepEqual(findStuckWaiting(fx.db, now).map((s) => s.taskId), [first]);
 

@@ -107,8 +107,14 @@ describe('expectedCatchupWatchdogArtifact pins the ambient PA_HOME at sync time'
   it('the generated artifact text carries the ALT-home pin line', async () => {
     const altHome = await createTempPaHome();
     const prev = process.env.PA_HOME;
+    // `where pa` must succeed: a clean CI runner has no global pa install, so put a stub pa.cmd
+    // first on PATH (Windows env lookups are case-insensitive, so PATH covers Path).
+    const stubDir = mkdtempSync(join(tmpdir(), 'pa-stub-bin-'));
+    writeFileSync(join(stubDir, 'pa.cmd'), '@echo off\r\n');
+    const prevPath = process.env.PATH;
     try {
       process.env.PA_HOME = altHome;
+      process.env.PATH = `${stubDir}${delimiter}${prevPath ?? ''}`;
       const artifact = await expectedCatchupWatchdogArtifact();
       assert.ok(artifact.ok, `artifact not ok: ${!artifact.ok ? artifact.errorMessage : ''}`);
       if (!artifact.ok) return;
@@ -119,6 +125,9 @@ describe('expectedCatchupWatchdogArtifact pins the ambient PA_HOME at sync time'
     } finally {
       if (prev === undefined) delete process.env.PA_HOME;
       else process.env.PA_HOME = prev;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(stubDir, { recursive: true, force: true });
       await cleanup(altHome);
     }
   });
