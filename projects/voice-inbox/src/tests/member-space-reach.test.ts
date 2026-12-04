@@ -189,17 +189,6 @@ function makeThreadDeps(opts: { reach?: boolean } = {}): PwaThreadDeps {
 
 const jobFor = (key: string): LaneDispatch => ({ key, th: 1, resource: `pwa-${key}-th1`, task_ids: [], text: 't', q_id: 'q', started_at: new Date().toISOString() });
 
-/** Poll until a fire-and-forget write lands (the kb_note path is async by
- *  contract — a KB-write hiccup must never break the reply that carried it). */
-async function waitForFile(path: string, ms = 4000): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (!existsSync(path)) {
-    if (Date.now() > deadline) return false;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  return true;
-}
-
 beforeEach(() => {
   freshDir();
   prevPaHome = process.env.PA_HOME;
@@ -327,7 +316,10 @@ describe('member kb_note — the WP-5 member-writer branch (SPEC §3.6, E9)', ()
   /** The meta deps for a kb_note envelope: the REAL pa writers (operator
    *  appendKbNote + member appendMemberKbNote, both from pa/dist) so a note
    *  routed to the WRONG space flips a filesystem canary, not just a recorder. */
-  function kbDeps(kbCalls: string[], opts: { withMemberWriter?: boolean } = {}): LaneExecutorDeps {
+  function kbDeps(
+    kbCalls: string[],
+    opts: { withMemberWriter?: boolean; memberWrites?: Promise<boolean>[] } = {},
+  ): LaneExecutorDeps {
     const pa = {
       parsePaMeta: (out: string) => ({ cleaned: out, meta: { actions: [
         { type: 'kb_note', domain: KB_NOTE_DOMAIN, note: KB_NOTE_TEXT },
@@ -336,7 +328,18 @@ describe('member kb_note — the WP-5 member-writer branch (SPEC §3.6, E9)', ()
       // The REAL operator writer: if a member note ever routed to the operator
       // path, PA_KB_SOURCES_PATH's bytes change and the canary assert fails.
       appendKbNote: async (d: string, n: string) => { kbCalls.push(`${d}:${n}`); return kbNoteMod.appendKbNote(d, n); },
-      ...(opts.withMemberWriter !== false ? { appendMemberKbNote: kbNoteMod.appendMemberKbNote } : {}),
+      // The REAL member writer; its promise is recorded because the executor
+      // fires it without awaiting, and Sources.md exists (as a bare skeleton)
+      // before the note is in it.
+      ...(opts.withMemberWriter !== false
+        ? {
+            appendMemberKbNote: (t: string, d: string, n: string) => {
+              const write = kbNoteMod.appendMemberKbNote(t, d, n);
+              opts.memberWrites?.push(write);
+              return write;
+            },
+          }
+        : {}),
       isMemberLaneStoreKey: laneKey.isMemberLaneStoreKey,
       routingKeyOfStoreKey: laneKey.routingKeyOfStoreKey,
     } as unknown as LaneExecutorPa;
@@ -351,9 +354,11 @@ describe('member kb_note — the WP-5 member-writer branch (SPEC §3.6, E9)', ()
     process.env.PA_KB_SOURCES_PATH = opSources;
     try {
       const kbCalls: string[] = [];
-      const notices = await runPwaMetaActions(jobFor(MEMBER_STORE_KEY), 'reply', kbDeps(kbCalls), (l, m, c) => { logs.push({ level: l, msg: m, ctx: c }); });
+      const memberWrites: Promise<boolean>[] = [];
+      const notices = await runPwaMetaActions(jobFor(MEMBER_STORE_KEY), 'reply', kbDeps(kbCalls, { memberWrites }), (l, m, c) => { logs.push({ level: l, msg: m, ctx: c }); });
       const herSources = join(paHomeDir, 'spaces', 'members', MEMBER_TENANT, 'Sources.md');
-      assert.ok(await waitForFile(herSources), 'her Sources.md was written');
+      assert.deepEqual(await Promise.all(memberWrites), [true], 'exactly one member write, and it succeeded');
+      assert.ok(existsSync(herSources), 'her Sources.md was written');
       const hers = readFileSync(herSources, 'utf8');
       assert.ok(hers.includes(KB_NOTE_TEXT), 'the note landed in her own space');
       assert.ok(hers.includes(`## ${KB_NOTE_DOMAIN}`), 'the same domain-section shape the operator path writes');
