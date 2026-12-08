@@ -338,6 +338,10 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
     // removal, or a late-fired execution lands on the next test's store
     // (same lane key, same record ids) and completes its t-1 as 'done'.
     await _waitForPwaFiresForTest();
+    // A fire that resolved above registered its execution only now (inside
+    // fireLaneThread) — drain again, or that run completes t-1 in the next
+    // test's store (SR13 saw its seeded running t-1 gone → queued-into-topic).
+    await engine._waitForThreadExecutionsForTest();
     // The WP-5 seams are process-global — leaving them armed would leak the
     // injected ledger/session home into the next file in the same process.
     continuation._setLaneLedgerReaderForTest(undefined);
