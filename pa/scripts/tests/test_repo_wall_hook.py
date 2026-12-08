@@ -13,8 +13,16 @@ INSTALLER = ROOT / "pa/scripts/install_git_hooks.py"
 MSG = "repo-wall: pa/src/x.ts is tracked by the framework repo — commit it there"
 
 
+def sandbox_env():
+    # The hook looks up PA_FRAMEWORK_ROOT before the sandbox's framework repo, so an ambient
+    # value would turn every "must block" case green. GIT_* is dropped so nothing of the
+    # caller's git configuration reaches the sandbox.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("GIT_") and k != "PA_FRAMEWORK_ROOT"}
+
+
 def git(cwd, *a, env=None):
-    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    e = sandbox_env()
     e.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
               "GIT_COMMITTER_EMAIL": "t@t"})
     e.update(env or {})
@@ -95,7 +103,7 @@ class RepoWall(unittest.TestCase):
         arm(self.home)
         self.stage("pa/src/x.ts")
         r = subprocess.run([sys.executable, str(HOOK)], cwd=self.p, capture_output=True, text=True,
-                           encoding="utf-8", env={**os.environ, **self.env})
+                           encoding="utf-8", env={**sandbox_env(), **self.env})
         self.assertEqual(r.returncode, 1)
         self.assertIn(MSG, r.stdout)
 
