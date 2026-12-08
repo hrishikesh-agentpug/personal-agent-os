@@ -297,6 +297,53 @@ export function classifyZhipuAccountExhausted(text: string): RateLimitParseResul
   };
 }
 
+/**
+ * Classify the CLI's PRE-REQUEST subscription rejection from the stream-json
+ * stdout (2026-12-06 Mac incident). When a unified usage window (e.g. the
+ * 7-day cap) is exhausted and overage is disabled at org level, the headless
+ * CLI emits a `rate_limit_event` line with status "rejected" and a synthetic
+ * assistant message, then exits 1 — no API round trip, so NO 429 api_error
+ * lands in the session JSONL and the raw text never matches the
+ * `/429|rate limit|quota/` fallback (the words carry underscores). Missing it
+ * benches nothing and the router re-picks the dead worker every dispatch —
+ * the unbounded-retry class the 2026-07 zclaude incident note warns about.
+ * Like that note's exception, this unambiguous CLI-emitted signature is a
+ * sanctioned stdout-text check. Pan-OS: pure string/JSON parsing, no OS paths.
+ *
+ * Returns minutes until the event's resetsAt (bounded to a 24 h floor when the
+ * event omits it — a rejected event without reset evidence still benches),
+ * classification 'account-exhausted' (terminal: pages via alertAccountExhausted).
+ */
+export function classifyClaudeRateLimitEvent(stdout: string, nowMs: number = Date.now()): RateLimitParseResult | null {
+  if (!stdout || !stdout.includes('"type":"rate_limit_event"')) return null;
+  for (const line of stdout.split('\n')) {
+    const brace = line.indexOf('{');
+    if (brace === -1) continue;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(line.slice(brace));
+    } catch {
+      continue;
+    }
+    if (parsed?.type !== 'rate_limit_event') continue;
+    const info = parsed.rate_limit_info ?? parsed.rateLimitInfo;
+    if (info?.status !== 'rejected') continue;
+    const resetsAtSec = Number(info.resetsAt ?? info.unified_windows?.seven_day?.resetsAt ?? parsed.unifiedWindows?.seven_day?.resetsAt);
+    // Rejected BEFORE the request with no usable reset → still bench, bounded.
+    const minutes = Number.isFinite(resetsAtSec) && resetsAtSec > 0
+      ? Math.max(DEFAULT_COOLDOWN_MINUTES, Math.ceil((resetsAtSec * 1000 - nowMs) / 60000))
+      : 24 * 60;
+    return {
+      minutes,
+      classification: 'account-exhausted',
+      source: 'claude-rate-limit-event',
+      ...(Number.isFinite(resetsAtSec) && resetsAtSec > 0 ? { resetsAtIST: formatIST(new Date(resetsAtSec * 1000)) } : {}),
+      raw: line.slice(0, 300).replace(/\s+/g, ' ').trim(),
+    };
+  }
+  return null;
+}
+
 function extractMinutesFromText(text: string, worker?: string): { minutes: number; source: 'zhipu-text' | 'claude-text'; resetsAtIST?: string } | null {
   const isZclaude = worker === 'zclaude';
 

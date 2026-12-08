@@ -456,4 +456,60 @@ describe('turn parts, client (SPEC-A WP-A2)', () => {
     assert.equal(findByClass(nodes, 'ask-card').length, 0, 'no ask-card on a worker part');
     assert.ok(textOf(nodes).includes('Plan'));
   });
+
+  it('TPU11 (2026-12-06 turn-timing) each part card carries its .part-timing arrival line, and an Ask keeps its foot line after it', () => {
+    const app = loadApp();
+    const workerPart: Row = {
+      id: 'w-vi-run0000001-plan', origin: 'worker', order: 5, at: '2026-10-31T12:01:30Z', rev: 1,
+      text: 'Plan: invoices first, then payments.', title: 'Plan', folded: false, after_final: false,
+    };
+    const task = runTask({
+      state: 'done',
+      result_summary: 'All tables migrated.',
+      events: [
+        { event_id: 'e1', kind: 'task.received', payload: {}, ts: '2026-10-31T12:00:00Z' },
+        { event_id: 'e2', kind: 'task.progress', payload: { step: 'Building the report' }, ts: '2026-10-31T12:01:00Z' },
+        { event_id: '20', kind: 'task.completed', payload: {}, ts: '2026-10-31T12:04:00Z' },
+      ],
+      answer_parts: [workerPart, ASK_PART],
+      glance_lines: [PART_LINE],
+    });
+    const nodes = app.renderTurnContent(task, conv(task), null, {});
+    const parts = findByClass(nodes, 'turn-part');
+    assert.equal(parts.length, 2, 'one card per part');
+    const timing = findByClass(nodes, 'part-timing');
+    assert.equal(timing.length, 2, 'one arrival line per part card');
+    for (const line of timing) {
+      const text = textOf(line);
+      assert.ok(/^Shared /.test(text), 'the line opens with the shared stamp: ' + text);
+      assert.ok(text.includes('into the turn') || text.includes('after the answer'), text);
+      assert.ok(!text.includes('NaN') && !text.includes('Invalid'), text);
+    }
+    // A worker part: the line sits directly under its title heading.
+    const workerCard = parts.find((p) => findByClass(p, 'ask-card').length === 0)!;
+    const kids = workerCard.children as MockEl[];
+    const headingAt = kids.findIndex((k) => classesOf(k).includes('answer-heading'));
+    const timingAt = kids.findIndex((k) => classesOf(k).includes('part-timing'));
+    assert.ok(headingAt >= 0 && timingAt === headingAt + 1, 'arrival line directly under the part title: ' + kids.map((k) => classesOf(k).join('.') || textOf(k)).join(' | '));
+    // An Ask part keeps its foot line, and the arrival line renders before it.
+    const askCard = parts.find((p) => classesOf(p).includes('ask-card'))!;
+    const foot = findByClass(askCard, 'ask-card-foot');
+    assert.equal(foot.length, 1, 'the Ask foot line survives');
+    const askKids = askCard.children as MockEl[];
+    const askTimingAt = askKids.findIndex((k) => classesOf(k).includes('part-timing'));
+    const footAt = askKids.indexOf(foot[0]);
+    assert.ok(askTimingAt >= 0 && footAt > askTimingAt, 'the arrival line renders before the foot line, not instead of it');
+  });
+
+  it('TPU12 (2026-12-06 turn-timing) without parsable stamps a part renders no arrival line, never NaN', () => {
+    const app = loadApp();
+    const workerPart: Row = {
+      id: 'w-vi-run0000001-plan', origin: 'worker', order: 5, at: 'garbage', rev: 1,
+      text: 'Plan: invoices first, then payments.', title: 'Plan', folded: false, after_final: false,
+    };
+    const task = runTask({ created_at: 'not-a-timestamp', answer_parts: [workerPart] });
+    const nodes = app.renderTurnContent(task, conv(task), null, {});
+    assert.equal(findByClass(nodes, 'part-timing').length, 0, 'unparsable stamps -> the line is omitted');
+    assert.ok(!textOf(nodes).includes('NaN'));
+  });
 });

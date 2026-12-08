@@ -189,8 +189,8 @@ describe('openLedger — schema v4 migration', () => {
       // column), on a FRESHLY created ledger.
       const columns = (f.db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.deepEqual(
-        columns.slice(-31),
-        ['conversation_id', 'worker_resource', 'worker_dispatch_id', 'steer_mode', 'feedback_about', 'result_short', 'suggested_items', 'tg_message_id', 'result_structured', 'surface', 'retried_by', 'worker_cli', 'worker_model', 'worker_effort', 'router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columns.slice(-33),
+        ['conversation_id', 'worker_resource', 'worker_dispatch_id', 'steer_mode', 'feedback_about', 'result_short', 'suggested_items', 'tg_message_id', 'result_structured', 'surface', 'retried_by', 'worker_cli', 'worker_model', 'worker_effort', 'router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
     } finally {
       f.cleanup();
@@ -315,8 +315,8 @@ CREATE TABLE IF NOT EXISTS events (
       // the v16 routing-metadata tail, the v17 skill column and the v19
       // device-metadata tail.
       assert.deepEqual(
-        columnNames.slice(-17),
-        ['router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-19),
+        ['router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       // Old rows read NULL — fail-open for every pre-v16 consumer.
       const task = getTask(db, 't-1515', 'vi-000000000015');
@@ -445,16 +445,18 @@ CREATE TABLE IF NOT EXISTS events (
     try {
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
-      assert.equal(columnNames.length, 42);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames.length, 43 + 1); // +1: the v31 router_model_source tail column (prompt-model-steering, 2026-12-06)
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       // Order stays PROVED, not just membership: the columns before the new
       // last are the v24/v22/v21/v20/v19 tail's ends, so the migrated order
       // matches the schema's.
-      assert.equal(columnNames[columnNames.length - 2], 'router_operator_select');
-      assert.equal(columnNames[columnNames.length - 3], 'router_resume');
-      assert.equal(columnNames[columnNames.length - 4], 'router_decline');
-      assert.equal(columnNames[columnNames.length - 5], 'router_confidence');
-      assert.equal(columnNames[columnNames.length - 6], 'device_locale');
+      assert.equal(columnNames[columnNames.length - 2], 'last_heartbeat_at');
+      assert.equal(columnNames[columnNames.length - 3], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 4], 'router_operator_select');
+      assert.equal(columnNames[columnNames.length - 5], 'router_resume');
+      assert.equal(columnNames[columnNames.length - 6], 'router_decline');
+      assert.equal(columnNames[columnNames.length - 7], 'router_confidence');
+      assert.equal(columnNames[columnNames.length - 8], 'device_locale');
       // The migrated row reads NULL on the new column.
       const task = getTask(db, 't-1616', 'vi-000000000016');
       assert.ok(task);
@@ -471,7 +473,7 @@ CREATE TABLE IF NOT EXISTS events (
     const reopened = openLedger(dbPath);
     try {
       assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
-      assert.equal((reopened.pragma('table_info(tasks)') as unknown[]).length, 42);
+      assert.equal((reopened.pragma('table_info(tasks)') as unknown[]).length, 44);
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -664,8 +666,8 @@ CREATE TABLE IF NOT EXISTS events (
       // provenance tail, the v16 routing-metadata tail and the v17 skill
       // column), on a MIGRATED ledger.
       assert.deepEqual(
-        columnNames.slice(-31),
-        ['conversation_id', 'worker_resource', 'worker_dispatch_id', 'steer_mode', 'feedback_about', 'result_short', 'suggested_items', 'tg_message_id', 'result_structured', 'surface', 'retried_by', 'worker_cli', 'worker_model', 'worker_effort', 'router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-33),
+        ['conversation_id', 'worker_resource', 'worker_dispatch_id', 'steer_mode', 'feedback_about', 'result_short', 'suggested_items', 'tg_message_id', 'result_structured', 'surface', 'retried_by', 'worker_cli', 'worker_model', 'worker_effort', 'router_decision', 'router_placement', 'router_target', 'router_steer', 'router_steer_by', 'router_effort_proj', 'router_failovers', 'skill', 'device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       const task = getTask(db, 't-222', 'vi-000000000002');
       assert.ok(task);
@@ -1015,7 +1017,7 @@ CREATE TABLE IF NOT EXISTS events (
       const reopenedColumns = (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
       reopened.close();
     } finally {
       try { db.close(); } catch { /* already closed */ }
@@ -1115,7 +1117,7 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(columnNames.includes('result_short'), true);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       const task = getTask(db, 't-777', 'vi-000000000007');
       assert.ok(task);
       assert.equal(task.conversation_id, 'vi-000000000007');
@@ -1393,7 +1395,7 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(columnNames.includes('suggested_items'), true);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       const task = getTask(db, 't-aaa', 'vi-000000000010');
       assert.ok(task);
       assert.equal(task.conversation_id, 'vi-000000000010');
@@ -1407,7 +1409,7 @@ CREATE TABLE IF NOT EXISTS events (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
       reopened.close();
     } finally {
       try { db.close(); } catch { /* already closed */ }
@@ -1487,7 +1489,7 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(columnNames.includes('tg_message_id'), true);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       const task = getTask(db, 't-bbb', 'vi-000000000011');
       assert.ok(task);
       assert.equal(task.conversation_id, 'vi-000000000011');
@@ -1501,7 +1503,7 @@ CREATE TABLE IF NOT EXISTS events (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
       reopened.close();
     } finally {
       try { db.close(); } catch { /* already closed */ }
@@ -1582,7 +1584,7 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(columnNames.includes('result_structured'), true);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       const task = getTask(db, 't-ccc', 'vi-000000000012');
       assert.ok(task);
       assert.equal(task.conversation_id, 'vi-000000000012');
@@ -1596,7 +1598,7 @@ CREATE TABLE IF NOT EXISTS events (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
       reopened.close();
     } finally {
       try { db.close(); } catch { /* already closed */ }
@@ -2507,7 +2509,7 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(columnNames.includes('surface'), true);
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       const task = getTask(db, 't-ddd', 'vi-000000000013');
       assert.ok(task);
       assert.equal(task.conversation_id, 'vi-000000000013');
@@ -2525,7 +2527,7 @@ CREATE TABLE IF NOT EXISTS events (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
       reopened.close();
     } finally {
       try { db.close(); } catch { /* already closed */ }
@@ -2641,7 +2643,7 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const taskColumns = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
-      assert.equal(taskColumns[taskColumns.length - 1], 'manual_select');
+      assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
       assert.equal(metaColumns[metaColumns.length - 1], 'pinned_at');
       assert.equal(getTask(db, 't-eee', 'vi-000000000014')?.retried_by, null);
       db.close();
@@ -3031,8 +3033,8 @@ CREATE TABLE IF NOT EXISTS events (
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       // ORDER MATTERS: the migrated tail matches a fresh ledger's tail exactly.
       assert.deepEqual(
-        columnNames.slice(-9),
-        ['device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-11),
+        ['device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       const task = getTask(db, 't-v19', 'vi-000000000019');
       assert.ok(task);
@@ -3054,8 +3056,8 @@ CREATE TABLE IF NOT EXISTS events (
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
       assert.deepEqual(
-        reopenedColumns.slice(-9),
-        ['device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        reopenedColumns.slice(-11),
+        ['device_os', 'device_install', 'device_timezone', 'device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       reopened.close();
     } finally {
@@ -3120,7 +3122,7 @@ describe('schema v20 — router_confidence', () => {
     const f = makeLedger();
     try {
       const columns = (f.db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
-      assert.equal(columns[columns.length - 1], 'manual_select');
+      assert.equal(columns[columns.length - 1], 'router_model_source');
       assert.equal(columns.includes('router_confidence'), true);
       // The declared schema agrees with the migrated table: a fresh file is
       // born from LEDGER_SCHEMA_SQL, so a drift between the two is a real bug.
@@ -3129,7 +3131,7 @@ describe('schema v20 — router_confidence', () => {
         LEDGER_SCHEMA_SQL.indexOf('CREATE INDEX IF NOT EXISTS tasks_tenant_created')
       );
       const declared = Array.from(tasksBody.matchAll(/^ {2}(\w+)\s+(?:TEXT|INTEGER)\b/gm)).map((m) => m[1]);
-      assert.equal(declared[declared.length - 1], 'manual_select');
+      assert.equal(declared[declared.length - 1], 'router_model_source');
       assert.deepEqual(declared, columns);
     } finally {
       f.cleanup();
@@ -3225,10 +3227,10 @@ CREATE TABLE IF NOT EXISTS events (
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       // ORDER MATTERS: the migrated tail matches a fresh ledger's tail exactly.
-      assert.equal(columnNames[columnNames.length - 1], 'manual_select');
+      assert.equal(columnNames[columnNames.length - 1], 'router_model_source');
       assert.deepEqual(
-        columnNames.slice(-6),
-        ['device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-8),
+        ['device_locale', 'router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       // A pre-v20 row reads NULL on the new column.
       const task = getTask(db, 't-v20', 'vi-000000000020');
@@ -3250,7 +3252,7 @@ CREATE TABLE IF NOT EXISTS events (
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -3292,6 +3294,10 @@ describe('schema v21 — router_decline', () => {
       v20.exec('ALTER TABLE tasks DROP COLUMN router_resume');
       v20.exec('ALTER TABLE tasks DROP COLUMN router_operator_select');
       v20.exec('ALTER TABLE tasks DROP COLUMN manual_select');
+      v20.exec('ALTER TABLE tasks DROP COLUMN last_heartbeat_at');
+      // v31 rewind (prompt-model-steering, 2026-12-06): the v31 column goes too, so
+      // the migration re-adds BOTH in schema order (heartbeat, then model_source).
+      v20.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
       v20.pragma('user_version = 20');
       const cols = (v20.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       // KNOWN-BAD CONTROL: the columns must NOT exist on the rewound file, so
@@ -3319,8 +3325,8 @@ describe('schema v21 — router_decline', () => {
       // (v22 appends router_resume after the v21 pair; v24 appends
       // manual_select after that).
       assert.deepEqual(
-        columnNames.slice(-5),
-        ['router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-7),
+        ['router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       // A pre-v21 row reads NULL on the new column — no backfill.
       const raw = db
@@ -3339,7 +3345,7 @@ describe('schema v21 — router_decline', () => {
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -3373,6 +3379,10 @@ describe('schema v22 — router_resume', () => {
       v21.exec('ALTER TABLE tasks DROP COLUMN router_resume');
       v21.exec('ALTER TABLE tasks DROP COLUMN router_operator_select');
       v21.exec('ALTER TABLE tasks DROP COLUMN manual_select');
+      v21.exec('ALTER TABLE tasks DROP COLUMN last_heartbeat_at');
+      // v31 rewind (prompt-model-steering, 2026-12-06): the v31 column goes too, so
+      // the migration re-adds BOTH in schema order (heartbeat, then model_source).
+      v21.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
       v21.pragma('user_version = 21');
       const cols = (v21.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       // KNOWN-BAD CONTROL: the columns must NOT exist on the rewound file, so
@@ -3397,8 +3407,8 @@ describe('schema v22 — router_resume', () => {
       const columnNames = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       // ORDER MATTERS: the migrated tail matches a fresh ledger's tail exactly.
       assert.deepEqual(
-        columnNames.slice(-5),
-        ['router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select']
+        columnNames.slice(-7),
+        ['router_confidence', 'router_decline', 'router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       // A pre-v22 row reads NULL on the new column — no backfill.
       const raw = db
@@ -3417,7 +3427,7 @@ describe('schema v22 — router_resume', () => {
         reopened.pragma('table_info(tasks)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(reopenedColumns.length, columnCount);
-      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'manual_select');
+      assert.equal(reopenedColumns[reopenedColumns.length - 1], 'router_model_source');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -3428,7 +3438,7 @@ describe('schema v22 — router_resume', () => {
     const f = makeLedger();
     try {
       const columns = (f.db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
-      assert.equal(columns[columns.length - 1], 'manual_select');
+      assert.equal(columns[columns.length - 1], 'router_model_source');
       // The declared schema agrees with the migrated table: a fresh file is
       // born from LEDGER_SCHEMA_SQL, so a drift between the two is a real bug.
       const tasksBody = LEDGER_SCHEMA_SQL.slice(
@@ -3436,7 +3446,7 @@ describe('schema v22 — router_resume', () => {
         LEDGER_SCHEMA_SQL.indexOf('CREATE INDEX IF NOT EXISTS tasks_tenant_created')
       );
       const declared = Array.from(tasksBody.matchAll(/^ {2}(\w+)\s+(?:TEXT|INTEGER)\b/gm)).map((m) => m[1]);
-      assert.equal(declared[declared.length - 1], 'manual_select');
+      assert.equal(declared[declared.length - 1], 'router_model_source');
       assert.deepEqual(declared, columns);
     } finally {
       f.cleanup();
@@ -3505,6 +3515,10 @@ describe('schema v24 — manual_select', () => {
       v23.exec(LEDGER_SCHEMA_SQL);
       v23.exec('ALTER TABLE tasks DROP COLUMN router_operator_select');
       v23.exec('ALTER TABLE tasks DROP COLUMN manual_select');
+      v23.exec('ALTER TABLE tasks DROP COLUMN last_heartbeat_at');
+      // v31 rewind (prompt-model-steering, 2026-12-06): the v31 column goes too, so
+      // the migration re-adds BOTH in schema order (heartbeat, then model_source).
+      v23.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN manual_select');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN pinned_at');
       v23.pragma('user_version = 23');
@@ -3541,8 +3555,8 @@ describe('schema v24 — manual_select', () => {
       // ledger's tails exactly (the router_* provenance column first,
       // manual_select LAST on each).
       assert.deepEqual(
-        taskColumns.slice(-3),
-        ['router_resume', 'router_operator_select', 'manual_select']
+        taskColumns.slice(-5),
+        ['router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       assert.deepEqual(
         metaColumns.slice(-3),
@@ -3570,7 +3584,7 @@ describe('schema v24 — manual_select', () => {
       ).map((c) => c.name);
       assert.equal(reopenedTasks.length, taskColumnCount);
       assert.equal(reopenedMeta.length, metaColumnCount);
-      assert.equal(reopenedTasks[reopenedTasks.length - 1], 'manual_select');
+      assert.equal(reopenedTasks[reopenedTasks.length - 1], 'router_model_source');
       assert.equal(reopenedMeta[reopenedMeta.length - 1], 'pinned_at');
     } finally {
       reopened.close();
@@ -3585,7 +3599,7 @@ describe('schema v24 — manual_select', () => {
       const metaColumns = (
         f.db.pragma('table_info(conversation_meta)') as Array<{ name: string }>
       ).map((c) => c.name);
-      assert.equal(taskColumns[taskColumns.length - 1], 'manual_select');
+      assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
       assert.equal(metaColumns[metaColumns.length - 1], 'pinned_at');
       // The declared schema agrees with both migrated tables: a fresh file is
       // born from LEDGER_SCHEMA_SQL, so a drift between the two is a real bug.
@@ -3594,7 +3608,7 @@ describe('schema v24 — manual_select', () => {
         LEDGER_SCHEMA_SQL.indexOf('CREATE INDEX IF NOT EXISTS tasks_tenant_created')
       );
       const declaredTasks = Array.from(tasksBody.matchAll(/^ {2}(\w+)\s+(?:TEXT|INTEGER)\b/gm)).map((m) => m[1]);
-      assert.equal(declaredTasks[declaredTasks.length - 1], 'manual_select');
+      assert.equal(declaredTasks[declaredTasks.length - 1], 'router_model_source');
       assert.deepEqual(declaredTasks, taskColumns);
       const metaBody = LEDGER_SCHEMA_SQL.slice(
         LEDGER_SCHEMA_SQL.indexOf('CREATE TABLE IF NOT EXISTS conversation_meta'),
@@ -3895,6 +3909,132 @@ describe('schema v29 — pinned_at', () => {
       }
       assert.equal(getConversationMeta(f.db, T_A, 'vi-0000000000ff'), undefined);
       assert.equal(getConversationMeta(f.db, T_A, root.task_id)?.pinned_at, t3.toISOString());
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+describe('v29 → v30 migration (tasks.last_heartbeat_at)', () => {
+  it('adds the nullable column at the tail of a v29 ledger, idempotent on reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-ledger-v29-'));
+    const dbPath = join(dir, 'ledger.sqlite');
+    const columns = (d: ReturnType<typeof openLedger>): string[] =>
+      (d.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
+    try {
+      const v29 = openLedger(dbPath);
+      v29.exec('ALTER TABLE tasks DROP COLUMN last_heartbeat_at');
+      // v31 rewind (prompt-model-steering, 2026-12-06): the v31 column goes too, so
+      // the migration re-adds BOTH in schema order (heartbeat, then model_source).
+      v29.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
+      v29.pragma('user_version = 29');
+      assert.equal(columns(v29).includes('last_heartbeat_at'), false);
+      v29.close();
+      const db = openLedger(dbPath);
+      assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+      assert.equal(columns(db).at(-1), 'router_model_source');
+      db.close();
+      const reopened = openLedger(dbPath);
+      assert.equal(columns(reopened).filter((c) => c === 'last_heartbeat_at').length, 1);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v30 → v31 migration (tasks.router_model_source)', () => {
+  it('M31-1: a v30 file (both tail columns dropped) gains router_model_source LAST — fresh tail = migrated tail, NULL on old rows, idempotent on reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-ledger-v31-'));
+    const dbPath = join(dir, 'ledger.sqlite');
+    const colsOf = (d: ReturnType<typeof openLedger>): string[] =>
+      (d.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
+    try {
+      {
+        // Rewind a fresh ledger to the v30 shape: the full current schema
+        // MINUS the v31 column, at user_version 30.
+        const v30 = openLedger(dbPath);
+        v30.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
+        v30.pragma('user_version = 30');
+        assert.equal(colsOf(v30).includes('router_model_source'), false, 'known-bad control');
+        // Seed one pre-v31 row so the NULL read below has a row to read.
+        v30.prepare(
+          `INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at)
+           VALUES ('t-v31', 3131, -1003131, 'Tenant V31', '2026-12-06T00:00:00.000Z')`
+        ).run();
+        v30.prepare(
+          `INSERT INTO tasks (task_id, tenant_id, source, transcript, request_text, state, created_at, updated_at, conversation_id)
+           VALUES ('vi-000000000031', 't-v31', 'text', NULL, 'v31 request', 'done', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z', 'vi-000000000031')`
+        ).run();
+        v30.close();
+      }
+      const db = openLedger(dbPath);
+      try {
+        assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+        const migrated = colsOf(db);
+        assert.equal(migrated[migrated.length - 1], 'router_model_source');
+        assert.equal(migrated[migrated.length - 2], 'last_heartbeat_at',
+          'the v30 column stays ahead — the migration re-adds in schema order');
+        // Fresh-tail = migrated-tail (the invariant every ALTER migration keeps).
+        const fresh = openLedger(join(dir, 'fresh.sqlite'));
+        try {
+          assert.deepEqual(colsOf(fresh), migrated);
+        } finally {
+          fresh.close();
+        }
+        // Old rows read NULL — no backfill.
+        const raw = db
+          .prepare('SELECT router_model_source FROM tasks WHERE task_id = ?')
+          .get('vi-000000000031') as { router_model_source: string | null } | undefined;
+        assert.ok(raw !== undefined);
+        assert.equal(raw.router_model_source, null);
+        // Reopen is idempotent: same columns, same version.
+        db.close();
+        const reopened = openLedger(dbPath);
+        try {
+          assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+          assert.deepEqual(colsOf(reopened), migrated);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        try { db.close(); } catch { /* already closed */ }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('M31-2: createTask stores manualSelectOverride RAW in place of the meta snapshot; absent = the snapshot, exactly today', () => {
+    const f = makeLedger();
+    try {
+      const root = createTask(f.db, T_A, { source: 'text', requestText: 'conversation root' });
+      setConversationMeta(f.db, T_A, root.task_id, { manualSelect: '{"cli":"claude"}' }, '2026-12-06T00:00:00.000Z');
+      // Without the override: the meta snapshot rides, unchanged (the v24 rule).
+      const snap = createTask(f.db, T_A, { source: 'text', requestText: 'snapshot turn', conversationId: root.task_id });
+      assert.equal(snap.manual_select, '{"cli":"claude"}');
+      // With the override: the per-prompt pick wins for THIS turn; the meta
+      // row is untouched.
+      const perPrompt = createTask(f.db, T_A, {
+        source: 'text',
+        requestText: 'per-prompt turn',
+        conversationId: root.task_id,
+        manualSelectOverride: '{"cli":"agy","model":"gemini-3.8-flash-medium"}',
+      });
+      assert.equal(perPrompt.manual_select, '{"cli":"agy","model":"gemini-3.8-flash-medium"}');
+      assert.equal(getConversationMeta(f.db, T_A, root.task_id)?.manual_select, '{"cli":"claude"}');
+      // The next turn (no override) snaps the meta default again.
+      const next = createTask(f.db, T_A, { source: 'text', requestText: 'after', conversationId: root.task_id });
+      assert.equal(next.manual_select, '{"cli":"claude"}');
+      // A non-string override is refused, never stored.
+      throwsLedger(
+        () => createTask(f.db, T_A, {
+          source: 'text',
+          requestText: 'bad override',
+          manualSelectOverride: 7 as unknown as string,
+        }),
+        'invalid-input'
+      );
     } finally {
       f.cleanup();
     }

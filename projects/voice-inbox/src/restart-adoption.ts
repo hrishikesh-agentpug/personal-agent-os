@@ -278,7 +278,30 @@ export async function redispatchLaneRecord(
   });
   if (!cancelled) return { ok: false, reason: 'raced' };
 
-  const hasSession = rec.session !== undefined;
+  // WP2c F1 (2026-12-07): the successor record carries NO `session` field, so
+  // the executor's first turn is mode='fresh' and the dispatch-time attach
+  // gate (lane-executor's validSessions consult) NEVER arms for it — a resume
+  // instruction composed here would re-drive a benched worker with nothing
+  // downstream to catch it. So the availability consult happens HERE, at the
+  // composition source: when the captured session's worker has an active
+  // bench, the successor is FORKED (the fresh-goal arm — same shape as a
+  // no-session record) and the worker pin is dropped, so fresh-dispatch
+  // routing (which honors benches) picks a healthy hop. Fail-open: a thrown
+  // check (or a failed pa/dist import) reads as not-cooling — today's resume
+  // goal, byte-identical.
+  let sessionWorkerCooling = false;
+  if (rec.session !== undefined) {
+    try {
+      const { isWorkerCoolingDown } = await import('../../../pa/dist/src/rate-limits.js');
+      sessionWorkerCooling = await isWorkerCoolingDown(rec.session.worker);
+    } catch {
+      sessionWorkerCooling = false;
+    }
+  }
+  if (sessionWorkerCooling) {
+    log('info', `restart re-dispatch: ${rec.session?.worker} has an active bench — the successor forks fresh, no resume pointer (WP2c F1)`, { key, id: rec.id, worker: rec.session?.worker });
+  }
+  const hasSession = rec.session !== undefined && !sessionWorkerCooling;
   const bootTimeMs = opts.bootTimeMs ?? machineBootTimeMs();
   let goal: string;
   if (hasSession) {
@@ -300,7 +323,11 @@ export async function redispatchLaneRecord(
     workdir: rec.workdir,
     ...(rec.voiceTaskIds !== undefined ? { voiceTaskIds: rec.voiceTaskIds } : {}),
     ...(rec.conversationId !== undefined ? { conversationId: rec.conversationId } : {}),
-    ...(rec.worker !== undefined ? { worker: rec.worker } : {}),
+    // WP2c F1: a cooling captured session drops the pin too — the successor
+    // must go through fresh-dispatch routing, not ride a benched worker's pin
+    // (rec.worker is the serving CLI of the run the session was captured
+    // from; dropping a rare healthy-different pin only loses a preference).
+    ...(rec.worker !== undefined && !sessionWorkerCooling ? { worker: rec.worker } : {}),
     ...(rec.model !== undefined ? { model: rec.model } : {}),
     ...(rec.routing !== undefined ? { routing: rec.routing } : {}),
     ...(rec.dispatch !== undefined ? { dispatch: rec.dispatch } : {}),
@@ -523,8 +550,10 @@ async function resumeDeadRecord(deps: RestartAdoptionDeps, key: string, rec: Thr
 
 const watching = new Map<string, WatchEntry>();
 let watcherTimer: ReturnType<typeof setTimeout> | null = null;
+let watcherPidAlive: (pid: number) => boolean = defaultPidAlive;
 
 function watchEntry(deps: RestartAdoptionDeps, entry: WatchEntry): void {
+  watcherPidAlive = deps.pidAlive ?? defaultPidAlive;
   watching.set(`${entry.key}/${entry.recId}`, entry);
   if (watcherTimer === null) {
     watcherTimer = setTimeout(() => void watchTick(deps), deps.pollIntervalMs ?? DEFAULT_POLL_MS);
@@ -546,6 +575,14 @@ export function watchedCountForTests(): number {
 /** Exported for the live reconciler: true when arm (a) is currently watching this record. */
 export function isAdoptionWatched(key: string, id: string): boolean {
   return watching.has(`${key}/${id}`);
+}
+
+/** The watched records whose process is alive right now (the watcher itself
+ *  only re-decides every poll) — the server's liveness sweep beats these. */
+export function listAdoptionWatched(): Array<{ key: string; recId: string }> {
+  return [...watching.values()]
+    .filter((e) => e.pid !== undefined && watcherPidAlive(e.pid))
+    .map(({ key, recId }) => ({ key, recId }));
 }
 
 async function watchTick(deps: RestartAdoptionDeps): Promise<void> {

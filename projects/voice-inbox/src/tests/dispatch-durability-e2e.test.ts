@@ -10,7 +10,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,6 +28,7 @@ import {
   type RouteQueueEntry,
 } from '../../../../pa/dist/src/lib/route-queue-drain.js';
 import { publishLaneStatuses, _resetLaneStatusesForTest } from '../lane-status.js';
+import { _setPwaThreadAdapterSpawnForTest } from '../pwa-thread-adapter.js';
 
 const threadStore = await import('../../../../pa/dist/src/lib/lane-engine/thread-store.js');
 const laneExecutor = await import('../../../../pa/dist/src/lib/lane-engine/executor.js');
@@ -44,6 +45,15 @@ const LANE = '0_5';
 
 const T1_LAST_ERROR =
   'restart-dropped: voice-inbox server restarted mid-run — the placement fallback re-delivers';
+
+// The adapter's ledger scripts include heartbeats whose timer stop does not wait for
+// a spawn in flight, so teardown tracks each child to its close.
+const adapterChildren: Promise<unknown>[] = [];
+_setPwaThreadAdapterSpawnForTest(((...args: Parameters<typeof spawn>) => {
+  const child = spawn(...args);
+  adapterChildren.push(new Promise((r) => child.once('close', r)));
+  return child;
+}) as typeof spawn);
 
 interface Fixture {
   dir: string;
@@ -402,6 +412,8 @@ async function teardown(
   // they queue record ops; an empty op list returns the tail of the task_steer.py chain.
   await laneExecutor._waitForThreadExecutionsForTest();
   await conversationEvents.recordConversationOps([]);
+  // Bounded: the adapter kills a wedged script.
+  await Promise.all(adapterChildren.splice(0));
   threadStore._resetThreadStoreConfigForTest();
   threadStore._clearThreadsForTest();
   restore();

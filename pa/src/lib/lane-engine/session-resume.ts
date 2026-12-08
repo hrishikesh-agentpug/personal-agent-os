@@ -9,15 +9,23 @@
  * re-export shims over pa-core, so a change to resume compatibility or the
  * 24 h TTL lands HERE once and moves every consumer same-build. The "TWIN
  * of bot `<file>`" notes below are shape provenance, not sync duties.
+ *
+ * 2026-12-05: the kilo/opencode arms are keyed on the session STORE, not the
+ * literal worker name. A renamed worker with config `stream_dialect: kilo`
+ * resolves through `storeFamilyFor` (state_pattern opencode.db or kilo.db, at
+ * its state_dir). It resumes only its own sessions.
  */
 
 import { open, stat } from 'fs/promises';
-import { join } from 'path';
+import { readFileSync } from 'fs';
+import { basename, join } from 'path';
 import { homedir } from 'os';
 import { sqliteQuery } from '../db.js';
 import { logger } from '../log.js';
-import { CLAUDE_FAMILY_WORKERS, claudeConfigRoot, cwdToClaudeProjectDir, devinSessionExists, devinSessionsDbPath, kiloSessionExists, kiloSessionsDbPath, opencodeSessionExists, opencodeSessionsDbPath } from '../session-discovery.js';
-import type { CommandResult } from '../../types.js';
+import { CLAUDE_FAMILY_WORKERS, claudeConfigRoot, cwdToClaudeProjectDir, devinSessionExists, devinSessionsDbPath, expandHomeDir, kiloSessionExists, kiloSessionsDbPath, opencodeSessionExists, opencodeSessionsDbPath } from '../session-discovery.js';
+import { parseConfigText } from '../../config.js';
+import { configPath } from '../../paths.js';
+import type { CommandResult, WorkerConfig } from '../../types.js';
 import type { ThreadSessionInfo } from './thread-store.js';
 
 /** Resume-compatible worker pairs. Re-pointed (AI-425): the bot's
@@ -48,6 +56,48 @@ function sessionHomeDir(): string {
 /** Test seam: point the session paths at a temp home. `undefined` restores `homedir()`. */
 export function _setSessionHomeDirForTest(dir: string | undefined): void {
   sessionHomeOverride = dir;
+}
+
+// --- Session store family ---
+
+interface StoreFamily {
+  cli: 'kilo' | 'opencode';
+  dbPath: string;
+}
+
+/** Last parsed worker list, keyed by the config path and its text, so the sync
+ *  callers below neither re-parse nor repeat `[config]` warnings. */
+let configCache: { path: string; raw: string; workers: WorkerConfig[] } | undefined;
+
+function configuredWorker(name: string): WorkerConfig | undefined {
+  const path = configPath();
+  const raw = readFileSync(path, 'utf8');
+  const cached = configCache?.path === path && configCache.raw === raw
+    ? configCache
+    : (configCache = { path, raw, workers: parseConfigText(raw, path).workers });
+  return cached.workers.find((w) => w.name === name);
+}
+
+/**
+ * Which kilo/opencode session store holds `worker`'s sessions, if any. The
+ * names 'kilo'/'opencode' use their default stores; any other name needs
+ * config `stream_dialect: kilo` plus a state_pattern of opencode.db or kilo.db.
+ * Never throws: a config lookup error means "no family".
+ */
+function storeFamilyFor(worker: string): StoreFamily | undefined {
+  if (worker === 'kilo') return { cli: 'kilo', dbPath: kiloSessionsDbPath(sessionHomeDir()) };
+  if (worker === 'opencode') return { cli: 'opencode', dbPath: opencodeSessionsDbPath(sessionHomeDir()) };
+  if (CLAUDE_FAMILY_WORKERS.has(worker) || worker === 'codex' || worker === 'agy' || worker === 'devin') return undefined;
+  try {
+    const config = configuredWorker(worker);
+    if (config?.stream_dialect !== 'kilo') return undefined;
+    const cli = config.state_pattern === 'opencode.db' ? 'opencode' : config.state_pattern === 'kilo.db' ? 'kilo' : undefined;
+    if (cli === undefined) return undefined;
+    const fallback = cli === 'opencode' ? opencodeSessionsDbPath(sessionHomeDir()) : kiloSessionsDbPath(sessionHomeDir());
+    return { cli, dbPath: config.state_dir ? join(expandHomeDir(config.state_dir), basename(config.state_pattern!)) : fallback };
+  } catch {
+    return undefined;
+  }
 }
 
 // --- Paths ---
@@ -110,8 +160,8 @@ export async function laneSessionTranscriptPath(
         return join(agyDir, `${session.session_id}.db`);
       }
     }
-    // devin/kilo/opencode: the conversation is rows in the CLI's own sqlite
-    // store, not a prose file a worker could read — no advisory pointer
+    // devin and the kilo/opencode store family (`storeFamilyFor`): the
+    // conversation is rows in the CLI's own sqlite store, not a prose file a worker could read — no advisory pointer
     // (fail open).
     return undefined;
   } catch {
@@ -169,13 +219,12 @@ export async function sessionFileExists(session: ThreadSessionInfo, cwd?: string
       // No transcript file: the conversation lives in devin's own sessions.db
       // (row existence is the proof, the same contract codex uses).
       return devinSessionExists(session.session_id, devinSessionsDbPath(sessionHomeDir()));
-    } else if (session.worker === 'kilo') {
-      // Kilo keeps sessions in its own kilo.db; the row (not archived) is the proof.
-      return kiloSessionExists(session.session_id, kiloSessionsDbPath(sessionHomeDir()));
-    } else if (session.worker === 'opencode') {
-      // Same store shape as kilo's (opencode is the parent project).
-      return opencodeSessionExists(session.session_id, opencodeSessionsDbPath(sessionHomeDir()));
     }
+    // kilo/opencode store family: the session row (not archived) is the proof
+    // (opencode is kilo's parent project, same store shape).
+    const family = storeFamilyFor(session.worker);
+    if (family?.cli === 'kilo') return kiloSessionExists(session.session_id, family.dbPath);
+    if (family?.cli === 'opencode') return opencodeSessionExists(session.session_id, family.dbPath);
     return false;
   } catch {
     return false;
@@ -278,7 +327,7 @@ export function buildLaneResumeArgs(session: ThreadSessionInfo): string[] {
     // Devin CLI: `-r/--resume [<SESSION_ID>]` (live-verified 2026-10-24).
     return ['-r', session.session_id];
   }
-  if (session.worker === 'kilo' || session.worker === 'opencode') {
+  if (storeFamilyFor(session.worker) !== undefined) {
     // Kilo Code / opencode: `-s/--session <id>` (live-verified for kilo
     // 2026-10-24 — `-s` after the prompt positional resumes correctly).
     return ['-s', session.session_id];
@@ -318,7 +367,8 @@ export function resumeArgsForWorker(session: ThreadSessionInfo, workerName: stri
  * TWIN of bot `session-capture.ts` `captureSessionForResult` (minus the empty
  * AGY_NATIVE_RESUME_EXCLUDED_TOPICS list — pwa resources never appear in it).
  * claude-family (claude/zclaude/kgzclaude/kgqclaude), codex, devin, kilo and
- * opencode take `result.sessionId` unconditionally; agy ONLY on
+ * the kilo/opencode store family (`storeFamilyFor`) take `result.sessionId`
+ * unconditionally; agy ONLY on
  * `result.success` + the `.pb`/`.db` file-exists check.
  *
  * devin never prints its id on stdout, and a claude-family run whose stream
@@ -345,7 +395,7 @@ export async function captureLaneSession(
 ): Promise<ThreadSessionInfo | undefined> {
   void resource;
   let sessionId: string | undefined;
-  if (CLAUDE_FAMILY_WORKERS.has(worker) || worker === 'codex' || worker === 'devin' || worker === 'kilo' || worker === 'opencode') {
+  if (CLAUDE_FAMILY_WORKERS.has(worker) || worker === 'codex' || worker === 'devin' || storeFamilyFor(worker) !== undefined) {
     sessionId = result.sessionId;
   } else if (worker === 'agy' && result.success && result.sessionId) {
     const agyDir = join(sessionHomeDir(), '.gemini', 'antigravity-cli', 'conversations');

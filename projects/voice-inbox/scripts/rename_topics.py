@@ -34,6 +34,7 @@ import shutil
 import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +45,10 @@ from route_task import (  # noqa: E402
     pa_home,
     validate_topic_name,
 )
+# pa/scripts holds the helpers both packages share; located from this file so the
+# import does not depend on cwd or PYTHONPATH.
+sys.path.append(str(Path(__file__).resolve().parents[3] / "pa" / "scripts"))
+from dir_lock_refusal import _refused_lock_age_ms  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -82,12 +87,9 @@ def topic_registry_lock() -> Iterator[None]:
         try:
             os.mkdir(lock_dir)
             break  # acquired
-        except FileExistsError:
-            held = True
-            try:
-                age_ms = (time.time() - os.stat(lock_dir).st_mtime) * 1000
-            except FileNotFoundError:
-                held = False  # holder released between mkdir and stat — retry now
+        except (FileExistsError, PermissionError) as refusal:
+            age_ms = _refused_lock_age_ms(lock_dir, refusal)
+            held = age_ms is not None  # None: released between mkdir and stat — retry now
             if held and age_ms > TOPIC_REGISTRY_LOCK_STALE_MS:
                 shutil.rmtree(lock_dir, ignore_errors=True)  # dead holder: steal
                 held = False

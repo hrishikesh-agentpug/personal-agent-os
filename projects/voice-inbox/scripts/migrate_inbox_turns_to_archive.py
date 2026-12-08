@@ -65,6 +65,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+# pa/scripts holds the helpers both packages share; located from this file so the
+# import does not depend on cwd or PYTHONPATH.
+sys.path.append(str(Path(__file__).resolve().parents[3] / "pa" / "scripts"))
+from dir_lock_refusal import _refused_lock_age_ms  # noqa: E402
+
 TERMINAL_STATES = ("done", "failed", "cancelled")
 INBOX_LANE_KEY = "0_0"
 
@@ -241,12 +246,9 @@ def archive_lock(path: str) -> Iterator[None]:
         try:
             os.mkdir(lock_dir)
             break  # acquired
-        except FileExistsError:
-            held = True
-            try:
-                age_ms = (time.time() - os.stat(lock_dir).st_mtime) * 1000
-            except FileNotFoundError:
-                held = False  # holder released between mkdir and stat — retry now
+        except (FileExistsError, PermissionError) as refusal:
+            age_ms = _refused_lock_age_ms(lock_dir, refusal)
+            held = age_ms is not None  # None: released between mkdir and stat — retry now
             if held and age_ms > ARCHIVE_LOCK_STALE_MS:
                 shutil.rmtree(lock_dir, ignore_errors=True)  # dead holder: steal
                 held = False

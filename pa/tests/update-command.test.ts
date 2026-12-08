@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'child_process';
 import { join } from 'path';
+import { exclusiveLockKey } from '../src/commands/run.js';
 import { updateCommand, type GitCallResult, type UpdateDeps } from '../src/commands/update.js';
 
 // ---- fake git: canned results keyed by `args.join(' ')`, every call logged ----
@@ -314,5 +315,153 @@ describe('pa update', () => {
       const r = await runUpdate({}, ['extra-positional']);
       assert.strictEqual(r.code, 2);
     }
+  });
+
+  describe('--from (build-spec 2.6.1)', () => {
+    const REFS = { machine: 'mac', private_remote: 'private', machine_branch: 'mac', public_remote: 'public', merge_branch: 'merge', release_branch: 'main' };
+    const LOCK_KEY = exclusiveLockKey('git-workflow');
+
+    function fromDeps(res: { code: number; lines: string[] }, over: UpdateDeps = {}, calls: { sync: string[][]; build: number; verify: number; acquire: string[]; release: string[] } = { sync: [], build: 0, verify: 0, acquire: [], release: [] }) {
+      const deps: UpdateDeps = {
+        gitWorkflowFn: async () => ({ enabled: true, refs: REFS }),
+        trunkFn: async () => '/trunk',
+        syncInFn: async (args) => { calls.sync.push(args); for (const l of res.lines) console.log(l); return res; },
+        buildFn: async () => { calls.build++; return 0; },
+        verifyFn: async () => { calls.verify++; return { verdict: 'PASS' as const }; },
+        syncFn: async () => 0,
+        acquireLockFn: async (key) => { calls.acquire.push(key); return true; },
+        releaseLockFn: async (key) => { calls.release.push(key); return true; },
+        ...over,
+      };
+      return { deps, calls };
+    }
+    const tip = 'a'.repeat(40);
+    const MACHINE_ARGS = ['--trunk', '/trunk', '--branch', 'mac', '--public-remote', 'public', '--public-branch', 'merge', '--private-remote', 'private', '--machine', 'mac'];
+
+    it('DONE with merged>0 passes the ref map to sync-in, rebuilds, verifies and prints the UPDATE FROM line', async () => {
+      const { deps, calls } = fromDeps({ code: 0, lines: ['SYNC-IN MERGED aaaaaaaaaaaa..bbbbbbbbbbbb commits=2', `SYNC-IN DONE tip=${tip} recorded=0 merged=1`] });
+      const r = await runUpdate(deps, ['--from', 'merge']);
+      assert.strictEqual(r.code, 0, r.err.join('\n'));
+      assert.deepStrictEqual(calls.sync, [MACHINE_ARGS]);
+      assert.strictEqual(calls.build, 1);
+      assert.strictEqual(calls.verify, 1);
+      assert.deepStrictEqual(r.out.slice(-1), ['UPDATE FROM merge DONE']);
+      assert.ok(r.out[0]!.startsWith('SYNC-IN MERGED'), 'sync-in lines come first, unchanged');
+      assert.deepStrictEqual(calls.acquire, [LOCK_KEY]);
+      assert.deepStrictEqual(calls.release, [LOCK_KEY]);
+    });
+
+    it('--from release takes the release branch', async () => {
+      const { deps, calls } = fromDeps({ code: 0, lines: [`SYNC-IN UP-TO-DATE tip=${tip}`] });
+      const r = await runUpdate(deps, ['--from', 'release']);
+      assert.strictEqual(r.code, 0);
+      assert.strictEqual(calls.sync[0]![calls.sync[0]!.indexOf('--public-branch') + 1], 'main');
+      assert.deepStrictEqual(r.out.slice(-1), ['UPDATE FROM release UP-TO-DATE']);
+    });
+
+    it('UP-TO-DATE and DONE merged=0 skip the rebuild (witness: a rebuild on a record-only sync)', async () => {
+      for (const line of [`SYNC-IN UP-TO-DATE tip=${tip}`, `SYNC-IN DONE tip=${tip} recorded=2 merged=0`]) {
+        const { deps, calls } = fromDeps({ code: 0, lines: [line] });
+        const r = await runUpdate(deps, ['--from', 'merge']);
+        assert.strictEqual(r.code, 0);
+        assert.strictEqual(calls.build, 0, line);
+        assert.strictEqual(calls.verify, 0, line);
+      }
+    });
+
+    it('sync-in exit codes map to their UPDATE FROM word and are returned unchanged, with no rebuild', async () => {
+      const table: Array<[number, string, string]> = [
+        [3, 'SYNC-IN CONFLICT worktree=/w files=1', 'CONFLICT'],
+        [5, 'SYNC-IN REFUSED-OVERLAP files=2', 'REFUSED-OVERLAP'],
+        [6, 'SYNC-IN NO-RECORDS private fetch failed: x', 'NO-RECORDS'],
+        [7, 'SYNC-IN MOVED', 'MOVED'],
+      ];
+      for (const [code, line, word] of table) {
+        const { deps, calls } = fromDeps({ code, lines: [line] });
+        const r = await runUpdate(deps, ['--from', 'merge']);
+        assert.strictEqual(r.code, code);
+        assert.deepStrictEqual(r.out, [line, `UPDATE FROM merge ${word}`]);
+        assert.strictEqual(calls.build, 0);
+      }
+    });
+
+    it('a build failure after a merge exits 1; a failing verify exits 1', async () => {
+      const ok = { code: 0, lines: [`SYNC-IN DONE tip=${tip} recorded=0 merged=1`] };
+      const b = fromDeps(ok, { buildFn: async () => 1 });
+      assert.strictEqual((await runUpdate(b.deps, ['--from', 'merge'])).code, 1);
+      const v = fromDeps(ok, { verifyFn: async () => ({ verdict: 'FAIL' as const }) });
+      assert.strictEqual((await runUpdate(v.deps, ['--from', 'merge'])).code, 1);
+    });
+
+    it('a busy git-workflow lock prints LOCK-BUSY, exits 9 and never runs sync-in', async () => {
+      const { deps, calls } = fromDeps({ code: 0, lines: [] }, { acquireLockFn: async () => false });
+      const r = await runUpdate(deps, ['--from', 'merge']);
+      assert.strictEqual(r.code, 9);
+      assert.deepStrictEqual(r.out, ['UPDATE FROM merge LOCK-BUSY']);
+      assert.strictEqual(calls.sync.length, 0);
+      assert.strictEqual(calls.release.length, 0, 'a lock never taken is never released');
+    });
+
+    it('PA_GIT_WORKFLOW_LOCK_HELD=1 bypasses the lock (the lock holder is the caller)', async () => {
+      const prev = process.env.PA_GIT_WORKFLOW_LOCK_HELD;
+      process.env.PA_GIT_WORKFLOW_LOCK_HELD = '1';
+      try {
+        const { deps, calls } = fromDeps({ code: 0, lines: [`SYNC-IN UP-TO-DATE tip=${tip}`] });
+        const r = await runUpdate(deps, ['--from', 'merge']);
+        assert.strictEqual(r.code, 0);
+        assert.strictEqual(calls.acquire.length, 0);
+        assert.strictEqual(calls.release.length, 0);
+        assert.strictEqual(calls.sync.length, 1);
+      } finally {
+        if (prev === undefined) delete process.env.PA_GIT_WORKFLOW_LOCK_HELD; else process.env.PA_GIT_WORKFLOW_LOCK_HELD = prev;
+      }
+    });
+
+    it('--continue and --abort pass through to the sync-in verbs of the same name', async () => {
+      const c = fromDeps({ code: 0, lines: [`SYNC-IN DONE tip=${tip} recorded=0 merged=1`] });
+      assert.strictEqual((await runUpdate(c.deps, ['--from', 'merge', '--continue', '/w/sync-1'])).code, 0);
+      assert.deepStrictEqual(c.calls.sync, [['--continue', '/w/sync-1', ...MACHINE_ARGS]]);
+      assert.strictEqual(c.calls.build, 1);
+      const a = fromDeps({ code: 0, lines: [] });
+      const r = await runUpdate(a.deps, ['--from', 'merge', '--abort', '/w/sync-1']);
+      assert.strictEqual(r.code, 0);
+      assert.deepStrictEqual(a.calls.sync, [['--abort', '/w/sync-1', '--trunk', '/trunk']]);
+      assert.strictEqual(a.calls.build, 0);
+    });
+
+    it('--dry-run passes through and never rebuilds', async () => {
+      const { deps, calls } = fromDeps({ code: 0, lines: [`SYNC-IN DRY tip=${tip}`] });
+      const r = await runUpdate(deps, ['--from', 'merge', '--dry-run']);
+      assert.strictEqual(r.code, 0);
+      assert.deepStrictEqual(calls.sync, [[...MACHINE_ARGS, '--dry-run']]);
+      assert.strictEqual(calls.build, 0);
+    });
+
+    it('a degenerate map keeps today\'s engine: --from merge and --from release both merge origin/main, sync-in never runs', async () => {
+      for (const which of ['merge', 'release']) {
+        const log: string[][] = [];
+        const head = { value: HEAD_A };
+        const calls = { sync: [] as string[][], build: 0 };
+        const deps = baseDeps(baseTable(head), log, {
+          gitWorkflowFn: async () => undefined,
+          syncInFn: async (a) => { calls.sync.push(a); return { code: 0, lines: [] }; },
+          buildFn: async () => { calls.build++; return 0; },
+          verifyFn: async () => ({ verdict: 'PASS' as const }),
+          syncFn: async () => 0,
+        });
+        const r = await runUpdate(deps, ['--from', which]);
+        assert.strictEqual(r.code, 0, r.err.join('\n'));
+        assert.ok(log.some((a) => a.join(' ') === 'merge --no-edit origin/main'), 'plain merge of origin/main');
+        assert.strictEqual(calls.sync.length, 0);
+        assert.strictEqual(calls.build, 1);
+      }
+    });
+
+    it('usage: bad --from value, missing value, --continue without --from, --continue with --abort are exit 2', async () => {
+      for (const a of [['--from', 'bogus'], ['--from'], ['--continue', '/w'], ['--abort', '/w'], ['--from', 'merge', '--continue', '/w', '--abort', '/w'],
+        ['--from', 'merge', '--continue', '/w', '--dry-run'], ['--dry-run', '--from', 'merge', '--abort', '/w']]) {
+        assert.strictEqual((await runUpdate({}, a)).code, 2, a.join(' '));
+      }
+    });
   });
 });

@@ -270,6 +270,46 @@ describe('sendWebPush & dispatchWebPushToAll', () => {
     assert.equal(readSubscriptions(tempDir).length, 0);
   });
 
+  async function captureConsole(fn: () => Promise<void>): Promise<string[]> {
+    const lines: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+    console.error = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+    try {
+      await fn();
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+    return lines;
+  }
+
+  it('sendWebPush logs exactly "[web-push] sent host=<host> status=<status>" on success', async () => {
+    const vapidKeys = getOrCreateVapidKeys(tempDir);
+    const sub = makeMockSub('client-ok');
+    const mockFetch = (async () => new Response('', { status: 201 })) as typeof fetch;
+    const lines = await captureConsole(async () => {
+      await sendWebPush(sub, { title: 'T' }, vapidKeys, { storageDir: tempDir, fetchFn: mockFetch });
+    });
+    const hits = lines.filter((l) => l.includes('[web-push]'));
+    assert.equal(hits.length, 1);
+    assert.ok(hits[0].endsWith('[web-push] sent host=push.example.com status=201'), hits[0]);
+    assert.ok(!hits[0].includes('/sub/'), 'full endpoint URL must not be logged');
+  });
+
+  it('sendWebPush logs exactly "[web-push] failed host=<host> status=<status>" on a push-service error', async () => {
+    const vapidKeys = getOrCreateVapidKeys(tempDir);
+    const sub = makeMockSub('client-err');
+    const mockFetch = (async () => new Response('', { status: 503 })) as typeof fetch;
+    const lines = await captureConsole(async () => {
+      await sendWebPush(sub, { title: 'T' }, vapidKeys, { storageDir: tempDir, fetchFn: mockFetch });
+    });
+    const hits = lines.filter((l) => l.includes('[web-push] failed'));
+    assert.equal(hits.length, 1);
+    assert.ok(hits[0].endsWith('[web-push] failed host=push.example.com status=503'), hits[0]);
+  });
+
   it('dispatchWebPushToAll returns reason no-subscriptions when store is empty', async () => {
     const res = await dispatchWebPushToAll('Title', 'Body', { storageDir: tempDir });
     assert.equal(res.ok, true);

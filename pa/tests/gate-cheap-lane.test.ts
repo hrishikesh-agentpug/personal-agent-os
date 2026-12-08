@@ -22,6 +22,10 @@ import { createRequire } from 'node:module';
 const REPO = join(__dirname, '..', '..', '..');
 const GATE = join(REPO, 'pa', 'scripts', 'gate-push.mjs');
 const RUNNER = join(REPO, 'pa', 'scripts', 'run-tests.mjs');
+// The interpreter of the py-test phase is the gate's own rule (build spec 2.8, gate-push.mjs):
+// PA_PYTHON when it is set and not blank, else a bare `python`; quoted when the path holds a space.
+const PY_BIN = (process.env.PA_PYTHON ?? '').trim() || 'python';
+const PY = /\s/.test(PY_BIN) && !/^".*"$/.test(PY_BIN) ? `"${PY_BIN}"` : PY_BIN;
 
 const gateRequire = createRequire(__filename)(GATE);
 const runnerRequire = createRequire(__filename)(RUNNER);
@@ -133,8 +137,8 @@ describe('buildLanePlan', () => {
     const p = plan('tests', ['pa/scripts/tests/test_gate_push_journal.py', 'pa/scripts/tests/test_pii_guard.py']);
     assert.equal(
       p.commands!['py-test'].command,
-      'python -m unittest discover -s pa/scripts/tests -p "test_gate_push_journal.py" && '
-      + 'python -m unittest discover -s pa/scripts/tests -p "test_pii_guard.py"',
+      `${PY} -m unittest discover -s pa/scripts/tests -p "test_gate_push_journal.py" && `
+      + `${PY} -m unittest discover -s pa/scripts/tests -p "test_pii_guard.py"`,
     );
   });
 
@@ -183,7 +187,7 @@ describe('buildLanePlan', () => {
     const p = plan('code-small', ['pa/scripts/gate-push.mjs'], { pa: ['x.test.ts'], bot: [], py: ['test_gate_push_journal.py'] });
     assert.equal(
       p.commands!['py-test'].command,
-      'python -m unittest discover -s pa/scripts/tests -p "test_gate_push_journal.py"',
+      `${PY} -m unittest discover -s pa/scripts/tests -p "test_gate_push_journal.py"`,
     );
   });
 

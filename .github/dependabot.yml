@@ -5,6 +5,7 @@ updates:
 
   # Node.js dependencies for pa/ CLI tool
   - package-ecosystem: "npm"
+    target-branch: merge
     directory: "/pa"
     schedule:
       interval: "monthly"
@@ -20,6 +21,7 @@ updates:
 
   # Node.js dependencies for Telegram bot
   - package-ecosystem: "npm"
+    target-branch: merge
     directory: "/projects/telegram-bot"
     schedule:
       interval: "monthly"
@@ -35,6 +37,7 @@ updates:
 
   # Python dependencies for pa/scripts/
   - package-ecosystem: "pip"
+    target-branch: merge
     directory: "/pa/scripts"
     schedule:
       interval: "monthly"
@@ -50,6 +53,7 @@ updates:
 
   # GitHub Actions workflows
   - package-ecosystem: "github-actions"
+    target-branch: merge
     directory: "/"
     schedule:
       interval: "monthly"
@@ -66,6 +70,7 @@ updates:
   # Major version updates (separate PRs)
   # npm major for pa/
   - package-ecosystem: "npm"
+    target-branch: merge
     directory: "/pa"
     schedule:
       interval: "monthly"
@@ -79,6 +84,7 @@ updates:
 
   # npm major for Telegram bot
   - package-ecosystem: "npm"
+    target-branch: merge
     directory: "/projects/telegram-bot"
     schedule:
       interval: "monthly"
@@ -92,6 +98,7 @@ updates:
 
   # pip major for pa/scripts/
   - package-ecosystem: "pip"
+    target-branch: merge
     directory: "/pa/scripts"
     schedule:
       interval: "monthly"
@@ -105,6 +112,7 @@ updates:
 
   # GitHub Actions major
   - package-ecosystem: "github-actions"
+    target-branch: merge
     directory: "/"
     schedule:
       interval: "monthly"

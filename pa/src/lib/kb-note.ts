@@ -5,6 +5,7 @@ import { formatIST } from '../ist.js';
 import { safeLockOptions } from './safe-lock.js';
 import { writeFileAtomic } from './atomic-write.js';
 import { memberSpaceDir } from './knowledge-spaces.js';
+import { loadSecretsSync } from '../secrets.js';
 
 /**
  * kb-note (channel wave W2, 2026-09-26) — the pa-side home of the AI-101
@@ -28,9 +29,14 @@ import { memberSpaceDir } from './knowledge-spaces.js';
 
 /** No hardcoded personal default (mirrors PA_BRIEFS_DIR's precedent in context.ts) —
  *  this is a personal knowledge-base path, not something a public framework clone
- *  should ship a default for. Unset means the feature is simply off. */
+ *  should ship a default for. Unset means the feature is simply off.
+ *
+ *  The one resolution for note writes and for voice-inbox's KB reads: the
+ *  process env wins, else the same key in `<PA_HOME>/secrets.env`, because a
+ *  long-running server does not load that file into its env. Only this key
+ *  leaves the parsed file. */
 export function kbSourcesPath(): string | undefined {
-  return process.env.PA_KB_SOURCES_PATH;
+  return process.env.PA_KB_SOURCES_PATH || loadSecretsSync()['PA_KB_SOURCES_PATH'] || undefined;
 }
 
 const DOMAIN_MAX = 100;
@@ -157,13 +163,13 @@ export async function appendKbNoteTo(filePath: string, domain: string, note: str
 
 /**
  * The operator path: append to the Ecosystem KB's Sources.md at
- * `PA_KB_SOURCES_PATH`. Behavior byte-identical to the pre-refactor function
+ * `kbSourcesPath()`. Behavior byte-identical to the pre-refactor function
  * (the body moved verbatim into appendKbNoteTo — pinned by the golden byte
  * test in kb-note-member.test.ts).
  */
 export async function appendKbNote(domain: string, note: string): Promise<boolean> {
   const path = kbSourcesPath();
-  if (!path) return false; // feature off — PA_KB_SOURCES_PATH not configured
+  if (!path) return false; // feature off — no PA_KB_SOURCES_PATH configured
   return appendKbNoteTo(path, domain, note);
 }
 

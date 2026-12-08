@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Operational switch kept on purpose (operator 2026-12-01): PA_MODEL_CONCURRENCY. Only rollout safety switches are retired.
 # pa free stack waterfall runner (the lane.sh file name is legacy). Usage:
-#   BRIEFS_DIR=<dir with <brief>.md> bash pa/scripts/free-stack/lane.sh <queue-file>
+#   BRIEFS_DIR=<dir with <brief>.md> bash pa/scripts/free-stack/lane.sh <queue-file>   # each queue line is the brief's bare name or its file name (<brief> or <brief>.md)
 # Queue file: one brief basename per line (# comments). Builds vs verifies are picked by name
 # (*verify*, *-r<N> = verify chain). Chain order: chains.sh (re-read before every brief).
 # Launch detached (PowerShell Start-Process -WindowStyle Hidden) so session teardown cannot kill it.
+# Portability: the runner calls lane_timeout (timeout → gtimeout → pure-bash fallback) — a native macOS/Linux box may carry neither binary.
 # Status: $LANE_LOG_DIR/lane.status (START/END/SKIP/RATELIMIT/INCOMPLETE/EXHAUSTED/QUEUE DONE).
 # Lane runner (operator rules 2026-09-29):
 #  verify/review briefs (*verify*, *-r<N>): dclaude --swe2 -> opencode space-bunny -> kilo best free coding models
@@ -178,6 +179,20 @@ npm_cli_path() { # $1 = cli; PATH first, then the npm global prefix (extensionle
   pre="$(npm config get prefix 2>/dev/null)"; if command -v cygpath >/dev/null 2>&1; then pre="$(cygpath -u "$pre" 2>/dev/null || printf '%s' "$pre")"; fi
   if [ -e "$pre/$1" ]; then printf '%s' "$pre/$1"; else printf '%s' "$pre/$1.cmd"; fi
 }
+lane_timeout() { # $1 = seconds, rest = command; exit 124 on timeout (GNU timeout semantics)
+  if command -v timeout >/dev/null 2>&1; then timeout "$@" <&0 & wait $!; return $?; fi
+  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$@" <&0 & wait $!; return $?; fi
+  local secs="$1"; shift
+  "$@" &
+  local cpid=$! flag="${TMPDIR:-/tmp}/lane-timeout.$$.$RANDOM" wpid rc
+  ( sleep "$secs"; : > "$flag"; kill -TERM "$cpid" 2>/dev/null; sleep 5; kill -KILL "$cpid" 2>/dev/null ) >/dev/null 2>&1 &
+  wpid=$!
+  wait "$cpid"; rc=$?
+  kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  if [ -f "$flag" ]; then rm -f "$flag"; return 124; fi
+  return $rc
+}
+
 invoke() { # cli model msg log timeout
   local oc="" kc=""; case "$1" in opencode) oc="$(npm_cli_path opencode)";; kilo) kc="$(npm_cli_path kilo)";; esac
   # WP-D (cli-fleet): `pa hop` wraps every CLI call (hop ledger row + git-stash shim + dispatch window);
@@ -187,18 +202,18 @@ invoke() { # cli model msg log timeout
     case "$1" in
       # `bash` prefix: the npm-global {opencode,kilo} shims are extensionless sh shims, which pa hop's Node spawn
       # cannot exec directly on Windows (ENOENT, found by test-model-verdicts E2E); argv after the shim is unchanged.
-      opencode) timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
-      kgzclaude|kgqclaude) timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- bash "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$5" pa hop --from lane --model "$2" --guard git-stash --dispatch "$hopd" --log "$4" -- cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
   else
     if [ "${hopnote_logged:-0}" = 0 ]; then echo "$(date +%H:%M:%S) NOTE pa not on PATH — stash guard + dispatch window inactive for this run" >> "$STATUS"; hopnote_logged=1; fi
     case "$1" in
-      opencode) timeout "$5" "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      kilo)     timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
-      dclaude)  timeout "$5" cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
-      kgzclaude|kgqclaude) timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
+      opencode) lane_timeout "$5" "$oc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      kilo)     lane_timeout "$5" "$kc" run --auto -m "$2" "$3" > "$4" 2>&1;;
+      dclaude)  lane_timeout "$5" cmd //c dclaude --swe2 -p "$3" --dangerously-skip-permissions > "$4" 2>&1;;
+      kgzclaude|kgqclaude) lane_timeout "$5" cmd //c "$1" -p "$3" --dangerously-skip-permissions < /dev/null > "$4" 2>&1;;
     esac
   fi; }
 # WP-D advisory claims (audit defect-1a): one `pa claim` per brief-declared FILES: path, held beside the
@@ -236,9 +251,19 @@ if [ ! -f "$1" ]; then
   lane_register_done halted || true
   exit 5
 fi
+# A queue line may carry the brief's file name (foo.md) as well as its bare name (foo):
+# every brief path below is built as $BRIEFS/<name>.md, so a raw foo.md line resolved to
+# foo.md.md — every brief ran and every REPORT was written, and the run still ended
+# QUEUE FAILED brief-file-missing (found 2026-12-07). Normalise ONCE, here.
+queue_brief_name() { # $1 = raw queue line -> the brief name, any trailing .md stripped
+  local b
+  b=$(printf '%s' "${1##*|}" | tr -d '\r')
+  printf '%s' "${b%.md}"
+}
+
 QUEUE_BRIEF_COUNT=0
 while IFS= read -r line || [ -n "$line" ]; do
-  brief=$(echo "${line##*|}" | tr -d '\r'); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
+  brief=$(queue_brief_name "$line"); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
   QUEUE_BRIEF_COUNT=$((QUEUE_BRIEF_COUNT+1))
 done < "$1"
 if [ "$QUEUE_BRIEF_COUNT" -eq 0 ]; then
@@ -251,7 +276,7 @@ escalated_any=0   # run-scoped (§6.3): the lane-terminal token is "escalated" w
 skipped_any=0     # run-scoped (audit-fix wave AF-13): a brief skipped for a file lock never finished
 ACCEPTED_BRIEFS=""   # every brief this run accepted (post resume-skip); feeds the terminal REPORT check
 while IFS= read -r line || [ -n "$line" ]; do
-  brief=$(echo "${line##*|}" | tr -d '\r'); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
+  brief=$(queue_brief_name "$line"); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
   if lane_resume_skip "$brief"; then echo "$(date +%H:%M:%S) RESUME-SKIP $brief -- completed before the restart" >> "$STATUS"; continue; fi
   ACCEPTED_BRIEFS="${ACCEPTED_BRIEFS}${brief}"$'\n'
   # Chain generation is primary (no-defaults wave, 2026-10-29): gen-chains.mjs

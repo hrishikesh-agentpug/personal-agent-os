@@ -428,6 +428,15 @@ export function pruneSubscriptions(endpoints: string[], storageDir?: string): vo
   }
 }
 
+/** Host part of a push endpoint, for the one-line send log (never the full URL, path or keys). */
+function endpointHost(endpoint: string): string {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return 'invalid';
+  }
+}
+
 /**
  * Send one Web Push notification to a subscription.
  * Auto-prunes subscription if push service returns HTTP 404 or 410.
@@ -472,6 +481,9 @@ export async function sendWebPush(
       body: new Uint8Array(encrypted.body),
     });
 
+    const host = endpointHost(subscription.endpoint);
+    log(res.ok ? 'info' : 'warn', 'web-push', `${res.ok ? 'sent' : 'failed'} host=${host} status=${res.status}`);
+
     if (res.status === 404 || res.status === 410) {
       log('info', 'webpush', 'push subscription expired, pruning', {
         status: res.status,
@@ -491,6 +503,7 @@ export async function sendWebPush(
     });
     return { ok: false, status: res.status, error: `HTTP ${res.status}` };
   } catch (err: any) {
+    log('warn', 'web-push', `failed host=${endpointHost(subscription.endpoint)} status=0`);
     log('warn', 'webpush', 'push fetch network error', {
       error: err?.message,
       endpoint: subscription.endpoint,

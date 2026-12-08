@@ -215,11 +215,11 @@ Registry rows carrying `tenant` are member-owned (`registryRowOwner` / `registry
 
 ## Git and Publishing
 
-### Private Repo → Public Mirror
-`pa public-sync` extracts private `HEAD` into `pa-public/`'s working tree (never the private tree); `git-public.ps1`/`git-public.cmd` are thin aliases into that same directory, letting `push-public` stage/commit/push substrate changes to `pa-framework` without exposing private brain files.
+### Framework repo (publish target)
+The framework repo (this checkout) is the publish target directly: substrate changes are ordinary framework commits on a branch + PR (`main` is hard-gated, below). The retired copy-and-filter mirror tooling remains in code (`pa-public/`, `pa public-sync` and its lock) but is not the publish path; the `git-public` wrappers live only in legacy deployment trees. Topology, private counterparts and guard layers: [`repo-topology.md`](repo-topology.md).
 
 ### Public CI
-`.github/workflows/ci.yml` tracked in BOTH repos (edits = private commit + git-public sync). Matrix: ubuntu + windows + macos, Node 22; the test job also runs the voice-inbox suite (after the pa suite).
+`.github/workflows/ci.yml` lives in the framework repo; edits are framework commits. Matrix: ubuntu + windows + macos, Node 22; the test job also runs the voice-inbox suite (after the pa suite).
 
 **Build step order is load-bearing — never split into parallel jobs**: the bot imports pa's compiled `pa/dist` + resolves pa's deps from `pa/node_modules` at runtime, so pa must install+build first. Real-process timing tests need ≥1500ms child lifetimes.
 

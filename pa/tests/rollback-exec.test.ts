@@ -402,6 +402,54 @@ describe('executeRollbackFlag — push discipline (2026-10-28 one-pusher directi
     assert.ok(!cmds.some((c) => c.startsWith('git push')), `no RAW git push may issue on the operator path, got: ${cmds.join(' | ')}`);
   });
 
+  it('O2 non-degenerate map: the operator path never spawns `pa run push` - it spawns the framework backup flow, probing the private remote', async () => {
+    await seedDraft(dir);
+    const cmds: string[] = [];
+    const { fn: spawnFn, calls: spawnCalls } = makeSpawnDouble();
+    await executeRollbackFlag(gitRevertFlag(), {
+      execFn: async (cmd: string) => {
+        cmds.push(cmd);
+        return { stdout: cmd.includes('rev-parse') ? 'def5678\n' : 'https://example.invalid/r.git', stderr: '' };
+      },
+      gitGuardFn,
+      pushMode: 'spawn-push-skill',
+      spawnFn,
+      repoRootFn: async () => dir,
+      refsFn: async () => ({ degenerate: false, privateRemote: 'private' }),
+    });
+    assert.ok(cmds.includes('git remote get-url private'), `the PRIVATE remote is probed, got: ${cmds.join(' | ')}`);
+    assert.ok(!cmds.includes('git remote get-url origin'), 'origin is not probed on a non-degenerate map');
+    assert.equal(spawnCalls.length, 1);
+    const norm = spawnCalls[0].args.map((a) => a.replaceAll('\\', '/'));
+    assert.ok(norm[0].endsWith('pa/scripts/push-cadence.mjs'), norm.join(' '));
+    assert.deepEqual(norm.slice(1), ['--repo', 'framework', '--flow', 'backup', '--force']);
+    assert.ok(!norm.includes('push'), 'never `pa run push` on a non-degenerate map');
+    assert.equal(spawnCalls[0].opts.detached, true);
+  });
+
+  it('O2 non-degenerate map: a missing private remote fails closed before any revert', async () => {
+    await seedDraft(dir);
+    const cmds: string[] = [];
+    const { fn: spawnFn, calls: spawnCalls } = makeSpawnDouble();
+    await assert.rejects(
+      () => executeRollbackFlag(gitRevertFlag(), {
+        execFn: async (cmd: string) => {
+          cmds.push(cmd);
+          if (cmd === 'git remote get-url private') throw new Error('fatal: no such remote');
+          return { stdout: cmd.includes('rev-parse') ? 'def5678\n' : '', stderr: '' };
+        },
+        gitGuardFn,
+        pushMode: 'spawn-push-skill',
+        spawnFn,
+        repoRootFn: async () => dir,
+        refsFn: async () => ({ degenerate: false, privateRemote: 'private' }),
+      }),
+      /private remote is missing/,
+    );
+    assert.ok(!cmds.some((c) => c.includes('revert -n')));
+    assert.equal(spawnCalls.length, 0);
+  });
+
   it('PROOF 3: `git commit` is issued on BOTH paths — the revert stays revert-able', async () => {
     await seedDraft(dir);
     const nightlyCmds: string[] = [];

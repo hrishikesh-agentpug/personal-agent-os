@@ -13,7 +13,7 @@ Use it to build your own personal automation: inbox triage, voice-dictated Whats
 From `git clone` to a running skill with operator-card delivery in about 30 minutes.
 
 ```bash
-git clone https://github.com/coderexpert123/pa-framework.git
+git clone https://github.com/<owner>/personal-agent-os.git pa-framework
 cd pa-framework
 ```
 

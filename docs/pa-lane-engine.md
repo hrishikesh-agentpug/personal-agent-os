@@ -16,6 +16,21 @@ section before touching that seam.
 
 - **A pre-start fold registers the turn group + the honest fold line (WP-FOLD, 2026-11-10, vi-f0ed8aa4344c)**: the drain's fold branch pushes, AFTER the `queued` outcome op, a `turn` op naming BOTH carrier + folded ids (turnId `rq:<carrier q_id>`, the serial batch's marker/argv; no task_complete.py change — its close closes the folded member) and a `fold-note` op (new `task_steer.py` subcommand writing `{"step": <line>, "steer_outcome": "folded-before-start"}` — a system marker, never coverage/waiting), so the fold, not "Waiting for the current task — next up", is the folded row's last progress line. Mode-independent (answer-mode folds register too; only the outcome op stays non-answer-gated). Dispatch attribution closes at the STAMP site (2026-11-10 re-scope): the folded row got the carrier's `worker_dispatch_id` via the vi engine's `extractVoiceInboxTaskIds` → `makeVoiceRunningStampHook`, never a drain-side sweep — `markVoiceTasksRunningInLedger` (`lib/voice-running-stamp.ts`) skips ids whose newest `steer_outcome` marker word is `'folded-before-start'` (reader `voiceInboxFoldedTaskIds`, fail-open; `markVoiceTasksServedModel` needs no skip — RUNNING rows only). Pins: `tests/route-queue-drain-fold.test.ts` (FOLD1–4), `tests/test_task_steer_fold.py` (FN1–4), `tests/voice-running-stamp.test.ts` (VS4/VS4b, can-fail proven).
 
+## § diagnosing-stuck-thread — heartbeat truth + the SQLite timestamp trap (2026-12-07)
+
+A fresh `tasks.last_heartbeat_at` proves only that the lane engine is alive and owns the
+task, never that a worker process exists. A `waiting-slot` record whose lastError reads
+"The chosen helper was busy on other runs — the task will retry automatically" means the
+model-concurrency slot pool for that tag is FULL, not a hung worker — inspect
+`<PA_HOME>/model-concurrency-slots/<tag>.<n>/pid` and that pid's liveness.
+
+Ledger timestamps are ISO-8601 with a `T` separator (`2026-12-07T05:21:49.585Z`), while
+SQLite's `datetime('now')` renders with a space. A lexical comparison such as
+`last_heartbeat_at < datetime('now','-10 minutes')` therefore never flags a same-day
+timestamp as stale, though it does flag one from an earlier day. A liveness gate built on
+it silently misses same-day staleness and fires only across midnight. Compute ages
+with `julianday()`: `CAST((julianday('now')-julianday(last_heartbeat_at))*1440 AS INT)`.
+
 ## § lane-engine-history — moved lane-engine bullet (2026-12-01)
 
 Moved verbatim from pa/CLAUDE.md, 2026-12-01.

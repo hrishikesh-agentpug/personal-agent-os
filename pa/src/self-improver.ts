@@ -29,6 +29,7 @@
  *    locally, and the daily cadence's wrapper carries commits to origin once a day.
  */
 import { randomUUID } from 'crypto';
+import { bindSqliteDriver } from './lib/sqlite-driver.js';
 import { analyzeConversationPatterns } from './analyzer.js';
 import { runWithFailover } from './workers.js';
 import { readTaskLaneActivity, enrichTaskLaneActivity, formatTaskLanePromptSection, formatTaskLaneReportLine } from './lib/task-lane-activity.js';
@@ -1444,6 +1445,13 @@ async function nightlyRun() {
 // doesn't actually run the whole nightly loop as a side effect of the import — only run when
 // this file is executed directly, as `node dist/src/self-improver.js` (what the skill's cmd does).
 if (require.main === module) {
+  // This entry is its own process host, and the nightly review loads the voice-inbox ledger beside
+  // pa's: bind one SQLite driver, as the pa CLI does, so both share it (see lib/sqlite-driver.ts).
+  try {
+    bindSqliteDriver();
+  } catch (err) {
+    process.stderr.write(`[self-improver] sqlite driver not bound, continuing with pa's own copy: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
   runSelfImprover().catch((err) => {
     console.error(`[self-improver] Fatal error: ${err?.stack || err}`);
     process.exitCode = 1;

@@ -1,0 +1,62 @@
+// E4 (build-spec section 6, WP-10): the nightly release run and its fix loop. Red until WP-13a..WP-17 land.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createWorld, World } from './helpers/flow-world.js';
+
+const T = { timeout: 600_000 };
+const BROKEN_SUM = "export const tag = 'seed';\nexport function sum(a, b) {\n  return a - b;\n}\n";
+const sha12 = (x: string): string => x.slice(0, 12);
+
+async function world(fn: (w: World) => Promise<void>): Promise<void> {
+  const w = await createWorld();
+  try { await fn(w); } finally { await w.destroy(); }
+}
+
+test('quiet night', T, () => world(async (w) => {
+  const r = await w.runRelease().done;
+  assert.equal(r.last, `RELEASE QUIET release=${sha12(w.S0)}`, r.stdout + r.stderr);
+  assert.equal(w.fixerCalls(), 0);
+}));
+
+test('green night promotes the exact commit', T, () => world(async (w) => {
+  const { q } = w.outsiderMerge({ 'contrib.txt': 'green change\n' }, 21);
+  const r = await w.runRelease().done;
+  assert.ok(r.last.startsWith(`RELEASE PROMOTED release=${sha12(w.S0)}..${sha12(q)} pullback=`), r.stdout + r.stderr);
+  assert.equal(w.publicTip('main'), q);
+}));
+
+test('mechanical red is fixed, published and promoted', T, () => world(async (w) => {
+  const { q: m } = w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 22);
+  w.setFixerMode('repair');
+  const loop = w.startPeerLoop(2_000);
+  try {
+    const r = await w.runRelease().done;
+    const f = w.publicTip('main');
+    assert.ok(r.last.startsWith(`RELEASE FIXED-PROMOTED release=${sha12(w.S0)}..${sha12(f)} fix=${sha12(f)} pullback=`), r.stdout + r.stderr);
+    assert.equal(w.bare(w.pub, ['rev-list', '--parents', '-n', '1', f]), `${f} ${m}`);
+    assert.equal(w.pages().length, 0, JSON.stringify(w.pages()));
+  } finally { await loop.stop(); }
+}));
+
+test('red that needs a protected path stops and pages', T, () => world(async (w) => {
+  w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 23);
+  w.setFixerMode('protected');
+  const r = await w.runRelease().done;
+  assert.equal(r.last, 'RELEASE STOPPED reason=protected-path', r.stdout + r.stderr);
+  assert.equal(w.publicTip('main'), w.S0);
+  const pages = w.pages();
+  assert.equal(pages.length, 1, JSON.stringify(pages));
+  assert.equal(pages[0].subject, 'Nightly release stopped: protected-path');
+}));
+
+test('red that survives the fix loop stops and pages', T, () => world(async (w) => {
+  w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM }, 24);
+  w.setFixerMode('ineffective');
+  const loop = w.startPeerLoop(2_000);
+  try {
+    const r = await w.runRelease().done;
+    assert.equal(w.fixerCalls(), 2, 'two fix attempts expected');
+    assert.equal(r.last, 'RELEASE STOPPED reason=red-after-fixes', r.stdout + r.stderr);
+    assert.equal(w.pagesWithSubject('Nightly release stopped: red-after-fixes'), 1);
+  } finally { await loop.stop(); }
+}));

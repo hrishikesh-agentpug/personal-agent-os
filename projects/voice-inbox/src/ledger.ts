@@ -98,7 +98,7 @@ import {
 import { readScheduledArms } from './scheduled-arms.js';
 import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
 
-export const LEDGER_SCHEMA_VERSION = 29;
+export const LEDGER_SCHEMA_VERSION = 31;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -172,7 +172,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   router_decline  TEXT,                      -- v21: the decline cause when the routing brain produced NO judgment and the floor placed the task ('timeout' | 'schema-reject' | 'below-confidence' | 'unavailable') — a PLACEMENT-time fact written by route_task.py --router-decline; NULL when a judgment was made
   router_resume   TEXT,                      -- v22: how the resume/fresh decision was made ('router-resume' | 'router-fresh' | 'floor-resume' | 'floor-fresh' | 'premise-failed'); NULL when uninstrumented
   router_operator_select TEXT,               -- v24 (operator model select, 2026-11-13): PA_ROUTING_OPERATOR_SELECT ('operator' | 'overridden') — whether the serving turn honored the conversation's operator pick; NULL when uninstrumented
-  manual_select   TEXT                       -- v24 (operator model select, 2026-11-13): the conversation's pick, snapshotted RAW (JSON-TEXT) from conversation_meta at createTask; NULL = Auto, no meta row, or a pre-v24 row
+  manual_select   TEXT,   -- v24 (operator model select, 2026-11-13): the conversation's pick, snapshotted RAW (JSON-TEXT) from conversation_meta at createTask; NULL = Auto, no meta row, or a pre-v24 row
+  last_heartbeat_at TEXT,                    -- v30: ISO Z time of the last proof of life from this task's run; written by task_telemetry.py; NULL = none
+  router_model_source TEXT                    -- v31 (prompt-model-steering, 2026-12-06): PA_ROUTING_MODEL_SOURCE ('prefs-row' | 'worker-default') — WHY a bare pick's model serves; NULL on named picks (the model is its own source) and uninstrumented rows. DECLARED LAST deliberately: ALTER TABLE always appends, so the migrated v30 tail matches this fresh tail exactly
 );
 CREATE INDEX IF NOT EXISTS tasks_tenant_created ON tasks(tenant_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS input_requests (
@@ -1113,6 +1115,41 @@ function migrateAddV29PinnedAt(db: Database.Database): void {
 }
 
 /**
+ * v29 → v30 (run heartbeat, 2026-12-04): one additive nullable column,
+ * `tasks.last_heartbeat_at` — the same ALTER-guard pattern (own PRAGMA
+ * table_info probe, no DEFAULT, no backfill).
+ */
+function migrateAddV30LastHeartbeat(db: Database.Database): void {
+  const taskColumns = new Set(
+    (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!taskColumns.has('last_heartbeat_at')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN last_heartbeat_at TEXT');
+  }
+}
+
+/**
+ * v30 → v31 (prompt-model-steering, 2026-12-06): one additive nullable column,
+ * `tasks.router_model_source` — the PA_ROUTING_MODEL_SOURCE word task_telemetry.py
+ * stamps for a BARE operator pick ('prefs-row' = an explicit non-false prefs row
+ * exists for the resolved id; 'worker-default' = the worker's own default filled
+ * it). NULL on named picks (the pick's model is its own source) and on every
+ * uninstrumented row. The v30 ALTER-guard pattern (own PRAGMA table_info probe,
+ * no DEFAULT, no backfill). Runs LAST among the tasks migrations; ALTER TABLE
+ * always appends and LEDGER_SCHEMA_SQL declares this column last, so the
+ * migrated tail matches a fresh ledger's tail exactly:
+ * (… router_operator_select, manual_select, last_heartbeat_at, router_model_source).
+ */
+function migrateAddV31ModelSource(db: Database.Database): void {
+  const taskColumns = new Set(
+    (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!taskColumns.has('router_model_source')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN router_model_source TEXT');
+  }
+}
+
+/**
  * v24 → v25 (SSO login, 2026-11-14): three additive columns on `tenants` —
  * nullable `google_sub` (the bound Google account's subject id, backstopped
  * by the partial UNIQUE index `tenants_google_sub`), nullable `google_email`,
@@ -1364,6 +1401,8 @@ export function openLedger(dbPath: string): Database.Database {
   migrateAddNotesLocked(db);
   migrateAddV29PinnedAt(db);
   migrateV9InputChecks(db);
+  migrateAddV30LastHeartbeat(db);
+  migrateAddV31ModelSource(db);
   db.exec(LEDGER_SCHEMA_SQL);
   stampPreV14Views(db, new Date());
   setUserVersion(db);
@@ -1450,6 +1489,12 @@ export interface TaskRow {
    *  snapshotted RAW (JSON-TEXT) from conversation_meta at createTask; NULL =
    *  Auto, no meta row, or a pre-v24 row. */
   manual_select: string | null;
+  /** v30: ISO Z time of the run's last heartbeat or progress write; NULL = none. */
+  last_heartbeat_at: string | null;
+  /** v31 (prompt-model-steering, 2026-12-06): PA_ROUTING_MODEL_SOURCE —
+   *  'prefs-row' | 'worker-default'; why a BARE pick's model serves. NULL on
+   *  named picks and uninstrumented rows. */
+  router_model_source: string | null;
 }
 
 export type InputRequestStatus = 'pending' | 'answered' | 'expired' | 'cancelled';
@@ -1628,6 +1673,14 @@ export interface CreateTaskInput {
    *  unique index and writes nothing. POST /tasks looks the key up first
    *  (findTaskByClientRequestId), so a client retry gets the first task. */
   clientRequestId?: string;
+  /** v31 (prompt-model-steering WP2, §2.3, 2026-12-06): the PER-PROMPT pick,
+   *  RAW JSON-TEXT — written to tasks.manual_select in place of the meta
+   *  snapshot when present, overriding it for THIS turn only (the composer's
+   *  next-send pick; the conversation default is untouched). The endpoint
+   *  validates it through pa's ONE parser (parseManualSelect) before
+   *  passing; createTask re-validates only the type. Absent (undefined) =
+   *  snapshot the conversation meta row, exactly today's rule. */
+  manualSelectOverride?: string;
 }
 
 export function createTask(db: Database.Database, tenantId: string, input: CreateTaskInput): TaskRow {
@@ -1674,6 +1727,9 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
   if (input.clientRequestId !== undefined && !CLIENT_REQUEST_ID_PATTERN.test(input.clientRequestId)) {
     throw new LedgerError('invalid-input', 'clientRequestId must match CLIENT_REQUEST_ID_PATTERN when present');
   }
+  if (input.manualSelectOverride !== undefined && typeof input.manualSelectOverride !== 'string') {
+    throw new LedgerError('invalid-input', 'manualSelectOverride must be a string (raw JSON-TEXT) when present');
+  }
   const taskId = mintTaskId();
   const ts = nowIso();
   const initialState = input.initialState ?? 'received';
@@ -1683,13 +1739,17 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
     // conversation_meta INSIDE the same transaction — no parsing, no
     // validation (the write was validated at the endpoint); a self-rooted
     // create (no conversationId) has no meta row yet ⇒ NULL.
-    const manualSelect = (
-      db.prepare(
-        'SELECT manual_select FROM conversation_meta WHERE conversation_id = ? AND tenant_id = ?'
-      ).get(input.conversationId ?? taskId, tenantId) as
-        | { manual_select: string | null }
-        | undefined
-    )?.manual_select ?? null;
+    // v31 (prompt-model-steering WP2, §2.3): a per-prompt pick passed
+    // validated from the endpoint overrides the snapshot for THIS turn only.
+    const manualSelect = input.manualSelectOverride !== undefined
+      ? input.manualSelectOverride
+      : (
+        db.prepare(
+          'SELECT manual_select FROM conversation_meta WHERE conversation_id = ? AND tenant_id = ?'
+        ).get(input.conversationId ?? taskId, tenantId) as
+          | { manual_select: string | null }
+          | undefined
+      )?.manual_select ?? null;
     db.prepare(
       `INSERT INTO tasks (task_id, tenant_id, source, transcript, request_text, state, created_at, updated_at, conversation_id, steer_mode, feedback_about, surface, device_os, device_install, device_timezone, device_locale, manual_select)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`

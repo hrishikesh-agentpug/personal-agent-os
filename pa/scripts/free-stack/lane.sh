@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Operational switch kept on purpose (operator 2026-12-01): PA_MODEL_CONCURRENCY. Only rollout safety switches are retired.
 # pa free stack waterfall runner (the lane.sh file name is legacy). Usage:
-#   BRIEFS_DIR=<dir with <brief>.md> bash pa/scripts/free-stack/lane.sh <queue-file>
+#   BRIEFS_DIR=<dir with <brief>.md> bash pa/scripts/free-stack/lane.sh <queue-file>   # each queue line is the brief's bare name or its file name (<brief> or <brief>.md)
 #   bash pa/scripts/free-stack/lane.sh --self-probe   # §11.2(c): one PROBE line per candidate CLI, each naming its state; never escalates
 # Queue file: one brief basename per line (# comments). Builds vs verifies are picked by name
 # (*verify*, *-r<N> = verify chain). Chain order: chains.sh (re-read before every brief).
@@ -528,9 +528,19 @@ if [ ! -f "$1" ]; then
   lane_register_done halted || true
   exit 5
 fi
+# A queue line may carry the brief's file name (foo.md) as well as its bare name (foo):
+# every brief path below is built as $BRIEFS/<name>.md, so a raw foo.md line resolved to
+# foo.md.md — every brief ran and every REPORT was written, and the run still ended
+# QUEUE FAILED brief-file-missing (found 2026-12-07). Normalise ONCE, here.
+queue_brief_name() { # $1 = raw queue line -> the brief name, any trailing .md stripped
+  local b
+  b=$(printf '%s' "${1##*|}" | tr -d '\r')
+  printf '%s' "${b%.md}"
+}
+
 QUEUE_BRIEF_COUNT=0
 while IFS= read -r line || [ -n "$line" ]; do
-  brief=$(echo "${line##*|}" | tr -d '\r'); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
+  brief=$(queue_brief_name "$line"); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
   QUEUE_BRIEF_COUNT=$((QUEUE_BRIEF_COUNT+1))
 done < "$1"
 if [ "$QUEUE_BRIEF_COUNT" -eq 0 ]; then
@@ -543,7 +553,7 @@ escalated_any=0   # run-scoped (§6.3): the lane-terminal token is "escalated" w
 skipped_any=0     # run-scoped (audit-fix wave AF-13): a brief skipped for a file lock never finished
 ACCEPTED_BRIEFS=""   # every brief this run accepted (post resume-skip); feeds the terminal REPORT check
 while IFS= read -r line || [ -n "$line" ]; do
-  brief=$(echo "${line##*|}" | tr -d '\r'); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
+  brief=$(queue_brief_name "$line"); [ -z "$brief" ] && continue; case "$line" in \#*) continue;; esac
   if lane_resume_skip "$brief"; then echo "$(date +%H:%M:%S) RESUME-SKIP $brief -- completed before the restart" >> "$STATUS"; continue; fi
   ACCEPTED_BRIEFS="${ACCEPTED_BRIEFS}${brief}"$'\n'
   # Chain generation is primary (no-defaults wave, 2026-10-29): gen-chains.mjs

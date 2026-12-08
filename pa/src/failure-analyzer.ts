@@ -10,6 +10,8 @@ import {
   appendRunNote,
   renderNotesForPrompt,
 } from './lib/failure-analyzer-state.js';
+import { loadConfig } from './config.js';
+import { resolveTrunkRefs, resolveFlow } from './lib/git-cadence.js';
 import { readLogs } from './logger.js';
 import { listSkills } from './skills.js';
 import { listDrafts, isDuplicate, computeFingerprint, uniqueDraftName } from './drafts.js';
@@ -641,6 +643,23 @@ const SELF_NAME = 'self-improver';
 const defaultCiExec: (command: string, options?: { cwd?: string }) => Promise<{ stdout: string; stderr: string }> =
   (command, options) => promisify(execCb)(command, { ...options, windowsHide: true });
 
+/** The recovery probe for the ref map's merge branch (build-spec 2.1, WP-18). With
+ *  `git_workflow.flow.public_repo` set, `gh run list` gets `-R <public_repo>`; the
+ *  repo rides the exec the probe already takes. No config or no refs = `main`, as before. */
+async function defaultBranchProbe(): Promise<() => Promise<CiVerdict>> {
+  let branch = 'main';
+  let repo: string | undefined;
+  try {
+    const cfg = await loadConfig();
+    branch = resolveTrunkRefs(cfg.git_workflow).merge_branch;
+    repo = resolveFlow(cfg.git_workflow).public_repo;
+  } catch { /* no readable config: today's probe */ }
+  const exec: typeof defaultCiExec = repo
+    ? (command, options) => defaultCiExec(command.replace(/^gh run list /, `gh run list -R ${repo} `), options)
+    : defaultCiExec;
+  return () => probeLatestBranchCi(branch, exec);
+}
+
 async function computeFailureRates(): Promise<Map<string, { total: number; failed: number; errors: string[] }>> {
   const rates = new Map<string, { total: number; failed: number; errors: string[] }>();
   let skillDirs: string[];
@@ -781,7 +800,7 @@ export async function checkForRollbacks(
   const activeDeferred = [...ciStates.values()].filter((s) => s.state === 'deferred'
     && new Date(s.record.ts).getTime() >= Date.now() - ROLLBACK_LOOKBACK_DAYS * 86_400_000);
   if (activeDeferred.length > 0) {
-    const probe = opts?.ciProbeFn ?? (() => probeLatestBranchCi('main', defaultCiExec));
+    const probe = opts?.ciProbeFn ?? (await defaultBranchProbe());
     try {
       const verdict = await probe();
       if (verdict.kind === 'branch-green') {

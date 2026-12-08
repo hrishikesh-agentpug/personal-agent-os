@@ -123,6 +123,60 @@ const PROBE = 'CREATE TABLE IF NOT EXISTS e2e_probe(id INTEGER PRIMARY KEY, who 
 })().catch((e) => { console.error((e && e.stack) || String(e)); process.exit(1); });
 `;
 
+// Preload for the self-improver entry arm: the REAL entry runs as the process main module, and its
+// first step (loadConfig) is replaced by the two-package open sequence of the nightly run, which
+// then exits - nothing of the nightly loop itself runs.
+const ENTRY_PROBE = String.raw`'use strict';
+const Module = require('node:module');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { spawnSync } = require('node:child_process');
+
+const paDist = process.env.SQ_PA_DIST;
+const db = process.env.SQ_DB;
+
+function runPy(code) {
+  const r = spawnSync(process.env.SQ_PY, ['-c', code, db], { encoding: 'utf8' });
+  if (r.status !== 0) throw new Error('python failed: ' + (r.stderr || r.error));
+  return r.stdout;
+}
+
+async function scenario() {
+  const A = require(join(paDist, 'src', 'lib', 'sqlite-driver.js')).openSqliteDb(db);
+  A.pragma('journal_mode = WAL');
+  A.exec('CREATE TABLE e2e_probe(id INTEGER PRIMARY KEY, who TEXT NOT NULL)');
+  A.prepare('INSERT INTO e2e_probe(who) VALUES (?)').run('A1');
+  const vi = await import(pathToFileURL(join(process.env.SQ_VI_DIST, 'ledger.js')).href);
+  const B = vi.openLedger(db);
+  B.prepare('INSERT INTO e2e_probe(who) VALUES (?)').run('B1');
+  B.close();
+  A.prepare('INSERT INTO e2e_probe(who) VALUES (?)').run('A2');
+  runPy(process.env.SQ_PY_INSERT);
+  const so = process.report.getReport().sharedObjects || [];
+  const images = new Set(so.filter((p) => /better_sqlite3\.node$/.test(p))).size;
+  const slot = globalThis[Symbol.for('pa.sqlite.driver.v1')];
+  const aSeesPy = A.prepare("SELECT count(*) AS n FROM e2e_probe WHERE who='PY1'").get().n === 1;
+  const final = JSON.parse(runPy(process.env.SQ_PY_READ));
+  A.close();
+  console.log(JSON.stringify({ images, aSeesPy, slotOwner: slot ? slot.owner : null, final }));
+}
+
+const configJs = join(paDist, 'src', 'config.js');
+const load = Module._load;
+let patched = false;
+Module._load = function (request, parent, isMain) {
+  const out = load.call(this, request, parent, isMain);
+  if (!patched && parent && Module._resolveFilename(request, parent) === configJs) {
+    patched = true;
+    out.loadConfig = () => scenario().then(
+      () => process.exit(0),
+      (e) => { console.error((e && e.stack) || String(e)); process.exit(1); },
+    );
+  }
+  return out;
+};
+`;
+
 interface Result {
   mode: string;
   walIno0: number | null;
@@ -265,6 +319,42 @@ describe('one SQLite library per process (E2E)', () => {
       diagnostics(t, res);
       assertControlShape(res);
       assert.equal(res.slotOwner, 'pa', 'the pa host did not bind the process driver');
+    });
+  });
+
+  it('self-improver entry', { skip: SKIP }, (t) => {
+    const env = setupEnv();
+    if (sameCopy(env)) {
+      t.skip(ONE_COPY_SKIP);
+      return;
+    }
+    withTemp((dir, dbPath) => {
+      const probe = join(dir, 'entry-probe.cjs');
+      writeFileSync(probe, ENTRY_PROBE);
+      const r = spawnSync(process.execPath, ['--require', probe, join(env.paDist, 'src', 'self-improver.js')], {
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          PA_HOME: dir,
+          PA_NOTIFY_DISABLED: '1',
+          SQ_DB: dbPath,
+          SQ_PA_DIST: env.paDist,
+          SQ_VI_DIST: env.viDist,
+          SQ_PY: env.py,
+          SQ_PY_INSERT: PY_INSERT,
+          SQ_PY_READ: PY_READ,
+        },
+      });
+      assert.equal(r.status, 0, `self-improver entry child failed: ${r.stderr}\n${r.stdout}`);
+      const line = r.stdout.trim().split('\n').filter((l) => l.startsWith('{"images"')).pop();
+      assert.ok(line, `the probe never ran inside the entry: ${r.stdout}\n${r.stderr}`);
+      const res = JSON.parse(line) as Pick<Result, 'images' | 'aSeesPy' | 'slotOwner' | 'final'>;
+      t.diagnostic(line);
+      assert.equal(res.aSeesPy, true, 'the long-lived handle did not see the python write');
+      assert.deepEqual([...res.final].sort(), ['A1', 'A2', 'B1', 'PY1'], `rows lost: ${JSON.stringify(res.final)}`);
+      assert.equal(res.images, 1, `expected exactly one native better_sqlite3 image, saw ${res.images}`);
+      assert.equal(res.slotOwner, 'pa', 'the self-improver entry did not bind the process driver');
     });
   });
 });

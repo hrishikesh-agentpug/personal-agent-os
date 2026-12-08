@@ -368,6 +368,172 @@ describe('routeTurn honours a caller-supplied incumbent (S28)', () => {
 // module's availabilityHealthSnapshot instead of the rate-limits compat
 // wrapper (which itself delegates — one producer, never two implementations).
 
+// Operator model-select seam (decision A4, 2026-12-07): a skill run spawned
+// from a picked conversation must honor the conversation's pick exactly as a
+// lane turn does. Red-first bridge: `inputWithPick` casts the seam field in so
+// this file COMPILES against a dist that predates the seam — the red proof is
+// a failed assertion, never a build failure.
+
+/** Cast bridge — see the block comment above. */
+function inputWithPick(input: Record<string, unknown>, pick: unknown): never {
+  return { ...input, manualSelect: pick } as never;
+}
+
+/** The decision-side carrier read, cast the same way as inputWithPick. */
+function carrierOf(d: unknown): unknown {
+  return (d as Record<string, unknown>).manualSelect;
+}
+
+describe('decideSkillDispatch — operator model-select seam (A4)', () => {
+  it('S1: the raw envelope rides the ask; routeTurn applies the pick to the chain', async () => {
+    const s = spy({
+      outcome: 'routed',
+      chain: [{ worker: 'wb' }, { worker: 'wc' }],
+      hops: [{ worker: 'wb', model: 'mb' }, { worker: 'wc' }],
+      reason: 'table-rank',
+    });
+    const d = await decideSkillDispatch(
+      inputWithPick(
+        {
+          ...base,
+          config: { workers: WORKERS, model_router: liveBlock() as never },
+          routeTurnFn: s.fn as never,
+        },
+        { cli: 'wc' },
+      ),
+    );
+    assert.equal(d.reason, 'skills-live');
+    assert.equal(s.seen.length, 1);
+    assert.deepEqual(s.seen[0]!.manualSelect, { cli: 'wc' }, 'the RAW envelope rides the ask');
+    assert.equal(d.decision, 'router');
+  });
+
+  it('S2: a resolvable pick re-orders the ROUTED chain to the pick head and carries the resolved pick', async () => {
+    const asks: TypeSafeRequest[] = [];
+    const ask = (req: TypeSafeRequest): Promise<TypeSafeResult> => {
+      asks.push(req);
+      const answers: Record<string, unknown> = {};
+      for (const [id, q] of Object.entries(req.questions ?? {})) {
+        const options = Object.keys((q as { criteria?: Record<string, unknown> }).criteria ?? {});
+        if (options.length === 0) continue;
+        if (id === 'tier') answers.tier = { type: 'choice', choice: 'standard', probabilities: { standard: 0.9, quick_lookup: 0.05 }, confidence: 0.9 };
+        else if (id === 'score') answers.score = { type: 'choice', choice: '3', probabilities: { '3': 0.9 }, confidence: 0.9 };
+        else if (id === 'chain') answers.chain = { type: 'choice', choice: 'wb', probabilities: { wb: 0.9, wc: 0.7, wa: 0.05 }, confidence: 0.9 };
+        else answers[id] = { type: 'choice', choice: options[0], probabilities: { [options[0]]: 0.5 }, confidence: 0.5 };
+      }
+      return Promise.resolve({ ok: true, answers, usage: { inputTokens: 1, outputTokens: 1 }, latencyMs: 1, status: 200, retries: 0 } as TypeSafeResult);
+    };
+    const mr = parseModelRouter(liveBlock())!;
+    const common = {
+      skillName: 's-pick',
+      frontmatter: {},
+      body: 'Step 1.',
+      config: { workers: WORKERS, model_router: mr },
+      now: new Date(),
+      ask,
+      availability: async () => true,
+    };
+    const unpicked = await decideSkillDispatch({
+      ...common,
+      routeTurnFn: routeTurn as never,
+    } as never);
+    assert.equal(unpicked.decision, 'router');
+    assert.equal(unpicked.bag?.candidateOrder[0], 'wb', 'sanity: the brain heads wb without a pick');
+    assert.equal(carrierOf(unpicked), undefined, 'no pick => no carrier key (byte-identical decision)');
+
+    const picked = await decideSkillDispatch(
+      inputWithPick({ ...common, routeTurnFn: routeTurn as never }, { cli: 'wc' }),
+    );
+    assert.equal(picked.decision, 'router');
+    assert.equal(picked.reason, 'skills-live');
+    assert.equal(picked.bag?.candidateOrder[0], 'wc', 'the pick heads the routed chain');
+    assert.deepEqual(
+      picked.bag?.candidateOrder.slice(1),
+      unpicked.bag?.candidateOrder.filter((w) => w !== 'wc'),
+      'the brain order survives behind the pick',
+    );
+    assert.deepEqual(
+      carrierOf(picked),
+      { cli: 'wc', modelSource: 'worker-default' },
+      'the RESOLVED pick rides the decision (bare pick: default-filled, catalog-less wc)',
+    );
+  });
+
+  it('S3: the pick re-orders the rung-3 FLOOR bag too, hops stay order-only', async () => {
+    const s = spy({ outcome: 'fail-open', reason: 'classify-failed' });
+    const common = {
+      ...base,
+      config: { workers: WORKERS, model_router: liveBlock() as never },
+      routeTurnFn: s.fn as never,
+    };
+    const plain = await decideSkillDispatch({ ...common });
+    assert.equal(plain.decision, 'floor');
+    assert.deepEqual(plain.bag?.hops, [], 'today: the floor bag is order-only');
+
+    const picked = await decideSkillDispatch(
+      inputWithPick({ ...common }, { cli: 'wc' }),
+    );
+    assert.equal(picked.decision, 'floor');
+    assert.equal(picked.reason, 'rung3:classify-failed');
+    assert.equal(picked.bag?.candidateOrder[0], 'wc', 'the pick re-orders the floor LAST');
+    assert.deepEqual(
+      picked.bag?.candidateOrder.slice(1),
+      plain.bag?.candidateOrder.filter((w) => w !== 'wc'),
+      'the floor order survives behind the pick',
+    );
+    assert.deepEqual(picked.bag?.hops, [], 'the floor path stays order-only under a pick');
+    assert.equal((carrierOf(picked) as { cli?: string }).cli, 'wc', 'the carrier rides the floor-live arm (Ruling 1)');
+  });
+
+  it('S4: a NOT-resolvable pick is byte-identical to a no-pick run on both bag paths', async () => {
+    const routed = spy({ outcome: 'routed', chain: [{ worker: 'wb' }], hops: [{ worker: 'wb' }], reason: 'table-rank' });
+    const commonRouted = {
+      ...base,
+      config: { workers: WORKERS, model_router: liveBlock() as never },
+      routeTurnFn: routed.fn as never,
+    };
+    const d = await decideSkillDispatch(
+      inputWithPick({ ...commonRouted }, { cli: 'nope' }),
+    );
+    assert.deepEqual(carrierOf(d), undefined, 'unresolvable => no carrier');
+    assert.deepEqual(d.bag?.candidateOrder, ['wb']);
+
+    const floor = spy({ outcome: 'fail-open', reason: 'classify-failed' });
+    const commonFloor = {
+      ...base,
+      config: { workers: WORKERS, model_router: liveBlock() as never },
+      routeTurnFn: floor.fn as never,
+    };
+    const plainFloor = await decideSkillDispatch({ ...commonFloor });
+    const pickedFloor = await decideSkillDispatch(
+      inputWithPick({ ...commonFloor }, { cli: 'nope' }),
+    );
+    assert.deepEqual(pickedFloor.bag, plainFloor.bag, 'the floor bag is untouched by an unresolvable pick');
+    assert.deepEqual(carrierOf(pickedFloor), undefined);
+    assert.deepEqual(pickedFloor.decision, plainFloor.decision);
+  });
+
+  it('S5: an explicit --worker command outranks the pick; the brain is never asked', async () => {
+    const s = spy({ outcome: 'routed', chain: [{ worker: 'wb' }], reason: 'table-rank' });
+    const d = await decideSkillDispatch(
+      inputWithPick(
+        {
+          ...base,
+          commandWorker: 'wc',
+          config: { workers: WORKERS, model_router: liveBlock() as never },
+          routeTurnFn: s.fn as never,
+        },
+        { cli: 'wb' },
+      ),
+    );
+    assert.equal(d.decision, 'command');
+    assert.equal(d.preferredWorker, 'wc');
+    assert.equal(d.reason, 'cli-worker');
+    assert.equal(s.seen.length, 0);
+    assert.deepEqual(carrierOf(d), undefined);
+  });
+});
+
 describe('WP-C2 health producer swap (skill-dispatch)', () => {
   /** Read real SOURCE (not dist) — __dirname is dist/tests; two ups land on pa/. */
   const readSrc = (): string =>

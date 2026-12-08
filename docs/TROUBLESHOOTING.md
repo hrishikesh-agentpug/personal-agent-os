@@ -355,7 +355,7 @@ The framework normalizes `/` and `\` internally. User-facing config (`config.yam
 
 Tracked files use LF line endings. Git may warn `LF will be replaced by CRLF` on Windows checkout — this is fine, just `core.autocrlf` behavior.
 
-`.git-public/` has `core.autocrlf false` to prevent line-ending churn in the public mirror.
+Historical: `.git-public/` carried `core.autocrlf false` to prevent line-ending churn in the retired public mirror. This note is kept for deployments still running that tooling — see [`repo-topology.md`](repo-topology.md).
 
 ## Related docs
 

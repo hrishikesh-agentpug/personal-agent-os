@@ -1,4 +1,16 @@
 /**
+ * BULK REDIRECT CONTRACT (operator rulings 2026-12-07) — moved here from projects/voice-inbox/CLAUDE.md to stay inside its size budget.
+ * **Bulk redirect (operator rulings 2026-12-07)**: "Answer together now" on a WAITING message (POST /tasks/:id/redirect; renamed from "Redirect now" by the wording pass — the COMPOSER split-button "Redirect now" is a DIFFERENT, unchanged mechanism; the button label is COUNT-AWARE: N≥1 above → "Answer together now" + the count-naming confirm, N=0 → the original "Redirect now" verb and notice) folds the WHOLE pending queue above it — every unresolved same-conversation prompt created before the clicked one ends cancelled with the SAME `started_instead_as` evidence (SA10, steer-api.test.ts), so the PWA fold (`foldStartedInstead`) covers them; the response carries `folded:[ids]` (conditional presence).
+ * * **Carry-the-text ruling (same day)**: the carrier's `request_text` ABSORBS the folded prompts' words — oldest first, then the clicked one's, blank-line joined under `redirectBatchHeader` (`[Batched: <n> messages, in the order they were sent]`, byte twin of pa steer-compose `batchHeader`, contracts.ts) — so the new turn answers them all together (SA11); voice rows contribute their TRANSCRIPT, a still-transcribing row contributes nothing (placeholder is not words), and the folded rows keep their own request_text as the record.
+ * * **A folded sibling's attachments ride too** (round-2 A): copied into the carrier's files dir with the same idiom; a name collision keeps BOTH, the sibling copy prefixed `<task-id>-<name>` (SA13a/b) — best-effort per file.
+ * * The fold NEVER touches: RUNNING/TRANSCRIBING siblings; siblings whose run is PHYSICALLY live (the async-work registry names the task — verify F5; liveness is re-checked PER SIBLING right before its cancel, and a registry FAULT folds nothing above, failing toward not cancelling — round-2 B, SA13c); UNDECIDED follow-up drafts (followup row `new`/`deciding` — the operator never sent them; verify F2, read through the TABLE not the engine wiring); an `awaiting_input` sibling when the redirect is chase-shaped (WP-3 twin `isStatusChaseText` — a chase absorbs nothing it did not fold, SA11c).
+ * * In the UI the prompts still waiting above the newest replacement carrier render BELOW it (foldStartedInstead's shift), and the confirm sheet's running-turn sentence appears only when a running turn is on screen (round-2 D).
+ * * The above-scan runs BEFORE the carrier is created — a created_at tie between the new task and the clicked prompt must never classify the carrier as above itself (SA10d pins it with a future-dated clicked prompt).
+ * * The waiting SWEEP shares this handler (one implementation): its candidates are 24 h-windowed, so an OLDER waiter above CAN fold through a sweep auto-start — with absorption, so its words ride the carrier (SA11d); it is never a cancel-and-drop.
+ * * The followups-engine `redirect_now` (pwa-lane correction, `performRedirect`) is a DIFFERENT mechanism and did not change.
+ */
+
+/**
  * WP-B18 steer API (phase-B spec 4.18, cases SA1-SA8): the pwa steer target,
  * the pending steer outcome, the serial-aware create, and
  * POST /tasks/:id/redirect ("Start now instead").
@@ -441,6 +453,452 @@ describe('SA7 - POST /tasks/:id/cancel purges a WAITING task\'s queued lane row'
       assert.equal('worker_resource' in cancels[0], false);
       assert.equal('worker_dispatch_id' in cancels[0], false);
       assert.equal(existsSync(fx.deps.routeQueuePath), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+/** Send-order clock for the bulk-redirect fixtures (created_at has ms
+ *  resolution — same-ms rows tie and the random-id tie-break flakes). */
+const at = (minute: number): string => `2026-12-07T00:${String(minute).padStart(2, '0')}:00.000Z`;
+
+function setCreated(fx: Fixture, taskId: string, iso: string): void {
+  fx.db.prepare('UPDATE tasks SET created_at = ? WHERE task_id = ?').run(iso, taskId);
+}
+
+/** A routed+queued WAITING member of the given conversation. Seeded with
+ *  supersedeAtJoin: false (the routes.test.ts precedent) so ONLY the
+ *  redirect handler's own fold is exercised, never the join supersede. */
+function queuedTask(fx: Fixture, conversationId: string, text: string): string {
+  const task = createTask(fx.db, TENANT, {
+    source: 'text', requestText: text, conversationId, supersedeAtJoin: false,
+  });
+  transitionTask(fx.db, TENANT, task.task_id, 'routed', { eventKind: 'task.routed', routedTo: LANE });
+  insertMarker(fx, task.task_id, 'queued');
+  return task.task_id;
+}
+
+function cancelEvents(fx: Fixture, taskId: string) {
+  return listEvents(fx.db, TENANT, taskId).filter((e) => e.kind === 'task.cancelled');
+}
+
+/** A conversation member parked at awaiting_input through the LEGAL
+ *  received→running→awaiting_input path (verify F3: the raw
+ *  received→awaiting_input UPDATE skipped the transition gate and every
+ *  ask-flip the cancel path runs), carrying one pending input_request. */
+function parkAskingSibling(fx: Fixture, conversationId: string, createdAt?: string): string {
+  const asker = createTask(fx.db, TENANT, {
+    source: 'text', requestText: 'a parked question', conversationId, supersedeAtJoin: false,
+  });
+  transitionTask(fx.db, TENANT, asker.task_id, 'running', { eventKind: 'task.progress' });
+  transitionTask(fx.db, TENANT, asker.task_id, 'awaiting_input', {
+    eventKind: 'task.input_needed',
+    eventPayload: { prompt: 'Proceed?' },
+  });
+  fx.db
+    .prepare(
+      "INSERT INTO input_requests (request_id, task_id, tenant_id, kind, prompt, params_json, status, created_at)"
+      + " VALUES (?, ?, ?, 'text', 'Proceed?', '{}', 'pending', ?)"
+    )
+    .run(`ir-${asker.task_id.slice(3)}`, asker.task_id, TENANT, new Date().toISOString());
+  if (createdAt !== undefined) setCreated(fx, asker.task_id, createdAt);
+  return asker.task_id;
+}
+
+function askStatus(fx: Fixture, taskId: string): string | undefined {
+  return (
+    fx.db.prepare('SELECT status FROM input_requests WHERE task_id = ?').get(taskId) as
+      { status: string } | undefined
+  )?.status;
+}
+
+describe('SA10 - bulk redirect folds the pending queue ABOVE the clicked prompt (operator ruling 2026-12-07)', () => {
+  it('SA10a: redirect-now folds every unresolved prompt ABOVE the clicked one with started_instead_as and leaves live work and below-prompts in place', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      // The conversation's live work (created first — ABOVE the clicked one,
+      // and the case the ruling pins: running work is never killed).
+      const runningId = pwaRunningConversation(fx);
+      setCreated(fx, runningId, at(0));
+      const conv = runningId;
+      // The pending queue above the clicked prompt: one queued follow-up and
+      // one not-yet-routed message.
+      const aboveQueued = queuedTask(fx, conv, 'queued above');
+      setCreated(fx, aboveQueued, at(1));
+      const aboveReceived = createTask(fx.db, TENANT, {
+        source: 'text', requestText: 'received above', conversationId: conv,
+      });
+      setCreated(fx, aboveReceived.task_id, at(2));
+      // The clicked prompt.
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(3));
+      // A prompt sent after the clicked one — it waits BELOW the new turn.
+      const belowQueued = queuedTask(fx, conv, 'queued below');
+      setCreated(fx, belowQueued, at(4));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const b = body(res);
+      const newId = b.task_id as string;
+      assert.notEqual(newId, clicked);
+      assert.deepEqual(b.folded, [aboveQueued, aboveReceived.task_id], 'the above queue rides the response');
+
+      // Each folded prompt ends cancelled with the fold evidence — the SAME
+      // started_instead_as idiom as the clicked one, so the PWA fold covers it.
+      for (const id of [aboveQueued, aboveReceived.task_id]) {
+        assert.equal(getTask(fx.db, TENANT, id)?.state, 'cancelled', id);
+        const ev = cancelEvents(fx, id);
+        assert.equal(ev.length, 1, id);
+        assert.equal(ev[0].summary, STARTED_INSTEAD_CANCEL_SUMMARY);
+        assert.deepEqual(JSON.parse(ev[0].payload_json), { by: 'operator', started_instead_as: newId });
+      }
+      // Live work keeps today's behavior (never silently killed)...
+      assert.equal(getTask(fx.db, TENANT, runningId)?.state, 'running');
+      assert.equal(cancelEvents(fx, runningId).length, 0);
+      // ...and the below-prompt waits below the turn, untouched.
+      assert.equal(getTask(fx.db, TENANT, belowQueued)?.state, 'routed');
+      assert.equal(cancelEvents(fx, belowQueued).length, 0);
+      // The clicked prompt still folds exactly as SA4 pinned it.
+      assert.deepEqual(JSON.parse(cancelEvents(fx, clicked)[0].payload_json), {
+        by: 'operator', started_instead_as: newId,
+      });
+      // A purge verb rides for every folded queued row (incl. the clicked one).
+      const cancels = pwaLines(fx).filter((l) => l.kind === 'cancel');
+      assert.deepEqual(
+        cancels.map((l) => l.task_id).sort(),
+        [aboveQueued, clicked].sort()
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA10b: a chase-shaped redirect never folds a parked awaiting_input sibling (WP-3)', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const asker = parkAskingSibling(fx, conv, at(1));
+      const clicked = queuedTask(fx, conv, 'any update?');
+      setCreated(fx, clicked, at(2));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, TENANT, asker)?.state, 'awaiting_input', 'the live ask survives a chase');
+      assert.equal(askStatus(fx, asker), 'pending', 'a chase touches no ask');
+      assert.equal('folded' in body(res), false, 'nothing folded');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA10c: a non-chase redirect folds the awaiting_input sibling above — fold evidence, cancelled ask, question carried', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const asker = parkAskingSibling(fx, conv, at(1));
+      const clicked = queuedTask(fx, conv, 'do this instead now');
+      setCreated(fx, clicked, at(2));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const newId = body(res).task_id as string;
+      assert.deepEqual(body(res).folded, [asker]);
+      assert.equal(getTask(fx.db, TENANT, asker)?.state, 'cancelled');
+      const ev = cancelEvents(fx, asker);
+      assert.equal(ev.length, 1);
+      assert.equal(ev[0].summary, STARTED_INSTEAD_CANCEL_SUMMARY);
+      assert.deepEqual(JSON.parse(ev[0].payload_json), { by: 'operator', started_instead_as: newId });
+      // The legal cancel path flips the pending ask (never an orphan ask on a
+      // folded row).
+      assert.equal(askStatus(fx, asker), 'cancelled');
+      // The question is part of what the carrier carries (F3).
+      assert.equal(
+        getTask(fx.db, TENANT, newId)?.request_text,
+        '[Batched: 2 messages, in the order they were sent]\n\na parked question\n\ndo this instead now'
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA10d: the carrier never folds itself — a future-dated clicked prompt cannot classify the new task as above it', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const sibling = queuedTask(fx, conv, 'queued above');
+      setCreated(fx, sibling, at(1));
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      // Future-dating the clicked prompt makes every later row — the carrier
+      // the handler creates next, on the real clock — sort strictly BEFORE it:
+      // the exact tie shape that once let a post-create scan fold the carrier
+      // into itself. The scan runs before the carrier exists, so the fold is
+      // exactly the sibling and the carrier stays received.
+      setCreated(fx, clicked, '2027-01-01T00:00:00.000Z');
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const newId = body(res).task_id as string;
+      assert.deepEqual(body(res).folded, [sibling]);
+      assert.equal(getTask(fx.db, TENANT, newId)?.state, 'received', 'the carrier never folds itself');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('SA11 - the redirect carrier ABSORBS the folded prompts (operator ruling 2026-12-07: "carry the text")', () => {
+  it('SA11a: the carrier request text carries every folded prompt oldest-first, then the clicked one, under the ONE batch header', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      // A voice prompt above: its TRANSCRIPT is its words.
+      const aboveVoice = createTask(fx.db, TENANT, {
+        source: 'voice', requestText: 'voice caption text', transcript: 'voice above words',
+        conversationId: conv, supersedeAtJoin: false,
+      });
+      transitionTask(fx.db, TENANT, aboveVoice.task_id, 'routed', { eventKind: 'task.routed', routedTo: LANE });
+      insertMarker(fx, aboveVoice.task_id, 'queued');
+      setCreated(fx, aboveVoice.task_id, at(1));
+      const aboveQueued = queuedTask(fx, conv, 'typed above words');
+      setCreated(fx, aboveQueued, at(2));
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(3));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const newId = body(res).task_id as string;
+      assert.deepEqual(
+        getTask(fx.db, TENANT, newId)?.request_text,
+        '[Batched: 3 messages, in the order they were sent]\n\nvoice above words\n\ntyped above words\n\nthe clicked prompt'
+      );
+      // The folded rows keep their own words as the record (cancel evidence
+      // unchanged — started_instead_as, not a text rewrite).
+      assert.equal(getTask(fx.db, TENANT, aboveQueued)?.request_text, 'typed above words');
+      assert.equal(getTask(fx.db, TENANT, aboveQueued)?.state, 'cancelled');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA11b: a redirect with nothing above keeps the clicked text verbatim — no batch header', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const clicked = queuedTask(fx, conv, 'only this prompt');
+      setCreated(fx, clicked, at(3));
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, TENANT, body(res).task_id as string)?.request_text, 'only this prompt');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA11c: a chase redirect absorbs nothing it did not fold — the parked ask stays out of the carrier text', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const asker = parkAskingSibling(fx, conv, at(1));
+      const clicked = queuedTask(fx, conv, 'any update?');
+      setCreated(fx, clicked, at(2));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const carrierText = getTask(fx.db, TENANT, body(res).task_id as string)?.request_text as string;
+      assert.equal(carrierText, 'any update?', 'nothing folded, nothing absorbed');
+      assert.equal(carrierText.includes('a parked question'), false);
+      assert.equal(getTask(fx.db, TENANT, asker)?.state, 'awaiting_input');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA11d: a waiter older than the sweep window folds WITH absorption — its words ride the carrier (F4)', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      // The waiting sweep candidates are windowed to 24 h, so this prompt is
+      // invisible to the sweep itself — yet a redirect of a newer waiter must
+      // still fold it and CARRY its words (never cancel-and-drop).
+      const oldWaiter = queuedTask(fx, conv, 'three days ago words');
+      setCreated(fx, oldWaiter, '2026-12-04T00:00:00.000Z');
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(3));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      assert.deepEqual(body(res).folded, [oldWaiter]);
+      assert.equal(
+        getTask(fx.db, TENANT, body(res).task_id as string)?.request_text,
+        '[Batched: 2 messages, in the order they were sent]\n\nthree days ago words\n\nthe clicked prompt'
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('SA12 - the fold never touches undecided drafts or physically live work (verify F2/F5, 2026-12-07)', () => {
+  /** One live lane observation naming `taskId` (the orchestration-turn seed
+   *  idiom): this process's pid, so ownerIsLive Rule 1 reads live. */
+  function seedLiveRun(fx: Fixture, taskId: string): void {
+    mkdirSync(join(fx.dir, 'observations'), { recursive: true });
+    const rec = {
+      ts: new Date().toISOString(),
+      kind: 'observed',
+      source: 'window',
+      provider: 'lane',
+      session: 'steer-api-test',
+      pid: process.pid,
+      dispatchId: `lane-${taskId.slice(3)}`,
+      note: `running:${taskId}`,
+      paths: [`@dispatch:lane-${taskId.slice(3)}`],
+    };
+    writeFileSync(join(fx.dir, 'observations', `dispatch-lane-${taskId.slice(3)}.jsonl`), `${JSON.stringify(rec)}\n`, 'utf8');
+  }
+
+  function cancelVerbs(fx: Fixture): Row[] {
+    return pwaLines(fx).filter((l) => l.kind === 'cancel');
+  }
+
+  for (const draftState of ['new', 'deciding'] as const) {
+    it(`SA12a: an UNDECIDED follow-up draft (${draftState}) above is never folded — the operator never decided on it`, async () => {
+      const fx = makeFixture({ inboxTopic: LANE });
+      try {
+        const conv = pwaRunningConversation(fx);
+        const draft = createTask(fx.db, TENANT, {
+          source: 'text', requestText: 'a draft nobody sent', conversationId: conv, supersedeAtJoin: false,
+        });
+        setCreated(fx, draft.task_id, at(1));
+        const atIso = new Date().toISOString();
+        fx.db
+          .prepare(
+            'INSERT INTO followups (task_id, tenant_id, conversation_id, seq, requested, state, version, attempts, created_at, updated_at)'
+            + " VALUES (?, ?, ?, 1, 'auto', ?, 1, 0, ?, ?)"
+          )
+          .run(draft.task_id, TENANT, conv, draftState, atIso, atIso);
+        const clicked = queuedTask(fx, conv, 'the clicked prompt');
+        setCreated(fx, clicked, at(2));
+
+        const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+        assert.equal(res.status, 200);
+        assert.equal(getTask(fx.db, TENANT, draft.task_id)?.state, 'received', 'the undecided draft survives the fold');
+        assert.equal('folded' in body(res), false, 'nothing above was folded');
+        assert.equal(
+          getTask(fx.db, TENANT, body(res).task_id as string)?.request_text,
+          'the clicked prompt',
+          'the draft words are never absorbed'
+        );
+        assert.equal(cancelVerbs(fx).some((l) => l.task_id === draft.task_id), false, 'no purge for the draft');
+      } finally {
+        fx.cleanup();
+      }
+    });
+  }
+
+  it('SA12b: a routed sibling whose run is PHYSICALLY live is never folded and never purged (F5)', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const liveSibling = createTask(fx.db, TENANT, {
+        source: 'text', requestText: 'live sibling words', conversationId: conv, supersedeAtJoin: false,
+      });
+      transitionTask(fx.db, TENANT, liveSibling.task_id, 'routed', { eventKind: 'task.routed', routedTo: LANE });
+      setCreated(fx, liveSibling.task_id, at(1));
+      seedLiveRun(fx, liveSibling.task_id);
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(2));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      assert.equal(getTask(fx.db, TENANT, liveSibling.task_id)?.state, 'routed', 'the live sibling keeps producing');
+      assert.equal(cancelEvents(fx, liveSibling.task_id).length, 0);
+      assert.equal('folded' in body(res), false);
+      assert.equal(cancelVerbs(fx).some((l) => l.task_id === liveSibling.task_id), false, 'no purge verb for a live sibling');
+      assert.equal(
+        getTask(fx.db, TENANT, body(res).task_id as string)?.request_text,
+        'the clicked prompt',
+        'the live sibling words are not absorbed'
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA13a: a folded sibling\'s attachment rides to the carrier (round-2 A, red-first)', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const sibling = queuedTask(fx, conv, 'queued above with a file');
+      setCreated(fx, sibling, at(1));
+      mkdirSync(join(fx.deps.filesDir, sibling), { recursive: true });
+      writeFileSync(join(fx.deps.filesDir, sibling, 'notes.txt'), 'the sibling attachment words');
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(2));
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const newId = body(res).task_id as string;
+      assert.deepEqual(readdirSync(join(fx.deps.filesDir, newId)).sort(), ['notes.txt']);
+      assert.equal(
+        readFileSync(join(fx.deps.filesDir, newId, 'notes.txt'), 'utf8'),
+        'the sibling attachment words'
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA13b: a name collision keeps BOTH files, the sibling copy prefixed with its task id', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const sibling = queuedTask(fx, conv, 'queued above with the same name');
+      setCreated(fx, sibling, at(1));
+      mkdirSync(join(fx.deps.filesDir, sibling), { recursive: true });
+      writeFileSync(join(fx.deps.filesDir, sibling, 'notes.txt'), 'sibling bytes');
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(2));
+      mkdirSync(join(fx.deps.filesDir, clicked), { recursive: true });
+      writeFileSync(join(fx.deps.filesDir, clicked, 'notes.txt'), 'clicked bytes');
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200);
+      const newId = body(res).task_id as string;
+      const names = readdirSync(join(fx.deps.filesDir, newId)).sort();
+      assert.equal(names.length, 2, 'both files survive');
+      assert.equal(names.includes('notes.txt'), true, "the clicked prompt keeps its name");
+      assert.equal(names.includes(`${sibling}-notes.txt`), true, 'the sibling copy is prefixed with its task id');
+      assert.equal(readFileSync(join(fx.deps.filesDir, newId, 'notes.txt'), 'utf8'), 'clicked bytes');
+      assert.equal(readFileSync(join(fx.deps.filesDir, newId, `${sibling}-notes.txt`), 'utf8'), 'sibling bytes');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('SA13c: a live-run registry FAULT folds nothing above — fail toward not cancelling (round-2 B)', async () => {
+    const fx = makeFixture({ inboxTopic: LANE });
+    try {
+      const conv = pwaRunningConversation(fx);
+      const sibling = queuedTask(fx, conv, 'queued above');
+      setCreated(fx, sibling, at(1));
+      const clicked = queuedTask(fx, conv, 'the clicked prompt');
+      setCreated(fx, clicked, at(2));
+      // The natural fault: the observations path exists but is not a
+      // directory — readdir throws ENOTDIR straight through readObserved.
+      writeFileSync(join(fx.dir, 'observations'), 'not a directory');
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/tasks/${clicked}/redirect`));
+      assert.equal(res.status, 200, 'the fault never fails the redirect itself');
+      assert.equal(getTask(fx.db, TENANT, sibling)?.state, 'routed', 'the above sibling is left untouched');
+      assert.equal(cancelEvents(fx, sibling).length, 0);
+      assert.equal('folded' in body(res), false, 'nothing folded');
+      assert.equal(
+        getTask(fx.db, TENANT, body(res).task_id as string)?.request_text,
+        'the clicked prompt',
+        'nothing absorbed off an unreadable registry'
+      );
     } finally {
       fx.cleanup();
     }

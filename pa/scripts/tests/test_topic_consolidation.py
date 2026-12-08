@@ -20,10 +20,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import dir_lock_refusal  # noqa: E402
 import topic_consolidation as tc  # noqa: E402
 
 # The +05:30 stamp fixtures below are the configured-offset shape, so this
@@ -1756,6 +1758,90 @@ class RetireGuardTests(TopicConsolidationTestBase):
         retired = [d for d in result['decisions'] if d['action'] == 'area-retired']
         self.assertEqual(len(retired), 1)
         self.assertNotIn('10', self.load_registry()['-100111'])
+
+
+class _OsStandIn:
+    """`os` with a chosen name and mkdir. Patching the real os.name would leak
+    into every other module in the process."""
+
+    def __init__(self, name, mkdir):
+        self.name = name
+        self.mkdir = mkdir
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+class DirLockRefusedMkdirTests(unittest.TestCase):
+    """Both mkdir locks when mkdir answers access-denied instead of "exists"."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix='tc-lock-')
+        self.addCleanup(shutil.rmtree, self.test_dir, ignore_errors=True)
+        self.registry = os.path.join(self.test_dir, 'telegram-topic-names.json')
+        self.lock = os.path.join(self.test_dir, 'queue.json.lock')
+        self.calls = []
+        self.sleeps = []
+
+    def patch_os(self, name, denials):
+        """Deny the first `denials` mkdirs, then delegate. The script does the
+        mkdir and the shared helper reads `os.name`, so both see the stand-in."""
+        def mkdir(path, *args, **kwargs):
+            self.calls.append(path)
+            if len(self.calls) <= denials:
+                raise PermissionError(13, 'Access is denied')
+            return os.mkdir(path, *args, **kwargs)
+
+        stand_in = _OsStandIn(name, mkdir)
+        for target, attr, value in ((tc, 'os', stand_in),
+                                    (dir_lock_refusal, 'os', stand_in),
+                                    (time, 'sleep', self.sleeps.append)):
+            patcher = mock.patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_registry_lock_waits_out_windows_access_denied(self):
+        self.patch_os('nt', 1)
+        lock = self.registry + '.lock'
+        with tc.topic_registry_lock(self.registry):
+            self.assertTrue(os.path.isdir(lock), 'must hold the mkdir lock inside the context')
+        self.assertFalse(os.path.exists(lock), 'release must remove the lock directory')
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.sleeps), 1, 'a denied mkdir must back off before retrying')
+
+    def test_registry_lock_fails_loudly_when_access_denied_persists(self):
+        self.patch_os('nt', 1000)
+        with self.assertRaisesRegex(RuntimeError, 'locked by another writer'):
+            with tc.topic_registry_lock(self.registry):
+                self.fail('must never run unlocked')
+        self.assertEqual(len(self.calls), tc.TOPIC_REGISTRY_LOCK_RETRIES + 1)
+
+    def test_registry_lock_permission_error_propagates_off_windows(self):
+        self.patch_os('posix', 1000)
+        with self.assertRaises(PermissionError):
+            with tc.topic_registry_lock(self.registry):
+                self.fail('must never run unlocked')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_tasks_lock_waits_out_windows_access_denied(self):
+        self.patch_os('nt', 1)
+        self.assertTrue(tc._acquire_topic_tasks_lock(self.lock))
+        self.assertTrue(os.path.isdir(self.lock))
+        tc._release_topic_tasks_lock(self.lock)
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.sleeps), 1, 'a denied mkdir must back off before retrying')
+
+    def test_tasks_lock_gives_up_when_access_denied_persists(self):
+        self.patch_os('nt', 1000)
+        self.assertFalse(tc._acquire_topic_tasks_lock(self.lock))
+        self.assertEqual(len(self.calls), 5)
+
+    def test_tasks_lock_permission_error_propagates_off_windows(self):
+        self.patch_os('posix', 1000)
+        with self.assertRaises(PermissionError):
+            tc._acquire_topic_tasks_lock(self.lock)
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == '__main__':

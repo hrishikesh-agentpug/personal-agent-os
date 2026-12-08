@@ -1384,11 +1384,15 @@ interface ShellEnv {
   logs: string[];
   timers: number;
   capture: boolean;
+  composer: boolean;
+  blockingNodes: unknown[];
+  typedFields: Array<{ value?: unknown; disabled?: boolean; readOnly?: boolean }>;
 }
 
 interface ShellApi {
   LS_UPDATE_ATTEMPTS: string;
   SHELL_UPDATE_MAX_ATTEMPTS: number;
+  SHELL_WRAPPER: boolean;
   shellUpdateDecision: (
     currentVersion: string,
     target: string | undefined,
@@ -1396,28 +1400,59 @@ interface ShellApi {
   ) => { action: string; record: { version: string; attempts: number; logged: boolean } | null };
   readShellUpdateAttempts: () => { version: string; attempts: number; logged: boolean } | null;
   writeShellUpdateAttempts: (r: unknown) => void;
-  updateAndReload: (version?: string) => void;
+  updateAndReload: (version?: string, fromControllerChange?: boolean) => void;
   reloadForNewShell: () => void;
+  shellUpdateInFlight: () => boolean;
+  shellAutoReloadEligible: (wrapper: boolean) => boolean;
+  doShellReload: () => void;
+  setShellControllerHadControl: (v: unknown) => void;
 }
 
 /** One fresh "page": the block evaluated once carries the module-level
  *  shellUpdatePrompted/shellReloadDone flags — a new factory per call
  *  simulates a page load while the fake sessionStorage persists across them
  *  (exactly the cross-page property the ceiling exists for). */
-function shellFns(env: ShellEnv): ShellApi {
+const PLAIN_UA = 'Mozilla/5.0 test';
+const WRAPPER_UA = 'Mozilla/5.0 VoiceInboxApp/1';
+
+/** A stand-in for the page's `document.querySelector` that reads the selector the way the
+ *  app's in-flight check relies on: `.widget[data-widget-kind]` must match an INPUT widget and
+ *  never the out-of-date card (a `.widget` with no data attribute). A node is
+ *  `{ cls: string[], data?: Record<string, unknown> }`, `data` keyed by attribute name. */
+function shellFakeFind(env: ShellEnv, selector: string): unknown {
+  for (const node of env.blockingNodes) {
+    const n = node as { cls?: string[]; data?: Record<string, unknown> } | null;
+    if (!n || typeof n !== 'object' || !Array.isArray(n.cls)) continue;
+    const hit = selector.split(',').some((part) => {
+      const m = /^\.([A-Za-z-]+)(?:\[([a-z-]+)\])?$/.exec(part.trim());
+      if (!m) return false;
+      if (!n.cls!.includes(m[1])) return false;
+      return !m[2] || Object.prototype.hasOwnProperty.call(n.data ?? {}, m[2]);
+    });
+    if (hit) return node;
+  }
+  return null;
+}
+
+function shellFns(env: ShellEnv, ua: string = PLAIN_UA): ShellApi {
   const src = appSrc();
   const slice = sliceFrom(src, 'const LS_UPDATE_PROMPTED', 'function startPolling() {', 'shell-update block');
   const fakeDocument = {
     getElementById: () => null,
+    querySelector: (sel: string) => shellFakeFind(env, sel),
+    querySelectorAll: () => env.typedFields,
     body: { appendChild: () => { env.prompts++; } },
   };
   const fakeWindow = { location: { reload: () => { env.reloads++; } } };
   const factory = new Function(
-    'state', 'h', 'document', 'window', 'sessionStorage', 'setTimeout', 'clientLogFailure', 'SHELL_VERSION',
-    `${slice}\n; return { LS_UPDATE_ATTEMPTS, SHELL_UPDATE_MAX_ATTEMPTS, shellUpdateDecision, readShellUpdateAttempts, writeShellUpdateAttempts, updateAndReload, reloadForNewShell };`,
+    'state', 'h', 'document', 'window', 'sessionStorage', 'setTimeout', 'clientLogFailure', 'SHELL_VERSION', 'navigator',
+    `${slice}\n; return { LS_UPDATE_ATTEMPTS, SHELL_UPDATE_MAX_ATTEMPTS, SHELL_WRAPPER, shellUpdateDecision, readShellUpdateAttempts, writeShellUpdateAttempts, updateAndReload, reloadForNewShell, shellUpdateInFlight, shellAutoReloadEligible, doShellReload, setShellControllerHadControl };`,
   );
   return factory(
-    { get capture() { return env.capture; } },
+    {
+      get capture() { return env.capture; },
+      get composer() { return env.composer ? { items: [] } : null; },
+    },
     (tag: string, attrs: Record<string, unknown> | null, ...children: unknown[]) => ({
       tag,
       attrs: attrs ?? {},
@@ -1432,13 +1467,17 @@ function shellFns(env: ShellEnv): ShellApi {
     () => { env.timers++; return 0; },
     (msg: string) => { env.logs.push(String(msg)); },
     'v176',
+    { userAgent: ua },
   ) as ShellApi;
 }
 
 function shellEnv(store: ShellStore = memStore()): ShellEnv {
-  return { store, prompts: 0, reloads: 0, logs: [], timers: 0, capture: false };
+  return { store, prompts: 0, reloads: 0, logs: [], timers: 0, capture: false, composer: false, blockingNodes: [], typedFields: [] };
 }
 
+// The prompt/ask-first bar survives only in the Android wrapper (WK-7): a plain
+// browser now reloads itself when nothing is in flight. These prompt-ceiling
+// cases therefore run against the wrapper user-agent explicitly.
 describe('shell-update attempt ceiling (WP-13)', () => {
   it('pure decision: first attempt prompts, third suppresses, a new target re-arms', () => {
     const api = shellFns(shellEnv());
@@ -1468,11 +1507,11 @@ describe('shell-update attempt ceiling (WP-13)', () => {
 
   it('persisted across page loads: one prompt then the ceiling goes quiet, logged once', () => {
     const env = shellEnv();
-    shellFns(env).updateAndReload('v177');           // page 1 → prompt, attempts=1
+    shellFns(env, WRAPPER_UA).updateAndReload('v177');           // page 1 → prompt, attempts=1
     assert.equal(env.prompts, 1);
-    shellFns(env).updateAndReload('v177');           // page 2: the session flag suppresses
+    shellFns(env, WRAPPER_UA).updateAndReload('v177');           // page 2: the session flag suppresses
     assert.equal(env.prompts, 1, 'the prompt itself is once-per-session per version');
-    const api3 = shellFns(env);
+    const api3 = shellFns(env, WRAPPER_UA);
     api3.updateAndReload('v177');                    // page 3 → attempt 3 → suppress + log once
     assert.equal(env.logs.length, 1, 'logged once on the suppress transition');
     assert.match(env.logs[0], /shell update attempts exhausted at v177/);
@@ -1487,16 +1526,16 @@ describe('shell-update attempt ceiling (WP-13)', () => {
 
   it('a different target re-arms after suppression across loads', () => {
     const env = shellEnv();
-    for (let i = 0; i < 3; i++) shellFns(env).updateAndReload('v177');
+    for (let i = 0; i < 3; i++) shellFns(env, WRAPPER_UA).updateAndReload('v177');
     assert.equal(env.prompts, 1);
     assert.equal(env.logs.length, 1);
-    shellFns(env).updateAndReload('v178');           // new release → prompt again
+    shellFns(env, WRAPPER_UA).updateAndReload('v178');           // new release → prompt again
     assert.equal(env.prompts, 2, 'a different target version re-arms');
   });
 
   it('the per-session prompt memory does not defeat the ceiling', () => {
     const env = shellEnv();
-    const api = shellFns(env);
+    const api = shellFns(env, WRAPPER_UA);
     api.updateAndReload('v177');                     // shows + marks vi.shell_update_prompted
     assert.equal(env.prompts, 1);
     for (let i = 0; i < 5; i++) api.updateAndReload('v177'); // same page: prompted-flag AND ceiling
@@ -1507,7 +1546,7 @@ describe('shell-update attempt ceiling (WP-13)', () => {
 
   it('sessionStorage failures degrade to in-memory behaviour and never throw', () => {
     const env = shellEnv(throwingStore());
-    const api = shellFns(env);
+    const api = shellFns(env, WRAPPER_UA);
     assert.doesNotThrow(() => {
       api.updateAndReload('v177');
       api.updateAndReload('v177');
@@ -1521,7 +1560,7 @@ describe('shell-update attempt ceiling (WP-13)', () => {
   it('mid-recording defers without burning an attempt', () => {
     const env = shellEnv();
     env.capture = true;
-    const api = shellFns(env);
+    const api = shellFns(env, WRAPPER_UA);
     api.updateAndReload('v177');
     assert.equal(env.timers, 1, 'deferred via setTimeout');
     assert.equal(env.prompts, 0);
@@ -1531,13 +1570,194 @@ describe('shell-update attempt ceiling (WP-13)', () => {
   it('the reload seam goes quiet once attempts are spent, still reloads fresh', () => {
     const env = shellEnv();
     env.store.setItem('vi.shell_update_attempts', JSON.stringify({ version: 'v178', attempts: 3, logged: true }));
-    const api = shellFns(env);
+    const api = shellFns(env, WRAPPER_UA);
     api.reloadForNewShell();
     assert.equal(env.reloads, 0, 'exhausted target → no automatic reload');
     assert.equal(env.logs.length, 0, 'already-logged record does not log again');
     const env2 = shellEnv();
-    shellFns(env2).reloadForNewShell();
+    shellFns(env2, WRAPPER_UA).reloadForNewShell();
     assert.equal(env2.reloads, 1, 'no stored record → reload proceeds');
+  });
+});
+
+// WK-7 (v316): what counts as "work in flight". The out-of-date card's own
+// "Refresh the app" button and the "Could not load" notices are `.widget`
+// blocks with no answer in them; counting them held every update back for as
+// long as they were on screen. Typed text anywhere else on screen is a draft.
+describe('shell update: what counts as work in flight (WK-7, v316)', () => {
+  it('an input widget (one that can hold an answer) is work in flight', () => {
+    const env = shellEnv();
+    env.blockingNodes = [{ cls: ['widget'], data: { 'data-widget-kind': 'secret' } }];
+    assert.equal(shellFns(env).shellUpdateInFlight(), true);
+  });
+
+  it('the out-of-date card and the "Could not load" notices are not', () => {
+    const env = shellEnv();
+    env.blockingNodes = [{ cls: ['widget'] }];
+    assert.equal(shellFns(env).shellUpdateInFlight(), false, 'a .widget with no answer in it must not hold the reload');
+  });
+
+  it('an open sheet or a form set is work in flight', () => {
+    for (const cls of ['sheet', 'formset']) {
+      const env = shellEnv();
+      env.blockingNodes = [{ cls: [cls] }];
+      assert.equal(shellFns(env).shellUpdateInFlight(), true, cls);
+    }
+  });
+
+  it('the out-of-date card carries no answer: it is a plain .widget block', () => {
+    const card = sliceFn(appSrc(), 'invalidWidgetCard');
+    assert.match(card, /class: 'widget' \}/, 'the card root is .widget with no data attribute');
+    assert.doesNotMatch(card, /widgetKind/, 'nothing marks it as an input widget');
+    assert.match(card, /updateAndReload\(\)/, 'its one button asks for the update');
+  });
+
+  it('typed text in a field outside the composer is a draft', () => {
+    const env = shellEnv();
+    env.typedFields = [{ value: '  a note typed in the dock  ' }];
+    assert.equal(shellFns(env).shellUpdateInFlight(), true);
+  });
+
+  it('an empty field, a disabled field or a read-only field with a value is not', () => {
+    const env = shellEnv();
+    env.typedFields = [{ value: '   ' }, { value: 'x', disabled: true }, { value: 'y', readOnly: true }, { value: undefined }];
+    assert.equal(shellFns(env).shellUpdateInFlight(), false);
+  });
+
+  it('when the check itself cannot run, the answer is "in flight"', () => {
+    const env = shellEnv();
+    env.typedFields = null as unknown as ShellEnv['typedFields'];
+    assert.equal(shellFns(env).shellUpdateInFlight(), true);
+  });
+});
+
+// WK-6 (v314, v315): the boot wiring itself. The cases above set the flag by hand; these run the
+// service-worker block of boot(), so a seed that moves or changes cannot pass unnoticed.
+describe('shell update: boot wires the first-activation refusal (WK-6)', () => {
+  /** The `if ('serviceWorker' in navigator) { … }` block of boot(), run against a fake navigator
+   *  so the order of its calls can be read. */
+  function runBootBlock(controller: unknown) {
+    const src = appSrc();
+    const bootAt = src.indexOf('async function boot() {');
+    assert.ok(bootAt !== -1, 'boot() not found in public/app.js');
+    const start = src.indexOf("if ('serviceWorker' in navigator) {", bootAt);
+    const end = src.indexOf('\n  // Cloud-gateway WP-08 (SPEC contract 8)', start);
+    assert.ok(start !== -1 && end !== -1, 'boot(): the service-worker block was not found');
+    const calls: string[] = [];
+    let handler: (() => void) | null = null;
+    const navigatorStub = {
+      serviceWorker: {
+        get controller() { return controller; },
+        register: () => { calls.push('register'); return Promise.resolve({ update: () => Promise.resolve() }); },
+        addEventListener: (type: string, fn: () => void) => { calls.push('listen:' + type); handler = fn; },
+      },
+    };
+    const run = new Function('navigator', 'setShellControllerHadControl', 'updateAndReload', src.slice(start, end));
+    run(
+      navigatorStub,
+      (v: unknown) => { calls.push('seed:' + (v === true)); },
+      (...a: unknown[]) => { calls.push('updateAndReload:' + a.map(String).join(',')); },
+    );
+    return { calls, fire: () => { if (handler) handler(); } };
+  }
+
+  it('a page no worker controls yet is seeded "not controlled" BEFORE sw.js is registered', () => {
+    assert.deepEqual(runBootBlock(null).calls, ['seed:false', 'register', 'listen:controllerchange']);
+  });
+
+  it('a page a worker already controls is seeded "controlled"', () => {
+    assert.equal(runBootBlock({}).calls[0], 'seed:true');
+  });
+
+  it('the controllerchange handler is marked as one, so a first activation can be refused', () => {
+    const b = runBootBlock(null);
+    b.fire();
+    assert.deepEqual(b.calls.slice(3), ['updateAndReload:undefined,true']);
+  });
+});
+
+// WK-6/WK-7: a first-ever activation must not offer an update that is not
+// there, and a plain browser reloads itself onto a live new shell when nothing
+// is in flight — while the Android wrapper keeps the ask-first bar.
+describe('shell update: automatic reload and first activation (WK-6/WK-7)', () => {
+  it('plain browser, nothing in flight → one automatic reload, zero prompts', () => {
+    const env = shellEnv();
+    shellFns(env).updateAndReload('v177');
+    assert.equal(env.reloads, 1, 'plain browser reloads itself');
+    assert.equal(env.prompts, 0, 'no bar on a plain browser');
+    const stored = JSON.parse(env.store.data.get('vi.shell_update_attempts')!);
+    assert.equal(stored.version, 'v177');
+    assert.equal(stored.attempts, 1, 'exactly one attempt counted');
+  });
+
+  it('Android wrapper, nothing in flight → zero reloads, one prompt', () => {
+    const env = shellEnv();
+    shellFns(env, WRAPPER_UA).updateAndReload('v177');
+    assert.equal(env.reloads, 0, 'the wrapper never auto-reloads');
+    assert.equal(env.prompts, 1, 'the ask-first bar is unchanged');
+  });
+
+  it('an open composer → no reload, no prompt, one deferral, no attempt', () => {
+    const env = shellEnv();
+    env.composer = true;
+    shellFns(env).updateAndReload('v177');
+    assert.equal(env.reloads, 0);
+    assert.equal(env.prompts, 0);
+    assert.equal(env.timers, 1, 'exactly one deferral timer');
+    assert.equal(env.store.data.has('vi.shell_update_attempts'), false, 'no attempt burned while deferring');
+  });
+
+  it('an input widget on screen → same as an open composer', () => {
+    const env = shellEnv();
+    env.blockingNodes = [{ cls: ['widget'], data: { 'data-widget-kind': 'text' } }];
+    shellFns(env).updateAndReload('v177');
+    assert.equal(env.reloads, 0);
+    assert.equal(env.prompts, 0);
+    assert.equal(env.timers, 1);
+    assert.equal(env.store.data.has('vi.shell_update_attempts'), false);
+  });
+
+  it('a first activation is not an update (WK-6)', () => {
+    const env = shellEnv();
+    const api = shellFns(env);
+    api.setShellControllerHadControl(false);
+    api.updateAndReload(undefined, true);
+    assert.equal(env.reloads, 0, 'first activation must not reload');
+    assert.equal(env.prompts, 0, 'first activation must not prompt');
+    assert.equal(env.store.data.has('vi.shell_update_attempts'), false, 'no attempt recorded');
+  });
+
+  it('a genuine controllerchange update still lands (WK-6)', () => {
+    const env = shellEnv();
+    const api = shellFns(env);
+    api.setShellControllerHadControl(true);
+    api.updateAndReload(undefined, true);
+    assert.equal(env.reloads, 1, 'a real update still reloads on a plain browser');
+    assert.equal(env.prompts, 0);
+  });
+
+  it('the first activation arms the next one (a later controllerchange is a real update)', () => {
+    const env = shellEnv();
+    const api = shellFns(env);
+    api.setShellControllerHadControl(false);
+    api.updateAndReload(undefined, true);          // first activation → refused
+    assert.equal(env.reloads, 0);
+    api.updateAndReload(undefined, true);          // a real update in the same page → lands
+    assert.equal(env.reloads, 1, 'the claim arms the next controllerchange');
+  });
+
+  it('the ceiling bounds automatic reloads and goes quiet after', () => {
+    const env = shellEnv();
+    shellFns(env).updateAndReload('v177');   // page 1 → reload, attempts=1
+    shellFns(env).updateAndReload('v177');   // page 2 → reload, attempts=2
+    shellFns(env).updateAndReload('v177');   // page 3 → suppress + log once
+    const reloads = env.reloads;
+    assert.ok(reloads > 0 && reloads <= 3, 'at most three automatic reloads');
+    assert.equal(env.logs.length, 1, 'logged once on the suppress transition');
+    assert.match(env.logs[0], /shell update attempts exhausted at v177/);
+    shellFns(env).updateAndReload('v177');   // page 4 → silent
+    assert.equal(env.reloads, reloads, 'silence after exhaustion');
+    assert.equal(env.logs.length, 1, 'no second log for the same version');
   });
 });
 

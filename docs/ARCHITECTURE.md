@@ -113,7 +113,7 @@ report: card|stdout
 - **Report**: `card` → one app card via notifyUser (deduped chain-name+date; legacy `telegram` reads as `card`); or `stdout`.
 - **Validation (strict, on load)**: unknown fields/invalid values rejected; `skill` required; defaults applied.
 
-Example — the shipped `~/.pa/chains/commit-ship.yaml`: `update-brain` (notify) → `commit` (stop) → `push` (retry 3×, backoff 5s, stop) → `push-public` (notify), `report: card`: stage and ship all pending work.
+Example chain shape (`~/.pa/chains/commit-ship.yaml` is an example layout, not a shipped artifact): `update-brain` (notify) → `commit` (stop) → `push` (retry 3×, backoff 5s, stop). The `push` stage is the terminal publish step — branch + PR on the framework repo; `report: card` stages and ships all pending work.
 
 ### CLI
 
@@ -183,7 +183,7 @@ Stale locks (heartbeat > 10 minutes old) are flagged by `pa health` and clearabl
 
 Lock rows are `(resource, agent, pid, heartbeat, contextId?)`. A holder running longer than `PA_HEARTBEAT_STALE_MS` must renew via `startLockRenewal()` and handle its `onLost` callback. A bare `setInterval(updateHeartbeat)` discards the `false` meaning "your row was purged": silent double-occupancy. `startLockRenewal` (the only heartbeat mechanism since 2026-08-23) accepts an optional `client` for dependency-injected callers.
 
-`releaseLock(resource, agent, contextId?, { pid })` scopes the delete. Without `contextId` and `pid` it removes every row for the `(resource, agent)` pair, so a stale holder's cleanup can delete a live same-named holder's lock. Two resources: `git-workflow` (the private tree; declared via `exclusive_resource` by the git-workflow skills and taken directly by `code-fixer.ts`/`self-improver.ts`) and `git-public-workflow` (the derived `pa-public/` tree, taken by `pa public-sync`).
+`releaseLock(resource, agent, contextId?, { pid })` scopes the delete. Without `contextId` and `pid` it removes every row for the `(resource, agent)` pair, so a stale holder's cleanup can delete a live same-named holder's lock. Two resources: `git-workflow` (the private tree; declared via `exclusive_resource` by the git-workflow skills and taken directly by `code-fixer.ts`/`self-improver.ts`) and `git-public-workflow` (the derived `pa-public/` tree, taken by `pa public-sync` — a retired publish path per [`repo-topology.md`](repo-topology.md); the lock code remains for the tooling, which still exists).
 
 Renewal is tri-state (AI-179, 2026-09-03): `renewHeartbeat()` returns `'updated'`/`'row-absent'`/`'write-failed'`. A failed write retries on the `PA_HEARTBEAT_WRITE_RETRY_MS` ladder (default 1 s/5 s/15 s), and a give-up is verified against the row (`peekLockRow`) before `onLost` fires — only a verified row-absence counts as 'purged'.
 

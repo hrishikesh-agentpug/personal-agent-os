@@ -640,10 +640,12 @@ export const DOCS_FILE_BUDGETS: Record<string, RaisedBudget> = {
   },
   // — contract accrual, same never-trim raise-class. Sized measured + 500.
   // Raised 50,496 -> 52,221 (2026-11-28, dynamic CLI metadata wave).
+  // Raised 52,221 -> 52,745 (2026-12-06, prompt-model-steering wave WP4).
   'model-router.md': {
-    budget: 52_221,
-    since: '2026-11-28',
+    budget: 52_745,
+    since: '2026-12-06',
     justification:
+      'prompt-model-steering wave WP4: the § Operator model select section now carries the landed end-to-end contract — three applyManualSelect applications across two functions (row-4 carried-turn re-apply included), per-prompt + creation pick surfaces, block-list model resolution with default fill + PA_ROUTING_MODEL_SOURCE, the unavailable honor word, newest-created_at fold governance — plus the provenance-table OPERATOR_SELECT/MODEL_SOURCE rows and the twelve-column ledger line; the file measured 52,245 at edit time — contract accrual, never-trim raise-class, measured + 500. Previous: ' +
       'dynamic CLI metadata wave (operator directive 2026-11-28, vi-8c1531333eda): the live-roster sentence (Claude Code model catalog, Codex config default + models cache, Kilo --verbose) and the cost-provenance paragraph (what each source publishes, the zero-price rule, coding-plan credits, one relative-cost rule) landed the file at 51721 — contract accrual, never-trim raise-class, measured + 500. Previous: ' +
       'devin usage/quota wave: quota-source + availability-display contract rows; never-trim contract accrual, measured + 500. Raised 2026-11-14, model-capability-SOT wave: capability/roster split subsection (runtime overlay over shipped seed); never-trim contract accrual, measured + 500. Raised 2026-10-29, no-defaults wave WP4: resolution-seam section, contract accrual (team-lead approved) Raised 39,753 -> 41,830 (2026-11-08, fix-everything wave WP-4): the Glance placement, eligibility and shape section landed the file at 41,324. Raised 41,830 -> 43,430 (2026-11-11, router cost+capability wave RC3): selection-judgment-seam section + Devin per-token provenance paragraph landed the file at 42,927 - contract accrual, same never-trim raise-class, measured + 500 Raised 43,430 -> 48,237 (2026-11-14, operator model-select wave): the § Operator model select section (envelope, one-resolver/two-call-sites, chain-vs-pin application, floor-live carrier per Ruling 1, provenance word semantics per Ruling 3) + provenance-table corrections (CONFIDENCE/TIER/OPERATOR_SELECT rows; Thirteen keys; eleven columns) landed the file at 47,737 — contract accrual, never-trim raise-class, measured + 500',
   },

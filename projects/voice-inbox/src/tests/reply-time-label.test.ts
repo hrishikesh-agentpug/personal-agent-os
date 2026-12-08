@@ -114,15 +114,23 @@ describe('reply time label (reply-timestamp brief, 2026-10-28)', () => {
     assert.equal(replyTimestamp({ state: 'running', events: [] }), null);
   });
 
-  it('both render sites call replyTimestamp over replyTimeLabel (source pins)', () => {
-    assert.ok(
-      APP_SRC.includes('const rts = replyTimestamp(task);'),
-      'app.js render sites must consult replyTimestamp(task)'
-    );
+  it('the render sites consult replyTimestamp over replyTimeLabel (source pins, 2026-12-06 turn-timing)', () => {
+    // The earlier-turn recap header keeps the bare reply-time stamp.
     assert.equal(
       (APP_SRC.match(/replyTimeLabel\(rts\)/g) ?? []).length,
-      2,
-      'replyTimeLabel(rts) must be rendered at both the turn card and the earlier-turn header'
+      1,
+      'replyTimeLabel(rts) must remain at the earlier-turn recap header'
+    );
+    // The turn card's site became the turn-timing line, which still runs the
+    // answer through replyTimeLabel inside turnTimingLabel — same format
+    // guarantees, one computation for every answered turn.
+    assert.ok(
+      !APP_SRC.includes("class: 'meta reply-time'"),
+      'the bare .meta.reply-time line is replaced by the .turn-timing line'
+    );
+    assert.ok(
+      APP_SRC.includes('function turnTimingLabel(') && APP_SRC.includes('replyTimeLabel('),
+      'turnTimingLabel must render the reply stamp through replyTimeLabel'
     );
   });
 

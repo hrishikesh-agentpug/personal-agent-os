@@ -38,7 +38,7 @@
 // CHEAP-PUSH LANE (2026-11-01 gateperf wave; vi radius 2026-11-26): before
 // the phases run, the pending diff (`git diff --name-only --no-renames -z
 // <base>...HEAD` in the worktree, where <base> is PA_GATE_BASE when set and
-// resolving, else origin/main) is classified: only docs NO test reads
+// resolving, else <public_remote>/<release_branch>, origin/main when unknown) is classified: only docs NO test reads
 // (plans/, backlog/, root README/LICENSE, scratch md) -> the test suites are
 // SKIPPED (builds still run); other markdown -> 'docs-read': each phase runs
 // only the tests whose source reads docs/CLAUDE.md/SKILL.md/inventory/etc;
@@ -67,6 +67,16 @@
 // reason. Every phase also gets PA_GATE_SHA in its env so run-tests.mjs can
 // do per-file journaling (see run-tests.mjs).
 //
+// EXTRA TESTS ON BASE (branch-merge-flow WP-16 verify, spec 2.8 fixgate): the
+// runner sets PA_GATE_EXTRA_TESTS = JSON array of test-file paths that were
+// red on the gate's base ("plus the files red on M by name"). Applied ONLY
+// when a cheap lane is active: the names are appended to the lane's scoped
+// test-phase command, or run alone when the lane would skip the phase (the
+// red files must re-run even under a docs/tests skip). A FULL gate already
+// runs every file — no injection. --commands test injection stays
+// authoritative (a test-injected phase is never rewritten). Malformed or
+// absent values are ignored (fail-safe: the gate runs exactly as before).
+//
 // CLI: node pa/scripts/gate-push.mjs --worktree <path> [--json]
 //   --worktree <path>   the detached HEAD worktree to gate (required)
 //   --json              print the final journal document as JSON before exit
@@ -81,7 +91,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+// The python interpreter of the py-test phase (branch-merge-flow WP-16): PA_PYTHON when set, else a bare
+// `python` as before. Quoted when the path holds a space.
+function pythonBin(env = process.env) {
+  const p = env.PA_PYTHON && env.PA_PYTHON.trim() !== '' ? env.PA_PYTHON.trim() : 'python';
+  return /\s/.test(p) && !/^".*"$/.test(p) ? `"${p}"` : p;
+}
 
 // Order mirrors CI's DAG — see the header comment. Do NOT reorder.
 // (The bot-build/bot-test phases died with projects/telegram-bot at WP-12.)
@@ -90,7 +107,7 @@ const PHASES = [
   { name: 'vi-build', cwd: 'projects/voice-inbox', command: 'npm run build' },
   { name: 'pa-test', cwd: 'pa', command: 'npm test' },
   { name: 'vi-test', cwd: 'projects/voice-inbox', command: 'npm test' },
-  { name: 'py-test', cwd: '.', command: 'python -m unittest discover -s pa/scripts/tests -p "test_*.py"' },
+  { name: 'py-test', cwd: '.', command: `${pythonBin()} -m unittest discover -s pa/scripts/tests -p "test_*.py"` },
 ];
 
 const LOCK_HASH_FILES = [
@@ -270,7 +287,7 @@ function dedupeSorted(arr) {
 
 function pyDiscoverChain(filenames) {
   return filenames
-    .map((f) => `python -m unittest discover -s pa/scripts/tests -p "${f}"`)
+    .map((f) => `${pythonBin()} -m unittest discover -s pa/scripts/tests -p "${f}"`)
     .join(' && ');
 }
 
@@ -469,6 +486,52 @@ export function journalEntryHonored(entry, phase, effectiveCommand) {
   return effectiveCommand === phase.command;
 }
 
+/** Parse PA_GATE_EXTRA_TESTS (a JSON array of test-file paths — absolute or
+ *  repo-relative, from the base run's per-file journal / gate log). Junk,
+ *  absent or non-array values yield [] (fail-safe: no injection). */
+export function parseExtraTests(env = process.env) {
+  const raw = env.PA_GATE_EXTRA_TESTS;
+  if (typeof raw !== 'string' || raw === '') return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((x) => typeof x === 'string' && x.trim() !== '').map((x) => x.trim());
+  } catch { return []; }
+}
+
+/** Split extra test paths into per-phase BASENAMES ({pa, vi, py}). A path is
+ *  matched by its owning gate-test root; an unclassifiable path lands in EVERY
+ *  test phase (the cheap direction: an npm filter that matches nothing is
+ *  silently ignored, a unittest pattern matching nothing runs zero tests). */
+export function splitExtrasByPhase(paths) {
+  const out = { pa: [], vi: [], py: [] };
+  const seen = { pa: new Set(), vi: new Set(), py: new Set() };
+  const add = (k, base) => { if (!seen[k].has(base)) { seen[k].add(base); out[k].push(base); } };
+  for (const p of paths) {
+    const n = String(p).replace(/\\/g, '/');
+    const base = basename(n);
+    if (n.includes('/pa/scripts/tests/') || n.startsWith('pa/scripts/tests/')) add('py', base);
+    else if (n.includes('/pa/tests/') || n.startsWith('pa/tests/')) add('pa', base);
+    else if (n.includes('projects/voice-inbox/')) add('vi', base);
+    else { add('pa', base); add('vi', base); add('py', base); }
+  }
+  return out;
+}
+
+/** The extras-only command for a lane-skipped test phase (spec 2.8 fixgate:
+ *  the red-on-base files re-run even when the lane would skip the phase). */
+function extrasOnlyCommand(phase, extras) {
+  if (phase.name === 'py-test') return pyDiscoverChain(extras);
+  return `npm test -- ${extras.join(' ')}`;
+}
+
+/** Append the red-on-base names to a lane-scoped test command (python chains
+ *  another unittest discover; npm gains filter tokens). */
+function appendExtrasCommand(phase, command, extras) {
+  if (phase.name === 'py-test') return `${command} && ${pyDiscoverChain(extras)}`;
+  return `${command} ${extras.join(' ')}`;
+}
+
 /** Resolve the lane for this gate from the worktree's git state. The base
  *  ref is PA_GATE_BASE when set and non-empty (2026-11-26: phase work is
  *  never pushed, so origin/main is usually absent on a working branch); a
@@ -476,14 +539,35 @@ export function journalEntryHonored(entry, phase, effectiveCommand) {
  *  origin/main. Returns the plan ({lane, ...}) or null for a FULL gate.
  *  Every git/ref/diff uncertainty logs and falls back to full — the lane is
  *  an optimization, never a risk. */
+/** Default lane base (branch-merge-flow WP-16): `<public_remote>/<release_branch>` from `pa flow config --json`
+ *  (the PA_PUSH_FLOW_PA_CMD seam first, else this checkout's built pa); `origin/main` when the command is
+ *  unavailable or prints anything unexpected. */
+export function defaultBaseRef(env = process.env) {
+  try {
+    const seam = env.PA_PUSH_FLOW_PA_CMD;
+    const entry = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'bin', 'pa.js');
+    const r = seam
+      ? spawnSync(`${seam} flow config --json`, { shell: true, encoding: 'utf8', timeout: 60_000, env })
+      : spawnSync(process.execPath, [entry, 'flow', 'config', '--json'], { encoding: 'utf8', timeout: 60_000, env });
+    if (r.status !== 0) return 'origin/main';
+    const out = String(r.stdout || '');
+    const doc = JSON.parse(out.slice(out.indexOf('{')));
+    const remote = doc && doc.refs && doc.refs.public_remote;
+    const branch = doc && doc.refs && doc.refs.release_branch;
+    return typeof remote === 'string' && remote && typeof branch === 'string' && branch ? `${remote}/${branch}` : 'origin/main';
+  } catch {
+    return 'origin/main';
+  }
+}
+
 function resolveLane(git, worktree, log) {
   const baseRef = process.env.PA_GATE_BASE;
   const usingBase = typeof baseRef === 'string' && baseRef !== '';
-  const ref = usingBase ? baseRef : 'origin/main';
+  const ref = usingBase ? baseRef : defaultBaseRef();
   const target = git(['rev-parse', '--verify', '--quiet', ref]);
   if (target.status !== 0) {
     if (usingBase) log(`cheap-lane: PA_GATE_BASE=${baseRef} does not resolve — full gate`);
-    else log('cheap-lane: no origin/main ref — full gate');
+    else log(`cheap-lane: no ${ref} ref — full gate`);
     return null;
   }
   if (usingBase) log(`cheap-lane: base ${baseRef} (PA_GATE_BASE)`);
@@ -660,6 +744,15 @@ async function runGate(args) {
   // full, so a journal entry says WHICH range it verified.
   if (typeof baseRef === 'string' && baseRef !== '') laneInfo.base = baseRef;
 
+  // Spec 2.8 fixgate extras (red-on-base files): consumed only under an
+  // active lane — a full gate's default command already runs every file.
+  const extraTests = parseExtraTests();
+  const extrasByPhase = splitExtrasByPhase(extraTests);
+  if (extraTests.length > 0) {
+    if (lane) laneInfo.extraTests = extraTests.length;
+    else console.log(`cheap-lane: full gate — ${extraTests.length} extra test(s) already covered by the full command`);
+  }
+
   // Prior greens are re-admitted one by one as they are honored: the written
   // journal never advertises a green the current run did not (re)establish.
   phaseEntries = [];
@@ -675,7 +768,15 @@ async function runGate(args) {
   for (const phase of PHASES) {
     const laneSkip = lane && lane.skip && lane.skip[phase.name];
     const prev = prevGreen.get(phase.name);
-    if (laneSkip) {
+    // The fixgate extras for THIS test phase: only under a lane, never over
+    // a --commands test injection (test injection stays authoritative).
+    const extras = (lane && extraTests.length > 0 && !overrides[phase.name])
+      ? (phase.name === 'pa-test' ? extrasByPhase.pa
+        : phase.name === 'vi-test' ? extrasByPhase.vi
+          : phase.name === 'py-test' ? extrasByPhase.py : [])
+      : [];
+    const extrasOwns = extras.length > 0 && laneSkip;
+    if (laneSkip && !extrasOwns) {
       // A green recorded earlier (any command) is at least as strong as a skip.
       if (prev) {
         console.log(`journal-skip: ${phase.name} (green at ${prev.endedAt})`);
@@ -687,7 +788,14 @@ async function runGate(args) {
       if (journalEnabled) writeJournal(journalPath, sha, startedAt, phaseEntries, laneInfo);
       continue;
     }
-    const spec = overrides[phase.name] || (lane && lane.commands && lane.commands[phase.name]) || phase;
+    let spec = overrides[phase.name] || (lane && lane.commands && lane.commands[phase.name]) || phase;
+    if (extrasOwns) {
+      spec = { cwd: spec.cwd || phase.cwd, command: extrasOnlyCommand(phase, extras) };
+      console.log(`gate: ${phase.name} EXTRA ${extras.length} file(s) red on base (lane would skip)`);
+    } else if (extras.length > 0 && spec.command !== phase.command) {
+      spec = { ...spec, command: appendExtrasCommand(phase, spec.command, extras) };
+      console.log(`gate: ${phase.name} EXTRA ${extras.length} file(s) red on base`);
+    }
     if (journalEntryHonored(prev, phase, spec.command)) {
       console.log(`journal-skip: ${phase.name} (green at ${prev.endedAt})`);
       phaseEntries.push(prev);

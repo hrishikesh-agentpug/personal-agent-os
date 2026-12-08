@@ -303,6 +303,36 @@ export interface GitWorkflowConfig {
   commit?: GitCommitCadence; // default 'end_of_day' when enabled
   report?: GitReportLevel; // default 'quiet' (failures only)
   push?: boolean; // default false — the nightly push arm is opt-in (resolveGitWorkflowCadence)
+  /** Branch-merge-flow ref map (build-spec 2.1); absent keys resolve in resolveTrunkRefs. */
+  refs?: Partial<TrunkRefs>;
+  /** Branch-merge-flow block (build-spec 2.1); resolved by resolveFlow. */
+  flow?: FlowConfig;
+}
+/** Resolved ref map: every key present. */
+export interface TrunkRefs {
+  machine: string;
+  private_remote: string;
+  machine_branch: string;
+  public_remote: string;
+  merge_branch: string;
+  release_branch: string;
+}
+/** `git_workflow.flow` as parsed; every key optional. */
+export interface FlowConfig {
+  role?: 'publisher' | 'peer';
+  public_repo?: string;
+  private_repo?: string;
+  publisher_clone?: string;
+  publisher_push_url?: string;
+  public_identity?: { name: string; email: string };
+  machines?: string[];
+  publisher_machine?: string;
+  scan?: { engine?: 'agy' | 'zclaude'; engine_cmd?: string; jobs?: number };
+  disk_floor_gb?: number;
+  gh_bin?: string;
+  python_bin?: string;
+  caps?: Record<string, number>;
+  nightly?: { start: string; deadline: string };
 }
 // Push cadence: (re-)implemented 2026-11-18 (pushcad wave) per operator directive
 // 2026-11-12 — the daily end-of-day-commit job's push arm is the only scheduled

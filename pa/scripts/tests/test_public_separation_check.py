@@ -155,6 +155,61 @@ class ViolationTests(unittest.TestCase):
         self.assertIn("VIOLATION HISTORY-MSG", r.stdout)
 
 
+class PublishedModeTests(unittest.TestCase):
+    """`published` judges only what a publication carries: the HEAD tree's
+    contents and its tracked paths. It never reads history."""
+
+    def test_published_clean_tree_mode_label_and_zero_commits(self) -> None:
+        fx = GitFixture()
+        fx.commit("generic commit", {"a.txt": "hello\n"})
+        pats = write_patterns(fx.dir, "nothingsynthetic-pub-1\n")
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "published")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mode=published", r.stdout)
+        self.assertIn("commits=0", r.stdout)
+        self.assertIn("violations=0", r.stdout)
+
+    def test_published_planted_content_exits_2(self) -> None:
+        fx = GitFixture()
+        fx.commit("add file", {"a.py": "V = 'synpub-ident-2'\n"})
+        pats = write_patterns(fx.dir, "synpub-ident-2\n")
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "published")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("VIOLATION CONTENT a.py:1", r.stdout)
+        self.assertIn("mode=published", r.stdout)
+
+    def test_published_ignores_cleaned_history_all_still_sees_it(self) -> None:
+        fx = GitFixture()
+        fx.commit("add old", {"old.txt": "synpub-ident-3\n"})
+        fx.commit("cleanup", {"old.txt": "now clean\n"})
+        pats = write_patterns(fx.dir, "synpub-ident-3\n")
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "published")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("violations=0", r.stdout)
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "all")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("VIOLATION HISTORY-CONTENT", r.stdout)
+
+    def test_published_ignores_deleted_path(self) -> None:
+        fx = GitFixture()
+        fx.commit("add", {"synpub-ident-4_config.py": "x\n"})
+        fx.remove("synpub-ident-4_config.py", "remove")
+        pats = write_patterns(fx.dir, "synpub-ident-4\n")
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "published")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("synpub-ident-4", r.stdout)
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "all")
+        self.assertIn("VIOLATION HISTORY-PATH", r.stdout)
+
+    def test_published_ignores_commit_message(self) -> None:
+        fx = GitFixture()
+        fx.commit("add synpub-ident-5", {"a.txt": "ok\n"})
+        pats = write_patterns(fx.dir, "synpub-ident-5\n")
+        r = run_checker(fx.dir, "--patterns", pats, "--mode", "published")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("synpub-ident-5", r.stdout)
+
+
 class BinaryAndBudgetTests(unittest.TestCase):
     def test_binary_blob_skipped_not_crash(self) -> None:
         fx = GitFixture()

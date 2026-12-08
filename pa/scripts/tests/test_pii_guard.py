@@ -680,7 +680,7 @@ class TestCollectTouched(unittest.TestCase):
 
 class TestPushScanCoverage(unittest.TestCase):
     """End-to-end main() in pre-push mode. Every case here is a leak that
-    actually reached github.com/coderexpert123/pa-framework."""
+    actually reached github.com/example-owner/personal-agent-os."""
 
     def setUp(self):
         for lst in (guard.ADDED, guard.TOUCHED_PATHS, guard.TOUCHED_FILES,
@@ -1872,6 +1872,7 @@ class TestStrictMode(StrictBase, unittest.TestCase):
             hb = json.load(f)
         self.assertEqual((hb["judged"], hb["total"], hb["violations"]), (7, 7, 0))
         self.assertTrue(all(row["engine"] == "agy" for row in self.rows()))
+        self.assertTrue(all(row["votes"] == "C" for row in self.rows()))
 
     def test_strict_without_full_fails_loudly_and_never_passes(self):
         # a forgotten --full once fell into the push path and exited 0, silently
@@ -1902,6 +1903,112 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         self.assertIn("verdict=VIOLATIONS", r.stdout)
         self.assertNotIn("reason-xyz", r.stdout + r.stderr)
         self.assertTrue(any(row["reason"] == "reason-xyz" for row in self.rows()))
+
+    def _row_for(self, path):
+        return next(row for row in self.rows()
+                    if any(rng[0] == path for rng in row["ranges"]))
+
+    def test_one_flag_is_cleared_by_two_clean_rereads(self):
+        self.commit_tree(dict(FOUR_DIRS, **{"d2/f.py": "FLUKEMARK = 1\n"}))
+        marker = os.path.join(self.tmp, "fluke-seen").replace("\\", "/")
+        stub = self.stub("agy",
+                         'if grep -q FLUKEMARK "$PF"; then\n'
+                         '  if [ -f "' + marker + '" ]; then echo CLEAN; '
+                         'else echo seen > "' + marker + '"; echo "VIOLATION: fluke-reason"; fi\n'
+                         'else echo CLEAN; fi\n')
+        r = self.strict(stub, "--jobs", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("STRICT RESULT judged=7/7 violations=0 unjudged=0 binary=0 verdict=CLEAN",
+                      r.stdout)
+        self.assertRegex(r.stdout, r"STRICT CONFIRM chunk=[0-9a-f]{8} votes=V-C-C verdict=CLEAN")
+        self.assertNotIn("fluke-reason", r.stdout + r.stderr)
+        row = self._row_for("d2/f.py")
+        self.assertEqual(row["verdict"], "CLEAN")
+        self.assertEqual(row["votes"], "V-C-C")
+        self.assertEqual(row["flagged_reason"], "fluke-reason")
+        self.assertEqual(self.calls(), 7 + 2)
+
+    def test_two_flags_confirm_a_finding(self):
+        self.commit_tree(dict(FOUR_DIRS, **{"d2/f.py": "a = 1\nVIOLMARK = 2\nb = 3\n"}))
+        stub = self.stub("agy", 'if grep -q VIOLMARK "$PF"; then echo "VIOLATION: reason-xyz"; else echo CLEAN; fi\n')
+        r = self.strict(stub, "--jobs", "1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len([ln for ln in r.stdout.splitlines()
+                              if ln.startswith("STRICT VIOLATION ")]), 1)
+        self.assertRegex(r.stdout, r"STRICT CONFIRM chunk=[0-9a-f]{8} votes=V-V verdict=VIOLATION")
+        row = self._row_for("d2/f.py")
+        self.assertEqual(row["verdict"], "VIOLATION")
+        self.assertEqual(row["votes"], "V-V")
+        self.assertEqual(row["reason"], "reason-xyz")
+        self.assertNotIn("reason-xyz", r.stdout + r.stderr)
+        self.assertEqual(self.calls(), 6 + 2)
+
+    def test_tie_with_failed_third_read_keeps_the_flag(self):
+        self.commit_tree(dict(FOUR_DIRS, **{"d2/f.py": "TIE = 1\n"}))
+        tie = os.path.join(self.tmp, "tie-count").replace("\\", "/")
+        stub = self.stub("agy",
+                         'if grep -q TIE "$PF"; then echo x >> "' + tie + '"; '
+                         'tn=$(wc -l < "' + tie + '" | tr -d " ")\n'
+                         '  if [ "$tn" -eq 1 ]; then echo "VIOLATION: tie-reason"; '
+                         'elif [ "$tn" -eq 2 ]; then echo CLEAN; else echo garbled; fi\n'
+                         'else echo CLEAN; fi\n')
+        r = self.strict(stub, "--jobs", "1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"STRICT CONFIRM chunk=[0-9a-f]{8} votes=V-C-x verdict=VIOLATION")
+        row = self._row_for("d2/f.py")
+        self.assertEqual(row["verdict"], "VIOLATION")
+        self.assertEqual(row["votes"], "V-C-x")
+        self.assertEqual(row["reason"], "tie-reason")
+        self.assertEqual(self.calls(), 6 + 6)
+
+    def _seed_old_finding_state(self):
+        """--limit 6 seeds a real header + six CLEAN rows; the rewrite adds an
+        old-format finding (verdict VIOLATION, a reason, no votes key) as the
+        row of the never-judged seventh piece."""
+        self.commit_tree(FOUR_DIRS)
+        r = self.strict(self.stub("agy", "echo CLEAN\n"), "--limit", "6", "--jobs", "1")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        with open(self.state, encoding="utf-8") as f:
+            objs = [json.loads(ln) for ln in f if ln.strip()]
+        header = next(o for o in objs if o.get("header"))
+        seed_rows = [o for o in objs if "chunk" in o]
+        self.assertEqual(len(seed_rows), 6)
+        names = ["README.txt"] + [f"d{i}/f.py" for i in range(6)]
+        files = []
+        for n in names:
+            with open(os.path.join(self.repo, n), encoding="utf-8") as f:
+                files.append((n, f.read()))
+        chunks = guard.strict_build_chunks(files)
+        seeded = {row["chunk"] for row in seed_rows}
+        missing = next(c for c in chunks if c["id"] not in seeded)
+        old_row = {"chunk": missing["id"], "ranges": missing["ranges"], "verdict": "VIOLATION",
+                   "engine": "agy", "ts": header["started"], "reason": "old-reason",
+                   "latency_s": 1.0}
+        with open(self.state, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(header, ensure_ascii=False) + "\n")
+            for row in seed_rows + [old_row]:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return missing["id"]
+
+    def test_old_finding_without_votes_is_read_again(self):
+        missing = self._seed_old_finding_state()
+        _write(self.count, "")
+        r = self.strict(self.stub("agy", "echo CLEAN\n"), "--jobs", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("STRICT RESULT judged=7/7 violations=0 unjudged=0 binary=0 verdict=CLEAN",
+                      r.stdout)
+        self.assertEqual(self.calls(), 1)
+        rows = [row for row in self.rows() if row["chunk"] == missing]
+        self.assertEqual(rows[-1]["verdict"], "CLEAN")
+        self.assertEqual(rows[-1]["votes"], "C")
+
+    def test_same_seeded_state_is_estimated_as_work_still_to_do(self):
+        self._seed_old_finding_state()
+        before = self.calls()
+        r = self.strict(self.stub("agy", "echo CLEAN\n"), "--estimate")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("STRICT ESTIMATE chunks=7 remaining=1", r.stdout)
+        self.assertEqual(self.calls(), before)
 
     def test_kill_then_resume_calls_only_the_remainder(self):
         self.commit_tree(FOUR_DIRS)

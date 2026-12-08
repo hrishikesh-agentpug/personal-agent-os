@@ -19,10 +19,12 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { operatorSelectEnv } from '../../../../pa/dist/src/lib/routing-provenance.js';
+import { modelSourceEnv, operatorSelectEnv } from '../../../../pa/dist/src/lib/routing-provenance.js';
+import { firstManualSelect } from '../../../../pa/dist/src/lib/model-router/dispatch-decision.js';
 import type { LaneDispatchDecision, LaneDispatchInput } from '../../../../pa/dist/src/lib/model-router/dispatch-decision.js';
 import type { ManualSelectResolved } from '../../../../pa/dist/src/lib/model-router/manual-select.js';
 import {
@@ -31,6 +33,10 @@ import {
   type LaneExecutorDeps,
   type LaneExecutorPa,
 } from '../lane-executor.js';
+import { captureLaneSession, isLaneSessionValid, resumeArgsForWorker } from '../../../../pa/dist/src/lib/lane-engine/session-resume.js';
+
+// better-sqlite3 is pa's dependency; load it from there.
+const Database = createRequire(new URL('../../../../pa/package.json', import.meta.url))('better-sqlite3');
 
 interface Fixture {
   dir: string;
@@ -453,6 +459,40 @@ describe('operator model select: prepareLaneDispatch wiring (SPEC §1.10)', () =
     }
   });
 
+  it('RD1: a renamed kilo-dialect worker resumes its own session (real pa session helpers): resumed prompt + -s args', async () => {
+    const fx = makeFixture();
+    const prevPaHome = process.env.PA_HOME;
+    try {
+      const paHomeDir = join(fx.dir, 'pa-cfg');
+      mkdirSync(paHomeDir, { recursive: true });
+      process.env.PA_HOME = paHomeDir;
+      writeFileSync(
+        join(paHomeDir, 'config.yaml'),
+        `workers:\n  - name: localoc\n    command: x\n    args: ['{prompt}']\n    check: x\n    stream_dialect: kilo\n` +
+          `    state_dir: ${JSON.stringify(fx.dir)}\n    state_pattern: opencode.db\n`,
+      );
+      const db = new Database(join(fx.dir, 'opencode.db'));
+      db.exec('CREATE TABLE session (id TEXT PRIMARY KEY, time_archived INTEGER)');
+      db.prepare('INSERT INTO session (id, time_archived) VALUES (?, NULL)').run('ses_rd1');
+      db.close();
+      const session = await captureLaneSession('localoc', { success: true, output: '', exitCode: 0, sessionId: 'ses_rd1' }, 'pwa-0_5-th1');
+      assert.ok(session, 'captured');
+      const pa = makeMsPa(
+        { decision: 'rule', preferredWorker: 'localoc', reason: 'no-block' },
+        { isLaneSessionValid, laneResumeArgsFor: resumeArgsForWorker },
+      );
+      const { prompt, options } = await prepareLaneDispatch(MS_JOB, makeMsDeps(fx, pa), noopLog, { session, drainedText: 'follow-up' });
+      assert.ok(prompt.startsWith('You are continuing a conversation lane'), prompt.slice(0, 200));
+      const getExtraArgs = options.getExtraArgs as (w: { name: string }) => string[] | undefined;
+      assert.deepEqual(getExtraArgs({ name: 'localoc' })?.slice(0, 2), ['-s', 'ses_rd1']);
+      assert.ok(!(getExtraArgs({ name: 'other' }) ?? []).includes('-s'), 'a different worker gets no resume args');
+    } finally {
+      if (prevPaHome === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = prevPaHome;
+      fx.cleanup();
+    }
+  });
+
   it('MS5 (no pick): the dispatch is byte-identical to the pre-seam shape', async () => {
     const fx = makeFixture();
     try {
@@ -478,6 +518,229 @@ describe('operator model select: prepareLaneDispatch wiring (SPEC §1.10)', () =
       assert.deepEqual(sawMap, { 'vi-0123456789ab': null }, 'the raw map still rode the ask');
       assertOptionsEquivalent(a.options, b.options);
       assert.equal(a.prompt, b.prompt, 'the prompt is byte-identical');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
+  // prompt-model-steering WP2 (2026-12-06): the executor must SUPPLY the
+  // ledger created_at clock to the ask (the MS-FS10 pa-side seam proves
+  // decideLaneDispatch CONSUMES taskCreatedAt; these prove the vi CALLER
+  // feeds it), and the per-hop stamp carries the governing RAW envelope
+  // ('unavailable') plus the bare-pick model-source word.
+  it('MS-FS10: the executor supplies taskCreatedAt to the ask, from the readTaskCreatedAt seam', async () => {
+    const fx = makeFixture();
+    try {
+      const CLOCK = { 'vi-0123456789ab': '2026-12-06T10:00:00.000Z' };
+      const decided: LaneDispatchInput[] = [];
+      const pa = makeMsPa(
+        { decision: 'rule', preferredWorker: 'pickw', manualSelect: MS_PICK, reason: 'no-block' },
+        {},
+        (input) => decided.push(input),
+      );
+      const deps = makeMsDeps(fx, pa, {
+        readTaskCreatedAt: async () => CLOCK,
+      });
+      await prepareLaneDispatch(MS_JOB, deps, noopLog);
+      assert.deepEqual(
+        decided[0].taskCreatedAt,
+        CLOCK,
+        'the ledger clock map must ride the decideLaneDispatch input (the live-wiring line for WP1 fold governance)',
+      );
+
+      // Absent seam: the input carries NO taskCreatedAt key — the ask falls
+      // back to the position heuristic, byte-identical to the pre-WP2 shape.
+      const withoutClock: LaneDispatchInput[] = [];
+      const pa2 = makeMsPa(
+        { decision: 'rule', preferredWorker: 'pickw', manualSelect: MS_PICK, reason: 'no-block' },
+        {},
+        (input) => withoutClock.push(input),
+      );
+      await prepareLaneDispatch(MS_JOB, makeMsDeps(fx, pa2), noopLog);
+      assert.equal('taskCreatedAt' in withoutClock[0], false, 'no clock seam ⇒ no taskCreatedAt key');
+      assert.deepEqual(withoutClock[0].manualSelects, { 'vi-0123456789ab': MS_RAW_PICK });
+
+      // A throwing read is fail-open (same posture as readManualSelects):
+      // the ask still runs, clock-less.
+      const threw: LaneDispatchInput[] = [];
+      const pa3 = makeMsPa(
+        { decision: 'rule', preferredWorker: 'pickw', manualSelect: MS_PICK, reason: 'no-block' },
+        {},
+        (input) => threw.push(input),
+      );
+      await prepareLaneDispatch(MS_JOB, makeMsDeps(fx, pa3, {
+        readTaskCreatedAt: async () => { throw new Error('ledger closed'); },
+      }), noopLog);
+      assert.equal('taskCreatedAt' in threw[0], false, 'a throwing clock read degrades to clock-less');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
+  it('MS-FS11: the stamp carries the governing RAW envelope — unavailable on an unresolved pick, no key on Auto', async () => {
+    const fx = makeFixture();
+    try {
+      // A parseable pick exists on the task but the decision carried NO
+      // resolved manualSelect (resolveManualSelect failed — ban/bench/
+      // prefs-disabled): the honest word is 'unavailable', not silence.
+      const pa = makeMsPa(
+        { decision: 'floor', reason: 'no-block' },
+        { firstManualSelect },
+      );
+      const deps = makeMsDeps(fx, pa);
+      const { options } = await prepareLaneDispatch(MS_JOB, deps, noopLog);
+      const getEnv = options.getEnv as (w: { name: string }) => Record<string, string>;
+      assert.equal(
+        getEnv({ name: 'pickw' }).PA_ROUTING_OPERATOR_SELECT,
+        'unavailable',
+        'a parseable pick that did not resolve stamps unavailable',
+      );
+      assert.equal(getEnv({ name: 'other' }).PA_ROUTING_OPERATOR_SELECT, 'unavailable');
+      assert.equal('PA_ROUTING_MODEL_SOURCE' in getEnv({ name: 'pickw' }), false,
+        'no model-source word without a resolved pick');
+
+      // Control: no parseable pick at all (NULL map) ⇒ no key at all — the
+      // Auto silence is byte-identical to the pre-wave shape.
+      const paAuto = makeMsPa({ decision: 'floor', reason: 'no-block' }, { firstManualSelect });
+      const depsAuto = makeMsDeps(fx, paAuto, {
+        readManualSelects: async () => ({ 'vi-0123456789ab': null }),
+      });
+      const auto = await prepareLaneDispatch(MS_JOB, depsAuto, noopLog);
+      const autoEnv = (auto.options.getEnv as (w: { name: string }) => Record<string, string>)({ name: 'pickw' });
+      assert.equal('PA_ROUTING_OPERATOR_SELECT' in autoEnv, false, 'Auto stays silent');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
+  it('MS-FS12: the bare-pick model-source word rides only bare picks (named pick ⇒ no source key)', async () => {
+    const fx = makeFixture();
+    try {
+      // BARE pick (the governing envelope names no model): the resolved pick
+      // carries modelSource (WP1's default-fill) and the word stamps WHY.
+      const bareRaw = '{"cli":"pickw"}';
+      const pa = makeMsPa(
+        {
+          decision: 'router',
+          bag: { candidateOrder: ['pickw', 'other'], hops: [{ worker: 'pickw', model: 'fillm' }, { worker: 'other' }] },
+          manualSelect: { cli: 'pickw', model: 'fillm', modelSource: 'worker-default' },
+          reason: 'dispatch-live',
+        },
+        { firstManualSelect, modelSourceEnv },
+      );
+      const deps = makeMsDeps(fx, pa, {
+        readManualSelects: async () => ({ 'vi-0123456789ab': bareRaw }),
+      });
+      const { options } = await prepareLaneDispatch(MS_JOB, deps, noopLog);
+      const getEnv = options.getEnv as (w: { name: string }) => Record<string, string>;
+      assert.equal(getEnv({ name: 'pickw' }).PA_ROUTING_MODEL_SOURCE, 'worker-default');
+      assert.equal(getEnv({ name: 'pickw' }).PA_ROUTING_OPERATOR_SELECT, 'operator',
+        'a default-filled model is not a pin — the worker honored the pick');
+
+      // NAMED pick (the envelope carries model): no source key — the model is
+      // its own source, covered by the operator-select word.
+      const paNamed = makeMsPa(
+        {
+          decision: 'router',
+          bag: { candidateOrder: ['pickw', 'other'], hops: [{ worker: 'pickw', model: 'pickm' }, { worker: 'other' }] },
+          manualSelect: MS_PICK,
+          reason: 'dispatch-live',
+        },
+        { firstManualSelect, modelSourceEnv },
+      );
+      const depsNamed = makeMsDeps(fx, paNamed);
+      const named = await prepareLaneDispatch(MS_JOB, depsNamed, noopLog);
+      const namedEnv = (named.options.getEnv as (w: { name: string }) => Record<string, string>)({ name: 'pickw' });
+      assert.equal('PA_ROUTING_MODEL_SOURCE' in namedEnv, false, 'a named pick has no model source to stamp');
+
+      // Absent seam: no key ever — byte-identical even on a bare pick.
+      const paNoSeam = makeMsPa(
+        {
+          decision: 'router',
+          bag: { candidateOrder: ['pickw'], hops: [{ worker: 'pickw', model: 'fillm' }] },
+          manualSelect: { cli: 'pickw', model: 'fillm', modelSource: 'worker-default' },
+          reason: 'dispatch-live',
+        },
+        { firstManualSelect },
+      );
+      const depsNoSeam = makeMsDeps(fx, paNoSeam, {
+        readManualSelects: async () => ({ 'vi-0123456789ab': bareRaw }),
+      });
+      const noSeam = await prepareLaneDispatch(MS_JOB, depsNoSeam, noopLog);
+      const noSeamEnv = (noSeam.options.getEnv as (w: { name: string }) => Record<string, string>)({ name: 'pickw' });
+      assert.equal('PA_ROUTING_MODEL_SOURCE' in noSeamEnv, false, 'absent modelSourceEnv seam ⇒ no key');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
+  it('MS-UNAV1 (item 1 + follow-up, 2026-12-07): the marker loses to a SERVED pick — a hop that IS the pick\'s worker reads honored, another hop reads "unavailable"', async () => {
+    const fx = makeFixture();
+    try {
+      // The pick resolved (manualSelect carried — the pin-path tunables and
+      // argv are UNCHANGED) and the decision's consult found the picked
+      // worker unavailable. But the marker is DECISION-time truth: a cooldown
+      // expiring before the cascade attempt makes the pick's worker
+      // legitimately SERVED — that hop must prefer the honor comparison
+      // (actual == pick ⇒ 'operator'). The marker only wins on a hop that is
+      // NOT the pick's worker ('unavailable' — last-event-wins lands that
+      // hop's word when the pick really was skipped).
+      const pa = makeMsPa({
+        decision: 'rule',
+        preferredWorker: 'pickw',
+        manualSelect: MS_PICK,
+        manualSelectUnavailable: true,
+        reason: 'no-block',
+      } as LaneDispatchDecision, { firstManualSelect });
+      const deps = makeMsDeps(fx, pa);
+      const { options } = await prepareLaneDispatch(MS_JOB, deps, noopLog);
+
+      // Behavior is byte-identical: the pick still governs preferredWorker,
+      // the pin-path env model/effort, and the argv.
+      assert.equal(options.preferredWorker, 'pickw');
+      const getExtraArgs = options.getExtraArgs as (w: { name: string }) => string[] | undefined;
+      assert.deepEqual(getExtraArgs({ name: 'pickw' }), ['--model', 'pickm', '--effort', 'high']);
+
+      const getEnv = options.getEnv as (w: { name: string }) => Record<string, string>;
+      assert.equal(getEnv({ name: 'pickw' }).PA_ROUTING_OPERATOR_SELECT, 'operator',
+        'the hop that IS the pick\'s worker prefers the honor comparison over the stale marker');
+      assert.equal(getEnv({ name: 'other' }).PA_ROUTING_OPERATOR_SELECT, 'unavailable',
+        'a hop that is NOT the pick\'s worker reads the marker\'s why-not');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
+  it('MS-UNAV2 (item 1 + follow-up, 2026-12-07): the bare-pick model-source word rides the pick\'s OWN hop only', async () => {
+    const fx = makeFixture();
+    try {
+      // Bare pick (modelSource set) + unavailable marker: on a hop that IS
+      // the pick's worker the fill governed — the source word is truthful
+      // there (and the honor comparison stamps 'operator'); on the OTHER hop
+      // the fill never governed — the word is silenced and the marker's
+      // 'unavailable' wins.
+      const pa = makeMsPa(
+        {
+          decision: 'router',
+          bag: { candidateOrder: ['pickw', 'other'], hops: [{ worker: 'pickw', model: 'fillm' }, { worker: 'other' }] },
+          manualSelect: { cli: 'pickw', model: 'fillm', modelSource: 'worker-default' },
+          manualSelectUnavailable: true,
+          reason: 'dispatch-live',
+        } as LaneDispatchDecision,
+        { firstManualSelect, modelSourceEnv },
+      );
+      const deps = makeMsDeps(fx, pa, {
+        readManualSelects: async () => ({ 'vi-0123456789ab': '{"cli":"pickw"}' }),
+      });
+      const { options } = await prepareLaneDispatch(MS_JOB, deps, noopLog);
+      const getEnv = options.getEnv as (w: { name: string }) => Record<string, string>;
+      assert.equal(getEnv({ name: 'pickw' }).PA_ROUTING_MODEL_SOURCE, 'worker-default',
+        'the fill governed the pick\'s own hop — the source word is truthful there');
+      assert.equal(getEnv({ name: 'pickw' }).PA_ROUTING_OPERATOR_SELECT, 'operator',
+        'the served pick stamps honored on its own hop');
+      assert.equal(getEnv({ name: 'other' }).PA_ROUTING_OPERATOR_SELECT, 'unavailable');
+      assert.equal('PA_ROUTING_MODEL_SOURCE' in getEnv({ name: 'other' }), false,
+        'the fill never governed the other hop — no source word there');
     } finally {
         fx.cleanup();
     }

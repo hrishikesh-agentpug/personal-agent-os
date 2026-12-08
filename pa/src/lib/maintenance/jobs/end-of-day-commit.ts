@@ -5,8 +5,10 @@ import { loadConfig } from '../../../config.js';
 import { checkGitWorkflowAllowed } from '../../git-guard.js';
 import {
   gitRemoteUrl,
+  isDegenerate,
   resolveGitWorkflowEnabled,
   resolveGitWorkflowCadence,
+  resolveTrunkRefs,
 } from '../../git-cadence.js';
 import { runBrainSweep } from '../../brain-sweep.js';
 import { notifyUser } from '../../notify.js';
@@ -49,12 +51,19 @@ const LOCK_AGENT = 'end-of-day-commit';
  *  wrapper does the accounting and pages for the prior run. */
 const STALE_INFLIGHT_MS = 21_600_000;
 
-/** Tolerant read of the wrapper's state file (<PA_HOME>/push-cadence-state.json;
- *  single writer is the wrapper, this job only reads). Missing/corrupt/malformed
- *  fields ⇒ the version-1 default — fail open, never crash. */
-function readPushCadenceState(): { lastDispatchDay: string; lastDispatchAtMs: number; inFlight: boolean } {
+/** The pair key the wrapper derives its state/log paths from (push-cadence.mjs
+ *  `pairPaths`, spec 2.8): `<repo>.<flow>`. */
+function pairOf(id: RepoId, flowName: string): string {
+  return `${id}.${flowName}`;
+}
+
+/** Tolerant read of the wrapper's per-pair state file
+ *  (<PA_HOME>/push-cadence-state.<repo>.<flow>.json; single writer is the
+ *  wrapper, this job only reads). Missing/corrupt/malformed fields ⇒ the
+ *  version-1 default — fail open, never crash. */
+function readPushCadenceState(pair: string): { lastDispatchDay: string; lastDispatchAtMs: number; inFlight: boolean } {
   try {
-    const raw = readFileSync(join(paHome(), 'push-cadence-state.json'), 'utf8');
+    const raw = readFileSync(join(paHome(), `push-cadence-state.${pair}.json`), 'utf8');
     const p = JSON.parse(raw) as Record<string, unknown>;
     return {
       lastDispatchDay: typeof p.lastDispatchDay === 'string' ? p.lastDispatchDay : '',
@@ -91,17 +100,17 @@ async function dispatchPushArm(
   repoRoot: string,
   spawnDep: typeof spawn,
   notifyDep: typeof notifyUser,
-  /** Two-root mode only (WP-13 -> WP-21 argv contract, spec 4.9): the repo this
-   *  dispatch is for, passed as `--repo <framework|profile>`. Absent in single
-   *  mode, where argv is today's exactly. */
-  repoArg?: { id: RepoId; scriptRoot: string },
-  getState: () => ReturnType<typeof readPushCadenceState> = readPushCadenceState,
+  /** Spec 2.9 argv contract: which repo/flow this dispatch is for, how the
+   *  wrapper script is located (the runner is a framework asset, F-relative)
+   *  and whether this config's ref map is degenerate. */
+  plan: { id: RepoId; scriptRoot: string; flowName: string; degenerate: boolean },
+  getState: (pair: string) => ReturnType<typeof readPushCadenceState> = (pair) => readPushCadenceState(pair),
 ): Promise<Record<string, unknown>> {
   const push = resolveGitWorkflowCadence(cfg).push;
   if (!push) return { skipped: 'push-disabled' };
 
-  // Idempotence + in-flight guards against the wrapper's own state file.
-  const state = getState();
+  // Idempotence + in-flight guards against the wrapper's own per-pair state file.
+  const state = getState(pairOf(plan.id, plan.flowName));
   if (state.lastDispatchDay === todayLocal()) return { skipped: 'already-dispatched' };
   if (state.inFlight && Date.now() - state.lastDispatchAtMs < STALE_INFLIGHT_MS) {
     return { skipped: 'push-still-in-flight' };
@@ -118,7 +127,7 @@ async function dispatchPushArm(
         `The nightly push could not be started: ${message}. Local commits stay unpushed; it retries tomorrow night.`,
         {
           severity: 'warn',
-          dedupKey: repoArg?.id === 'profile' ? 'push-cadence-dispatch-failed:profile' : 'push-cadence-dispatch-failed',
+          dedupKey: plan.id === 'profile' ? 'push-cadence-dispatch-failed:profile' : 'push-cadence-dispatch-failed',
           dedupWindowMs: 86_400_000,
         },
       );
@@ -126,14 +135,19 @@ async function dispatchPushArm(
   };
 
   try {
-    const child = spawnDep(
-      process.execPath,
-      repoArg
-        // The runner is a framework asset (always F-relative); cwd is the repo it works on.
-        ? [join(repoArg.scriptRoot, 'pa', 'scripts', 'push-cadence.mjs'), '--repo', repoArg.id]
-        : [join(repoRoot, 'pa', 'scripts', 'push-cadence.mjs')],
-      { detached: true, windowsHide: true, stdio: 'ignore', cwd: repoRoot },
-    );
+    // Spec 2.9: `--repo <r> --flow <f>` name the pair (a degenerate framework
+    // map omits `--repo`, the wrapper's default), `--repo-root` names the work
+    // tree. The wrapper is always a framework asset (scriptRoot-relative);
+    // cwd is the repo it works on.
+    const argv = [join(plan.scriptRoot, 'pa', 'scripts', 'push-cadence.mjs')];
+    if (!(plan.id === 'framework' && plan.degenerate)) argv.push('--repo', plan.id);
+    argv.push('--flow', plan.flowName, '--repo-root', repoRoot);
+    const child = spawnDep(process.execPath, argv, {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      cwd: repoRoot,
+    });
     // Best-effort post-spawn recording: `error` fires when the child cannot be
     // launched at all; `exit` fires non-zero when it launches and dies — the
     // class stdio:'ignore' would otherwise swallow. Listener-only: neither holds
@@ -190,8 +204,17 @@ export async function runEndOfDayCommit(
   const repos = await resolveRepos(__filename, { repoSetFn: deps?.repoSetFn, repoRootFn: deps?.repoRootFn });
   const multi = repos.length > 1;
   const scriptRoot = repos[0].root;
-  let pushState: ReturnType<typeof readPushCadenceState> | undefined;
-  const getPushState = (): ReturnType<typeof readPushCadenceState> => (pushState ??= readPushCadenceState());
+  // One degeneracy verdict per pass (the ref map is config-level, not per repo).
+  const degenerate = isDegenerate(resolveTrunkRefs(cfg));
+  // Memoised PER PAIR: each repo pass reads its own wrapper state file once.
+  const pushState = new Map<string, ReturnType<typeof readPushCadenceState>>();
+  const getPushState = (pair: string): ReturnType<typeof readPushCadenceState> => {
+    const hit = pushState.get(pair);
+    if (hit) return hit;
+    const fresh = readPushCadenceState(pair);
+    pushState.set(pair, fresh);
+    return fresh;
+  };
 
   const runRepo = async (repo: RepoEntry): Promise<MaintenanceJobResult> => {
     const repoRoot = repo.root;
@@ -299,12 +322,15 @@ export async function runEndOfDayCommit(
     //    commit keys above; early skips (config-unreadable / disabled / git-guard /
     //    lock-held) returned before this line and keep their exact legacy shape.
     //    Two-root: `push-cadence.mjs --repo <id>` (spec 4.9; the runner is WP-21's).
+    // Spec 2.9: profile always pushes on `backup`; framework pushes `backup` on a
+    // full ref map and `release` when every ref collapses (degenerate map).
+    const flowName = repo.id === 'profile' ? 'backup' : degenerate ? 'release' : 'backup';
     const pushDetail = await dispatchPushArm(
       cfg,
       repoRoot,
       spawnDep,
       notifyDep,
-      multi ? { id: repo.id, scriptRoot } : undefined,
+      { id: repo.id, scriptRoot, flowName, degenerate },
       getPushState,
     );
     return {

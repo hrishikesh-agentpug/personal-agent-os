@@ -371,7 +371,7 @@ describe('initCommand --provision git_workflow materialization (phase 3, C9)', (
   });
 
   it('a canonical origin prints CANONICAL_ORIGIN_NOTE instead of the fork note and leaves enabled:false', async () => {
-    const repo = await makeGitRepo('https://github.com/coderexpert123/pa-framework.git');
+    const repo = await makeGitRepo('https://github.com/example-owner/personal-agent-os.git');
     process.chdir(repo);
     const opts = provisionOpts(['no', 'yes']);
     await initCommand(opts);

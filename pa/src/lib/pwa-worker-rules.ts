@@ -104,10 +104,11 @@ const MEMBER_SCREENCAST_BULLET =
 const MEMBER_NOTIFY_WATCH_BULLET =
   '- Notifications and watches: `pa ping --title "<short title>" --body "<one plain sentence>"` sends a notification to this account\u2019s own devices only \u2014 use it when something needs the person\u2019s attention and there is nothing to answer (anything you need the person to answer still goes through the question action). `pa watch add --origin-task <task_id> --desc "<what you are waiting for>" --type <file_exists|file_gone|file_newer_than|file_contains|process_gone> [--path <file>] [--pattern <re>] [--pid <n>] [--deadline <duration such as 2h>]` registers a check that reports back into this conversation; a watched file must sit inside this account\u2019s own notes folder (named by PA_MEMBER_SPACE_DIR), so have a background job write its output there when you want to watch it.';
 
-// Member lanes may emit only the question action: watch_job, kb_note and
-// run_skill are refused deterministically in lane-executor.ts.
+// Member lanes may emit the question and kb_note actions: a member kb_note is
+// written to that account's own space. watch_job and run_skill are refused
+// deterministically in lane-executor.ts.
 const MEMBER_META_BULLET =
-  '- Machine actions ride the PA_META envelope: to emit one, end your reply with a single final line [PA_META]: {"actions":[...]} \u2014 single-line JSON, nothing after it. The question action above is {"type":"question","text":"...","options":["..."]}. A member lane accepts only the question action \u2014 any other type comes back as a rejection notice, never a silently dropped action. Omit the envelope otherwise.';
+  '- Machine actions ride the PA_META envelope: to emit one, end your reply with a single final line [PA_META]: {"actions":[...]} \u2014 single-line JSON, nothing after it. The question action above is {"type":"question","text":"...","options":["..."]}. A member lane accepts only the question and kb_note actions. A kb_note is {"type":"kb_note","domain":"...","note":"..."} (domain up to 100 characters, note up to 300) and is saved to this account\u2019s own notes, never another account\u2019s. Any other type comes back as a rejection notice, never a silently dropped action. Omit the envelope otherwise.';
 
 export const PWA_WORKER_RULES_MEMBER = PWA_WORKER_RULES_BULLETS
   .filter((b) => !MEMBER_DROPPED_PREFIXES.some((p) => b.startsWith(p)))

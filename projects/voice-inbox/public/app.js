@@ -154,7 +154,15 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v247: Settings and About open instantly (each section fills as its data arrives, never blocking the page) and a one-tap profile chip in the top bar inside the app and the About pane download link re-points to VoiceInbox-2.0.3 (app.js, styles.css, sw.js).
 // v248: on the phone app the sign-in screen leads with "Sign in with Google"; the pairing code sits behind "Use a pairing code instead" (app.js, sw.js).
 // v249: after a wrong or failed pairing code on the phone app, the sign-in screen reopens with the code field showing; the About download link points to VoiceInbox-2.0.4.apk (launcher profile shortcuts).
-const SHELL_VERSION = 'v303';
+// v308: every finished turn shows one timing line under its answer - asked at, replied at, and how long the turn ran in all (plus "waiting to start" when the queue hold reached a minute), a cancelled or failed turn says so with its span, and each shared part card carries the moment it landed; tapping the line opens a timeline sheet with the whole story on one card - asked, queued, routed, work started, each part as it landed, replied, with the gaps between (app.js, sw.js).
+// v310: a microphone that switches off inside the recording's first second now counts as not started even when the browser hands back a few kilobytes of container data - the one automatic retry, the plain message and the automatic report now really fire in a real browser - and a stop or discard during the retry is honoured, a discard inside the first second is silent (app.js, sw.js).
+// v311: when the browser refuses the second attempt at the microphone late, the take still ends as "the microphone did not start" with its report instead of being kept as a recording, and a second attempt abandoned by a stop or a discard can no longer touch the next recording (app.js, sw.js).
+// v312: the composer model chip in an existing conversation now arms a one-shot pick for the next message only - nothing is PUT and no conversation default is written, and Auto clears an older standing default through the endpoint (app.js, sw.js).
+// v313: a message sent right after Auto cleared an older model default now waits for that clear to finish, so the turn can no longer run on the old default - a failed clear never holds the message back, and a pick chosen just before sending survives (app.js, sw.js).
+// v314: a first-ever open no longer offers an update that is not there, and a plain desktop browser reloads itself onto a new version when nothing is in progress — the Android wrapper keeps the ask-first bar (app.js, sw.js).
+// v315: on a page whose first load had no controller, refusing the first activation now records the page as controlled, so a later controllerchange in that same page lands as a real update instead of being refused too (app.js, sw.js).
+// v316: only a widget that can hold an answer counts as work in flight, so the out-of-date card's own "Refresh the app" button no longer waits forever, and typed text anywhere on screen (a note in the dock, a search, a pairing code) now holds the reload like a draft (app.js, sw.js).
+const SHELL_VERSION = 'v316';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -2012,7 +2020,8 @@ function latestProgressStep(task) {
   const events = (task && task.events) || [];
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
-    if (e && e.kind === 'task.progress' && e.payload && typeof e.payload.step === 'string') {
+    if (e && e.kind === 'task.progress' && e.payload && typeof e.payload.step === 'string'
+      && !e.payload.step.startsWith('Still working \u2014 ')) {
       return e.payload.step;
     }
   }
@@ -4221,14 +4230,20 @@ function answerProvenanceRow(task) {
   if (task.router_steer === 'steer') rows.push(['Correction', 'sent to the task already running']);
   else if (task.router_steer === 'wait') rows.push(['Timing', 'waited for the running task to finish']);
   if (task.router_steer_by === 'operator' && task.router_steer) rows.push(['Decided by', 'you did']);
-  // Operator model select (2026-11-13): the operator's pick vs what actually
-  // served, expanded details only. Own-key lookup (the column is bare TEXT
+  // Operator model select (2026-11-13; prompt-model-steering WP3, 2026-12-06
+  // SPEC §2.5): the operator's pick vs what actually served, expanded details
+  // only, in the pick vocabulary's three words — 'operator' (honored),
+  // 'overridden', and the new 'unavailable' (a parseable pick existed on the
+  // governing task but did not resolve — bans, benches, prefs-disabled,
+  // catalog-less model picks). Own-key lookups (both columns are bare TEXT
   // stored verbatim, so an inherited key must not hit). <X> reads the task's
   // frozen snapshot — the model label through modelDisplay, else the helper;
-  // an unreadable snapshot fails open to the serving model name for both.
+  // operator/overridden fail open to the serving model name for an unreadable
+  // snapshot; 'unavailable' needs the pick's own name to say why-not, so an
+  // unreadable snapshot there renders no row at all (fail-open silent).
   const opSel = Object.prototype.hasOwnProperty.call(task, 'router_operator_select')
     ? task.router_operator_select : null;
-  if (opSel === 'operator' || opSel === 'overridden') {
+  if (opSel === 'operator' || opSel === 'overridden' || opSel === 'unavailable') {
     let pick = null;
     try {
       pick = typeof task.manual_select === 'string' ? JSON.parse(task.manual_select) : null;
@@ -4247,9 +4262,28 @@ function answerProvenanceRow(task) {
         pickLabel = plainWorkerLabel(pick.cli);
       }
     }
-    rows.push(['Your pick', opSel === 'operator'
-      ? 'You asked for ' + pickLabel + ' and it answered'
-      : 'You asked for ' + pickLabel + '; ' + serving + ' answered instead']);
+    let pickText = null;
+    if (opSel === 'operator') {
+      pickText = 'Served on ' + serving + ', as you picked.';
+    } else if (opSel === 'overridden') {
+      pickText = 'You picked ' + pickLabel + '; this turn served on ' + serving + '.';
+    } else if (pick && pick.cli) {
+      pickText = 'You picked ' + pickLabel + ', but it is not available right now.';
+    }
+    if (pickText) {
+      // The bare-pick model-source word (SPEC §2.6): rides ONLY bare picks —
+      // a pick that names a model is its own source. Appended to the pick row;
+      // an absent or foreign word adds nothing.
+      const srcWord = Object.prototype.hasOwnProperty.call(task, 'router_model_source')
+        ? task.router_model_source : null;
+      if (srcWord === 'prefs-row') {
+        pickText += ' Model from your saved setting.';
+      } else if (srcWord === 'worker-default' && servingSplit.model) {
+        const servedName = modelDisplay(task.worker_cli, servingSplit.model).name || servingSplit.model;
+        pickText += ' Model: ' + servedName + ' (its default).';
+      }
+      rows.push(['Your pick', pickText]);
+    }
   }
   // routing-brain-owns-dispatch (2026-10-19): how the resume/fresh decision
   // was made — expanded details only, plain register, own-key lookup (the
@@ -5599,6 +5633,198 @@ function replyTimestamp(task) {
   const answeredStates = ['done', 'answered'];
   if (answeredStates.includes(task.state) && task.updated_at) return task.updated_at;
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Turn timing (2026-12-06 turn-timing) — one always-on readout per finished
+// turn: when it was asked, when the reply landed, how long it ran in all.
+// Pure client-side computation over the data the 4-second poll already
+// delivers; no server change, no new API field. Unparsable or missing stamps
+// degrade quietly: the line is omitted, never rendered as NaN.
+// ---------------------------------------------------------------------------
+
+/** The progress-event filter that counts as work: live_input echoes and
+ *  steer/turn-group markers are never work. ONE predicate, shared by
+ *  workBlock()'s update count and turnTiming()'s work start, so the two
+ *  spans can never diverge. */
+function isWorkProgressEvent(e) {
+  return e && e.kind === 'task.progress'
+    && !(e.payload && typeof e.payload === 'object' && e.payload.live_input)
+    && !isSteerMarkerEvent(e);
+}
+
+/** A bare clock stamp in replyTimeLabel's own words (no date, unpadded
+ *  hour), so every stamp the timing feature shows reads the same. */
+function timingStamp(ms) {
+  return ms === null || ms === undefined ? '' : replyTimeLabel(new Date(ms).toISOString(), ms);
+}
+
+/**
+ * The turn's timing (2026-12-06 turn-timing), computed from the task row:
+ *   askedMs — earliest turn_requests[].created_at on a batched turn (the
+ *     anchor is the LAST message of the batch, so its created_at alone lies),
+ *     else task.created_at (a machine turn's trigger time)
+ *   startMs — first real work step (isWorkProgressEvent), else created_at
+ *   replyMs — replyTimestamp(task) parsed; null without an answer
+ *   endMs   — updated_at on a terminal turn, now on a live one
+ *   queueMs / workMs / totalMs — the spans; null where a bound is unknown
+ */
+function turnTiming(task) {
+  if (!task || typeof task !== 'object') return null;
+  const parse = (v) => { const t = Date.parse(v); return Number.isNaN(t) ? null : t; };
+  let askedMs = null;
+  const reqs = Array.isArray(task.turn_requests) ? task.turn_requests : [];
+  if (reqs.length >= 2) {
+    for (const r of reqs) {
+      const t = parse(r && r.created_at);
+      if (t !== null && (askedMs === null || t < askedMs)) askedMs = t;
+    }
+  }
+  if (askedMs === null) askedMs = parse(task.created_at);
+  let startMs = null;
+  const events = Array.isArray(task.events) ? task.events : [];
+  for (const e of events) {
+    if (isWorkProgressEvent(e)) { startMs = parse(e && e.ts); break; }
+  }
+  if (startMs === null) startMs = parse(task.created_at);
+  const replyIso = replyTimestamp(task);
+  const replyMs = replyIso === null ? null : parse(replyIso);
+  const endMs = isTerminal(task.state) ? parse(task.updated_at) : Date.now();
+  const queueMs = askedMs !== null && startMs !== null ? Math.max(0, startMs - askedMs) : null;
+  const workMs = startMs !== null && endMs !== null ? Math.max(0, endMs - startMs) : null;
+  const totalMs = askedMs !== null && endMs !== null ? Math.max(0, endMs - askedMs) : null;
+  return { askedMs, startMs, replyMs, endMs, queueMs, workMs, totalMs };
+}
+
+/**
+ * The always-on timing line (2026-12-06 turn-timing):
+ *   'Asked 9:04 pm · replied 9:06 pm · 2 min'
+ *   + ' (N of it waiting to start)' only when the queue gap reached 60 s
+ *   'Asked 9:04 pm · stopped after 2 min'   (cancelled)
+ *   'Asked 9:04 pm · failed after 40s'      (failed)
+ * Running turns render no line — their counting work block speaks. Both
+ * stamps go through replyTimeLabel (one clock style on the line; a stamp
+ * not from today carries its date, never a bare time that reads as today),
+ * duration for the spans; '' when a needed stamp is missing.
+ */
+function turnTimingLabel(task, timing, nowMs) {
+  if (!task || !timing || timing.askedMs === null) return '';
+  const asked = replyTimeLabel(new Date(timing.askedMs).toISOString(), nowMs);
+  if (!asked) return '';
+  if (timing.replyMs !== null) {
+    const replied = replyTimeLabel(new Date(timing.replyMs).toISOString(), nowMs);
+    if (!replied || timing.totalMs === null) return '';
+    let label = 'Asked ' + asked + ' · replied ' + replied + ' · ' + duration(timing.totalMs);
+    if (timing.queueMs !== null && timing.queueMs >= 60000) {
+      label += ' (' + duration(timing.queueMs) + ' of it waiting to start)';
+    }
+    return label;
+  }
+  if (task.state === 'cancelled' || task.state === 'failed') {
+    if (timing.totalMs === null) return '';
+    return 'Asked ' + asked + ' · ' + (task.state === 'cancelled' ? 'stopped' : 'failed')
+      + ' after ' + duration(timing.totalMs);
+  }
+  return ''; // a live turn keeps what it has — no fourth line
+}
+
+/**
+ * A part's arrival line (2026-12-06 turn-timing): when it landed and how far
+ * into the turn that was — 'Shared 9:05 pm · 1 minute into the turn'; a part
+ * published after the final answer reads '· N after the answer'. A part has
+ * no work time of its own (the worker is continuous), so nothing here
+ * invents a per-part duration. null when the stamps are missing.
+ */
+function partTimingLabel(part, timing) {
+  if (!part || !timing || timing.askedMs === null) return null;
+  const atMs = Date.parse(part.at);
+  if (Number.isNaN(atMs)) return null;
+  const stamp = timingStamp(atMs);
+  if (!stamp) return null;
+  const span = duration(Math.max(0, atMs - timing.askedMs));
+  if (timing.replyMs !== null && atMs >= timing.replyMs) {
+    return 'Shared ' + stamp + ' · ' + span + ' after the answer';
+  }
+  return 'Shared ' + stamp + ' · ' + span + ' into the turn';
+}
+
+/** The timing line's title: the exact seconds, for long-press/desktop hover
+ *  (2026-12-06 turn-timing). '' when the ask stamp is missing. */
+function turnTimingTitle(timing) {
+  if (!timing || timing.askedMs === null) return '';
+  const secs = (ms) => ms === null || ms === undefined
+    ? '' : new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const parts = ['asked ' + secs(timing.askedMs)];
+  if (timing.replyMs !== null && timing.replyMs !== undefined) parts.push('replied ' + secs(timing.replyMs));
+  if (timing.queueMs !== null && timing.queueMs !== undefined) parts.push('queue ' + duration(timing.queueMs));
+  if (timing.workMs !== null && timing.workMs !== undefined) parts.push('work ' + duration(timing.workMs));
+  return parts.join(' · ');
+}
+
+/** The .turn-timing line node (2026-12-06 turn-timing): null unless the turn
+ *  has a readout (answered, cancelled or failed). A real button — tapping it
+ *  opens the timeline sheet (same suppressClickOnce contract as the other
+ *  tap targets). */
+function turnTimingLineNode(task, conv, timing) {
+  const label = turnTimingLabel(task, timing, Date.now());
+  if (!label) return null;
+  return h('button', {
+    class: 'meta turn-timing', type: 'button', 'aria-label': 'Turn timeline',
+    title: turnTimingTitle(timing),
+    onclick: () => {
+      if (suppressClickOnce) { suppressClickOnce = false; return; }
+      openTimingSheet(task, conv);
+    },
+  }, label);
+}
+
+/**
+ * The timeline sheet's rows (2026-12-06 turn-timing slice 2), pure: null when
+ * the turn has no parsable ask stamp — the sheet must not open on an empty
+ * card. One row per phase the turn actually has, never a placeholder:
+ * Asked, Queued (only at >= 60 s), Routed (only when a routed/rerouted
+ * marker exists), Work started, one row per answer part in `at` order, and
+ * Replied (Stopped / Failed on an unanswered terminal turn). Part rows always
+ * carry their gap from the previous row; the other rows show a gap only once
+ * it reaches 60 s. An unparsable part stamp omits that row alone.
+ */
+function timingSheetRows(task, timing) {
+  if (!task || !timing || timing.askedMs === null) return null;
+  const stamp = (ms) => timingStamp(ms);
+  const gapSince = (t, prev) => (t - prev >= 60000 ? duration(t - prev) : null);
+  const rows = [{ label: 'Asked', stamp: stamp(timing.askedMs), gap: null }];
+  let prev = timing.askedMs;
+  if (timing.queueMs !== null && timing.queueMs >= 60000) {
+    rows.push({ label: 'Queued', stamp: duration(timing.queueMs), gap: null });
+    prev = timing.startMs;
+  }
+  const routed = (Array.isArray(task.events) ? task.events : []).find((e) => e
+    && (e.kind === 'task.routed' || e.kind === 'task.rerouted') && !Number.isNaN(Date.parse(e && e.ts)));
+  if (routed) {
+    const at = Date.parse(routed.ts);
+    rows.push({ label: 'Routed', stamp: stamp(at), gap: gapSince(at, prev) });
+    prev = at;
+  }
+  if (timing.startMs !== null) {
+    rows.push({ label: 'Work started', stamp: stamp(timing.startMs), gap: gapSince(timing.startMs, prev) });
+    prev = timing.startMs;
+  }
+  const parts = Array.isArray(task.answer_parts) ? task.answer_parts : [];
+  for (const part of parts) {
+    if (!part || typeof part.at !== 'string') continue;
+    const at = Date.parse(part.at);
+    if (Number.isNaN(at)) continue; // that row alone is omitted, the rest stay intact
+    const short = partRowText(part);
+    rows.push({ label: '· ' + (short || 'Shared'), stamp: stamp(at), gap: duration(Math.max(0, at - prev)) });
+    prev = at;
+  }
+  const ended = timing.replyMs !== null ? timing.replyMs
+    : (isTerminal(task.state) ? timing.endMs : null);
+  if (ended !== null && ended !== undefined) {
+    const label = timing.replyMs !== null ? 'Replied' : (task.state === 'cancelled' ? 'Stopped' : 'Failed');
+    rows.push({ label, stamp: stamp(ended), gap: gapSince(ended, prev) });
+  }
+  return rows;
 }
 
 /**
@@ -8362,6 +8588,10 @@ function adaptSettingsSnapshot(body) {
         ? [model.price.input, model.price.output] : null,
       costTier: typeof model.cost_tier === 'string' && model.cost_tier ? model.cost_tier : null,
       enabled: model.enabled,
+      // Picker reachability (prompt-model-steering WP3, 2026-12-06): absent
+      // on a stale pre-WP3 cached snapshot ⇒ selectable (fail-open — the
+      // sheet's own retired/enabled checks still gate).
+      selectable: model.selectable !== false,
       key: model.key,
       // toggle_keys folds context variants/aliases onto the visible row — one
       // toggle PATCHes every folded key (brief 03).
@@ -8379,6 +8609,10 @@ function adaptSettingsSnapshot(body) {
       id,
       name,
       enabled,
+      // Picker reachability (prompt-model-steering WP3, 2026-12-06): a
+      // manual_only worker IS selectable; only a prefs-disabled one is not.
+      // Absent on a stale pre-WP3 cache ⇒ selectable (fail-open).
+      selectable: worker.selectable !== false && enabled !== false,
       modelCount,
       usesOwnDefault,
       status: statusClass,
@@ -12531,6 +12765,7 @@ async function refreshConversation() {
   postConversationViewed(conv);
   closeConversationNotifications(conv);
   state.conversation = conv;
+  if (typeof noteHeartbeats === 'function') { noteHeartbeats(conv); paintHeartbeats(); }
   checkSteerOutcomes(conv);
   // OD-1: lazily re-read this conversation's stored recordings (once per id).
   annHydrateConversation(conv).then((n) => { if (n) annRefreshConversation(); }).catch(() => {});
@@ -12860,11 +13095,11 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
       if (notesAct) turnActs.push(notesAct);
     }
     turnActs.push(messageFeedbackButton(task, conv, 'chip'));
-    const rts = replyTimestamp(task);
-    if (rts) {
-      const label = replyTimeLabel(rts);
-      answerParts.push(h('p', { class: 'meta reply-time', title: new Date(Date.parse(rts)).toLocaleString() }, label));
-    }
+    // Turn timing (2026-12-06): the bare reply-time line became the full
+    // readout — asked · replied · total, plus the queue clause at >= 60 s and
+    // the stopped/failed forms. Sits where the bare stamp sat.
+    const turnTimingLine = turnTimingLineNode(task, conv, turnTiming(task));
+    if (turnTimingLine) answerParts.push(turnTimingLine);
     answerParts.push(h('div', { class: 'act-row' }, ...turnActs));
   }
   // AI-234: quick-reply chips under the answer card. Rendered only when the
@@ -12913,6 +13148,13 @@ function renderTurnContent(task, conv, newestAnswered, opts) {
   }
   const partsAfter = turnParts.filter((p) => p.after_final);
   if (partsAfter.length) nodes.push(turnPartsBlock(task, conv, partsAfter));
+  // Turn timing (2026-12-06): a cancelled turn usually has no answer content,
+  // so it never enters the act-row block above — its stopped line still
+  // renders, at the site the timing line would occupy.
+  if (!(answerParts.length || task.result_summary)) {
+    const stopLine = turnTimingLineNode(task, conv, turnTiming(task));
+    if (stopLine) nodes.push(stopLine);
+  }
 
   for (const req of task.input_requests || []) {
     if (req.status === 'pending') {
@@ -14319,19 +14561,52 @@ function newestTurnMarker(task) {
  * waiting one, recording started_instead_as on its task.cancelled event. Fold
  * that cancelled copy away so the message is not shown twice. The copy stays
  * when its replacement is not in the conversation (never hide the only copy).
+ * Hiding a bulk-folded copy is honest ONLY because the redirect carrier's
+ * request text visibly carries every folded prompt's words (the absorption —
+ * routes.ts); one is load-bearing for the other.
+ * Since the bulk redirect (operator ruling 2026-12-07) the server folds EVERY
+ * still-unresolved prompt ABOVE the clicked one the same way, so this fold
+ * removes a whole pending queue — and the ruling's order half lives here too:
+ * prompts still waiting ABOVE the newest replacement render BELOW it, the way
+ * prompts sent after the redirect already do.
  */
 function foldStartedInstead(conv) {
   const allTasks = (conv && conv.tasks) || [];
   if (!allTasks.length) return conv;
   const ids = new Set(allTasks.map((t) => t && t.task_id));
+  const foldedAs = new Set();
   const kept = allTasks.filter((t) => {
     if (!t || t.state !== 'cancelled') return true;
     const ev = (t.events || []).find((e) => e && e.kind === 'task.cancelled'
       && e.payload && e.payload.started_instead_as && ids.has(e.payload.started_instead_as));
+    if (ev) foldedAs.add(ev.payload.started_instead_as);
     return !ev;
   });
   if (kept.length === allTasks.length) return conv;
-  const out = { ...conv, tasks: kept };
+  // The newest replacement is the redirect turn the older waiting prompts
+  // trail (multiple carriers only when the conversation was redirected more
+  // than once; the newest governs).
+  const carriers = kept.filter((t) => t && foldedAs.has(t.task_id));
+  let ordered = kept;
+  if (carriers.length) {
+    const carrier = carriers.reduce((a, b) =>
+      (Date.parse(b.created_at) || 0) > (Date.parse(a.created_at) || 0) ? b : a);
+    const shifted = [];
+    const line = [];
+    let pastCarrier = false;
+    for (const t of kept) {
+      if (t === carrier) {
+        line.push(t, ...shifted);
+        shifted.length = 0;
+        pastCarrier = true;
+        continue;
+      }
+      if (!pastCarrier && t && (isWaitingTask(t) || isPendingFollowup(t))) shifted.push(t);
+      else line.push(t);
+    }
+    ordered = line;
+  }
+  const out = { ...conv, tasks: ordered };
   if (typeof conv.task_count === 'number') {
     out.task_count = Math.max(1, conv.task_count - (allTasks.length - kept.length));
   }
@@ -14702,22 +14977,77 @@ function openRedirectConfirmSheet(ageMinutes, onRedirect, onLetFinish) {
 }
 
 /**
- * The per-conversation model picker (operator model select, 2026-11-13): a
- * cascading sheet — one level at a time (assistant → model → effort), Auto
- * first on every level. Auto at level N writes the envelope WITHOUT that
- * level's key (Auto at level 1 clears the pick to null); choosing an option
- * advances to the next level. A level that resolves PUTs immediately;
- * success updates the caller's conv object and fires onPicked (the chip
- * repaints there); failure keeps the sheet open with a plain notice. The
- * sheet is deliberately SILENT about switch latency (operator decision 3).
- * Roster data: the settings cache only — a cold cache fills ONCE through the
- * same /settings/models read the settings page uses, never a second roster
- * read. Availability marks, never excludes. Same scrim/sheet/sheetTrigger/
+ * The bulk-redirect confirm (operator wording pass 2026-12-07): "Answer
+ * together now" cancels the messages waiting above and answers them in one
+ * turn now — a real cancellation, so it names what it does (the §4c-1 idiom).
+ * Fires only when something is actually waiting above (`count` ≥ 1; the
+ * caller computes it — bulkRedirectCount). The running-turn sentence is
+ * conditional on the client's knowledge (`runningKnown`, round-2 D): it is
+ * claimed only when a running turn is on screen. Same scrim/sheet/
+ * sheetTrigger/armSheetKeyboard shape as openRedirectConfirmSheet.
+ */
+function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', {
+    class: 'sheet', role: 'dialog', 'aria-modal': 'true',
+    'aria-label': 'Answer together now', tabindex: '-1',
+  },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Answer together now?')),
+    h('p', { class: 'sheet-secondary' },
+      'This answers the ' + count + ' message' + (count === 1 ? '' : 's')
+      + ' waiting above together with this one, starting now.'
+      + (runningKnown
+        ? ' The turn currently running stops; a sibling already producing output on its own is left alone.'
+        : '')),
+    h('div', { class: 'act-row' },
+      h('button', {
+        class: 'act act-primary', type: 'button',
+        onclick: () => { closeSheet(); onAnswer(); },
+      }, 'Answer together'),
+      h('button', {
+        class: 'act act-quiet', type: 'button',
+        onclick: closeSheet,
+      }, 'Not now')));
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  sheetEl.focus();
+}
+
+/**
+ * The composer model picker (operator model select, 2026-11-13; TURN-SCOPED
+ * per the operator ruling 2026-12-07 — the pick is "just the model for the
+ * turn"; there is no conversation-default concept in the UI): a cascading
+ * sheet — one level at a time (assistant → model → effort), Auto first on
+ * every level. Auto at level N resolves the envelope WITHOUT that level's
+ * key (Auto at level 1 resolves to null); choosing an option advances to
+ * the next level. Every path is HELD: the pick rides the NEXT send's POST
+ * /tasks `model_select` field (SPEC §2.3) and the composer clears it after
+ * that send — later turns follow the previous turn as before. The ONE
+ * exception is Auto at level 1 over a conversation that ALREADY carries a
+ * standing default (conversation_meta.manual_select, written by an older
+ * build or the API): Auto then CLEARS it through the PUT endpoint
+ * (manual_select: null) so Auto really means automatic again — the endpoint
+ * stays for the API; the UI never writes a PICK through it. A held pick
+ * resolves locally (no failure path); only the Auto-clear PUT can fail, and
+ * failure keeps the sheet open with a plain notice. The sheet is
+ * deliberately SILENT about switch latency (operator decision 3). Roster
+ * data: the settings cache only — a cold cache fills ONCE through the same
+ * /settings/models read the settings page uses, never a second roster read.
+ * Availability marks, never excludes; picker reachability is the snapshot's
+ * own `selectable` flag (prompt-model-steering WP3, 2026-12-06 — a
+ * manual_only worker picks, a prefs-disabled worker and every model row of
+ * a catalog-less worker do not). Same scrim/sheet/sheetTrigger/
  * armSheetKeyboard shape as openStopConfirmSheet.
+ *
+ * opts.currentSel — the chip's current effective pick (the armed hold, else
+ * the conversation's standing default), preseeded into the levels.
  */
 function openModelSelectSheet(conv, opts) {
-  const onPicked = ((opts || {}).onPicked) || null;
-  if (!conv || !conv.conversation_id) return;
+  const o = opts || {};
+  const onPicked = o.onPicked || null;
   if (sheetEl) closeSheet();
   sheetTrigger = document.activeElement;
   scrimEl = h('div', { class: 'scrim' });
@@ -14726,11 +15056,11 @@ function openModelSelectSheet(conv, opts) {
   const bodyEl = h('div', { class: 'menu-rows model-select-levels' });
   const mySheet = h('div', {
     class: 'sheet', role: 'dialog', 'aria-modal': 'true',
-    'aria-label': 'Model for this conversation', tabindex: '-1',
+    'aria-label': 'Model for this message', tabindex: '-1',
   },
     h('div', { class: 'pill-row' },
-      h('span', { class: 'pill' }, 'Model for this conversation'),
-      h('span', { class: 'sheet-secondary' }, 'stays for your next messages here')),
+      h('span', { class: 'pill' }, 'Model for this message'),
+      h('span', { class: 'sheet-secondary' }, 'applies to the next message you send')),
     notice,
     bodyEl);
   sheetEl = mySheet;
@@ -14738,27 +15068,57 @@ function openModelSelectSheet(conv, opts) {
   armSheetKeyboard();
   mySheet.focus();
 
-  const startSel = (conv.manual_select && typeof conv.manual_select === 'object') ? conv.manual_select : null;
+  const startSel = (o.currentSel && typeof o.currentSel === 'object' && o.currentSel.cli)
+    ? o.currentSel
+    : ((conv && conv.manual_select && typeof conv.manual_select === 'object') ? conv.manual_select : null);
   let pickedCli = (startSel && startSel.cli) ? String(startSel.cli) : null;
   let pickedModel = (startSel && startSel.model) ? String(startSel.model) : null;
   let currentLevel = 1;
 
+  // A standing default only exists when the caller handed a conversation AND
+  // that conversation carries one (older build / API write).
+  const hasStandingDefault = !!(conv && conv.manual_select && typeof conv.manual_select === 'object');
+
   async function write(envelope) {
-    try {
-      const res = await api('/conversations/' + encodeURIComponent(conv.conversation_id) + '/model-select', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ manual_select: envelope }),
-      });
-      const sel = (res && res.manual_select !== undefined) ? res.manual_select : envelope;
-      conv.manual_select = sel;
+    // The pick is HELD: it rides the NEXT send's POST /tasks `model_select`
+    // field (SPEC §2.3) — never a PUT, and the conversation default is
+    // never written by the UI. Local resolve: no failure path, so the
+    // notice stays unused on this branch.
+    if (envelope !== null || !hasStandingDefault) {
       closeSheet();
-      if (onPicked) onPicked(sel);
-    } catch (e) {
-      if (e && e.status === 401) return; // the session layer owns expiry
-      notice.textContent = 'Could not save that: ' + ((e && e.message) || 'try again');
-      notice.hidden = false;
+      if (onPicked) onPicked(envelope);
+      return;
     }
+    // Auto at level 1 over a STANDING default: clear it through the PUT
+    // endpoint's ONE writer so Auto really means automatic again. This is
+    // the UI's only PUT, and it writes null, never a pick. The promise is
+    // also the module-level in-flight marker (pendingModelSelectClear): the
+    // send path awaits it before POSTing /tasks, so a send tapped while the
+    // clear is still in flight (sheet dismissed mid-PUT) can never create
+    // the task under the old default (the Auto-then-send race, WP3c
+    // 2026-12-07). The PUT is NOT awaited here — the sheet closes through
+    // the promise's own success path, and a failure shows its plain notice
+    // right here while the marker still reports the failure to the send.
+    const clear = (async () => {
+      try {
+        const res = await api('/conversations/' + encodeURIComponent(conv.conversation_id) + '/model-select', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ manual_select: null }),
+        });
+        conv.manual_select = (res && res.manual_select !== undefined) ? res.manual_select : null;
+        closeSheet();
+        if (onPicked) onPicked(null);
+        return null;
+      } catch (e) {
+        if (e && e.status === 401) return null; // the session layer owns expiry
+        const text = 'Could not save that: ' + ((e && e.message) || 'try again');
+        notice.textContent = text;
+        notice.hidden = false;
+        return text;
+      }
+    })();
+    pendingModelSelectClear = clear;
   }
 
   function optionRow(labelText, secondary, onPick) {
@@ -14779,17 +15139,20 @@ function openModelSelectSheet(conv, opts) {
     if (level === 1) {
       rows.push(autoRow(null));
       for (const c of roster) {
-        if (c.enabled === false) continue;
+        if (c.enabled === false || c.selectable === false) continue;
         const marked = c.statusKind && c.statusKind !== 'ready' ? c.statusText : '';
         rows.push(optionRow(plainWorkerLabel(c.id), marked, () => { pickedCli = c.id; renderLevel(2); }));
       }
-      if (!roster.some((c) => c.enabled !== false)) {
+      if (!roster.some((c) => c.enabled !== false && c.selectable !== false)) {
         rows.push(h('p', { class: 'sheet-secondary' }, 'The assistant list is not available right now.'));
       }
     } else if (level === 2) {
       rows.push(autoRow({ cli: pickedCli }));
       for (const m of ((worker && worker.models) || [])) {
-        if (m.retired || m.enabled === false) continue;
+        // selectable === false covers retired rows, prefs-disabled rows, and
+        // every row of a catalog-less worker (SPEC §2.4/§2.6: that worker
+        // takes a bare {cli} pick only — level 2 offers just Auto).
+        if (m.retired || m.enabled === false || m.selectable === false) continue;
         const parts = [];
         if (m.free) parts.push('free');
         if (m.limitedUntil && Date.parse(m.limitedUntil) > Date.now()) {
@@ -15121,6 +15484,17 @@ function plainGlanceText(text) {
     .trim();
 }
 
+/** A part's one-line text (2026-12-06 turn-timing F2): the ask's question on
+ *  an Ask part, else the title or the text — plain, collapsed, clamped to
+ *  70 chars at a word boundary. ONE derivation shared by turnPartMarker and
+ *  timingSheetRows, so the work-log marker and the timeline sheet can never
+ *  drift apart. */
+function partRowText(part) {
+  const raw = part && part.origin === 'ask' ? String(part.question || '') : String(part.title || part.text || '');
+  const plain = plainGlanceText(raw).replace(/\s+/g, ' ').trim();
+  return plain.length > 70 ? plain.slice(0, 70).replace(/\s+\S*$/, '') + '…' : plain;
+}
+
 /** "You asked: <question>" - the question a Glance answer replied to, in the
  *  operator's own words, cut at a word boundary (never mid-word) when long.
  *  Plain language: no ids. Same wording rule as the answer's own turn, whose
@@ -15175,10 +15549,89 @@ function glanceLinesOf(task) {
  *  collapsed until tapped. */
 const GLANCE_AUTO_OPEN_UNSEEN = true;
 
+// --- Run heartbeat line (2026-12-04) -----------------------------------------
+// One "Last heartbeat · 40s ago" line under a running turn's work block. It
+// updates in place: a heartbeat changes no render signature, so the newest
+// stamps are kept in a map and painted onto the existing line.
+
+const HEARTBEAT_STALE_MS = 5 * 60 * 1000;
+const HEARTBEAT_PAINT_MS = 15000;
+const heartbeatSeen = new Map(); // task_id -> newest proof-of-life, epoch ms
+let heartbeatTicker = null;
+
+/** The old engine heartbeat rows (exact prefix) — hidden, never deleted. */
+function isLegacyHeartbeat(e) {
+  return !!e && e.kind === 'task.progress' && !!e.payload && typeof e.payload.step === 'string'
+    && e.payload.step.startsWith('Still working \u2014 ');
+}
+
+/** max(last_heartbeat_at, newest event ts) in epoch ms; 0 when neither parses. */
+function heartbeatMs(task) {
+  const stamps = [task.last_heartbeat_at, ...(task.turn_requests || []).map((m) => m.last_heartbeat_at),
+    ...(task.events || []).map((e) => e && e.ts)];
+  return stamps.reduce((max, s) => Math.max(max, Date.parse(s) || 0), 0);
+}
+
+function heartbeatText(ms, now) {
+  const age = Math.max(0, now - ms);
+  const secs = Math.floor(age / 1000);
+  const mins = Math.floor(secs / 60);
+  const ago = secs < 60 ? secs + 's' : mins < 60 ? mins + ' min' : Math.floor(mins / 60) + 'h';
+  const stale = age > HEARTBEAT_STALE_MS;
+  return { stale, text: 'Last heartbeat \u00b7 ' + ago + ' ago' + (stale ? ' \u2014 no signal' : '') };
+}
+
+/** Remember the stamps of a freshly fetched conversation. */
+function noteHeartbeats(conv) {
+  for (const t of (conv && conv.tasks) || []) {
+    const ms = heartbeatMs(t);
+    if (ms > (heartbeatSeen.get(t.task_id) || 0)) heartbeatSeen.set(t.task_id, ms);
+  }
+}
+
+/** Repaint every line on screen; stops the ticker once none is left. */
+function paintHeartbeats() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const lines = document.querySelectorAll('.run-heartbeat');
+  for (const el of lines) {
+    const ids = String(el.getAttribute('data-hb-ids') || '').split(' ');
+    const ms = ids.reduce((max, id) => Math.max(max, heartbeatSeen.get(id) || 0), Number(el.getAttribute('data-hb-ms')) || 0);
+    const { stale, text } = heartbeatText(ms, Date.now());
+    el.classList.toggle('run-heartbeat-stale', stale);
+    el.querySelector('.run-heartbeat-text').textContent = text;
+  }
+  if (lines.length === 0 && heartbeatTicker !== null) {
+    clearInterval(heartbeatTicker);
+    heartbeatTicker = null;
+  }
+}
+
+/** The line itself, or null unless the turn is running. */
+function runHeartbeatLine(task) {
+  if (task.state !== 'running') return null;
+  const ms = heartbeatMs(task);
+  if (!ms) return null;
+  if (heartbeatTicker === null) {
+    heartbeatTicker = setInterval(paintHeartbeats, HEARTBEAT_PAINT_MS);
+    if (heartbeatTicker && typeof heartbeatTicker.unref === 'function') heartbeatTicker.unref();
+  }
+  const ids = (task.turn_requests || [task]).map((m) => m.task_id);
+  const { stale, text } = heartbeatText(ms, Date.now());
+  return h('div', {
+    class: stale ? 'run-heartbeat run-heartbeat-stale' : 'run-heartbeat',
+    'data-hb-ids': ids.join(' '), 'data-hb-ms': String(ms),
+  }, h('span', { class: 'run-heartbeat-dot', 'aria-hidden': 'true' }),
+    h('span', { class: 'run-heartbeat-text' }, text));
+}
+
 function workBlock(task, conv) {
   // Phase B: a WAITING message has done no work — its waitingActions row
   // speaks for it (the marker lines show once it has landed).
   if (isWaitingTask(task)) return null;
+  // Old engine heartbeat rows never render (workBlock is sliced by tests, hence typeof).
+  if (typeof isLegacyHeartbeat === 'function' && (task.events || []).some(isLegacyHeartbeat)) {
+    task = { ...task, events: task.events.filter((e) => !isLegacyHeartbeat(e)) };
+  }
   const events = task.events || [];
   if (events.length === 0) return null;
   // Glance lines (2026-11-10) sit after the newest event at or before their
@@ -15255,9 +15708,9 @@ function workBlock(task, conv) {
     }
   }
   // WP-5: live_input echoes render as work lines but never count as updates.
-  const progress = events.filter((e) => e && e.kind === 'task.progress'
-    && !(e.payload && typeof e.payload === 'object' && e.payload.live_input)
-    && !isSteerMarkerEvent(e));
+  // Turn timing (2026-12-06): the filter is the shared isWorkProgressEvent
+  // predicate — one definition for the update count and the timing readout.
+  const progress = events.filter(isWorkProgressEvent);
   // Span: a finished task measures its own work; a live one counts up.
   const startIso = progress.length ? progress[0].ts : task.created_at;
   const endMs = isTerminal(task.state) ? Date.parse(task.updated_at) : Date.now();
@@ -15358,7 +15811,7 @@ function workBlock(task, conv) {
     },
   }, isLive ? h('span', { class: 'live-dot', 'aria-hidden': 'true' }) : null,
      chevron(12, 'currentColor', 'M9 6l6 6-6 6', 'work-chevron tone-faint'), h('span', { class: 'meta' }, label));
-  return h('div', null, toggle, log);
+  return h('div', null, toggle, log, typeof runHeartbeatLine === 'function' ? runHeartbeatLine(task) : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -16537,7 +16990,7 @@ function newClientRequestId() {
   return '';
 }
 
-async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout }) {
+async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect }) {
   // P6: the surface hint — which device class the operator ASKED from, read
   // once here because this is the only moment it is knowable. `<= 680` is the
   // CSS phone breakpoint (`@media (max-width: 680px)`), not a second number:
@@ -16549,6 +17002,11 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
   const surface = window.innerWidth <= 680 ? 'phone' : 'desktop';
   const device = deviceMetaFields();
   const clientRequestId = newClientRequestId();
+  // prompt-model-steering WP3 (2026-12-06 SPEC §2.3): a held operator pick —
+  // the per-prompt override or the creation selector — rides the SAME body
+  // shapes as an envelope object (JSON body field) or its JSON-string form
+  // (the multipart value part the server's validate-and-degrade gate reads).
+  // Absent ⇒ today's payload byte-identically.
   let body;
   if (blob || (files && files.length > 0)) {
     // Mirror of the relay's MAX_BODY_BYTES (90 MiB): refuse before uploading anything.
@@ -16565,6 +17023,9 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
       if (continuesTaskId) fd.append('continues', continuesTaskId);
       if (steer) fd.append('steer', steer);
       if (intent) fd.append('intent', intent);
+      if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
+        fd.append('model_select', JSON.stringify(modelSelect));
+      }
       fd.append('shell', SHELL_VERSION);
       if (feedbackAbout) fd.append('feedback_about', feedbackAbout);
       fd.append('surface', surface);
@@ -16589,6 +17050,9 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
     if (continuesTaskId) payload.continues = continuesTaskId;
     if (steer) payload.steer = steer;
     if (intent) payload.intent = intent;
+    if (modelSelect && typeof modelSelect === 'object' && modelSelect.cli) {
+      payload.model_select = modelSelect;
+    }
     payload.shell = SHELL_VERSION;
     if (feedbackAbout) payload.feedback_about = feedbackAbout;
     payload.surface = surface;
@@ -16867,9 +17331,10 @@ function scheduledCard(conv) {
  *  (2026-11-04): a stale waiting member with NO live sibling reads Delayed —
  *  the sweep that should have started it failed. STEER_WAITING_LABEL stays as
  *  the python marker-summary twin (task_steer.py) and the card's tooltip.
- *  The start button says "Redirect now", not "Start now": it STOPS the
- *  running work (POST /tasks/:id/redirect), and an action that interrupts
- *  something names what it does. */
+ *  The start button says "Answer together now" (operator wording pass
+ *  2026-12-07): it cancels this prompt AND everything still waiting above it
+ *  and answers them in one turn now (POST /tasks/:id/redirect) — with a
+ *  confirm naming the count when something is actually waiting above. */
 function waitingActions(task, conv) {
   const busy = (conv && conv.tasks || []).some(t => t && t.task_id !== task.task_id && (t.state === 'running' || t.state === 'transcribing' || t.state === 'awaiting_input'));
   const stale = Date.now() - Date.parse(task && task.updated_at) > DELAYED_WINDOW_MS;
@@ -16885,17 +17350,59 @@ function waitingActions(task, conv) {
       h('span', { class: 'pill waiting-pill' }, pill),
       hint ? h('p', { class: 'meta waiting-label' }, hint) : null,
       h('div', { class: 'waiting-acts' },
-        h('button', { class: 'waiting-act', type: 'button', onclick: () => startWaitingNow(task) }, 'Redirect now'),
+        h('button', {
+          class: 'waiting-act', type: 'button',
+          onclick: () => startWaitingNow(task, conv),
+          // Count-aware (operator wording pass, round 2): with messages
+          // waiting above this one the tap answers them TOGETHER; with
+          // nothing above it is the unchanged single-prompt redirect.
+        }, bulkRedirectCount(task, conv) > 0 ? 'Answer together now' : 'Redirect now'),
         h('button', { class: 'waiting-act', type: 'button', onclick: () => cancelWaiting(task) }, 'Cancel'))));
 }
 
-async function startWaitingNow(task) {
-  try {
-    const body = await api('/tasks/' + encodeURIComponent(task.task_id) + '/redirect', { method: 'POST' });
-    if (body && body.task_id) trackSteer(body.task_id);
-    await refreshConversation();
-  } catch (e) {
-    if (e.status !== 401) showNotice('Could not start it now: ' + e.message);
+/** The messages an "Answer together now" tap would fold: every unresolved
+ *  prompt above this one in send order, minus undecided drafts the operator
+ *  never sent (followup still new/deciding). Running/transcribing siblings
+ *  are never candidates (server twins: routes.ts redirectWaitingHandler,
+ *  which also excludes physically live runs — the client cannot see those,
+ *  so this count is the tap's best estimate). */
+function bulkRedirectCount(task, conv) {
+  const tasks = (conv && conv.tasks) || [];
+  let above = true;
+  let n = 0;
+  for (const t of tasks) {
+    if (!t) continue;
+    if (t.task_id === task.task_id) { above = false; continue; }
+    if (!above) continue;
+    if (t.state !== 'received' && t.state !== 'routed' && t.state !== 'awaiting_input') continue;
+    if (t.followup && (t.followup.state === 'new' || t.followup.state === 'deciding')) continue;
+    n += 1;
+  }
+  return n;
+}
+
+async function startWaitingNow(task, conv) {
+  const aboveCount = bulkRedirectCount(task, conv);
+  const proceed = async () => {
+    try {
+      const body = await api('/tasks/' + encodeURIComponent(task.task_id) + '/redirect', { method: 'POST' });
+      if (body && body.task_id) trackSteer(body.task_id);
+      await refreshConversation();
+    } catch (e) {
+      if (e.status !== 401) {
+        // Count-aware (operator wording pass, round 2): the N=0 tap is the
+        // unchanged single-prompt redirect and keeps its original wording.
+        showNotice((aboveCount > 0 ? 'Could not answer together now: ' : 'Could not start it now: ') + e.message);
+      }
+    }
+  };
+  if (aboveCount > 0) {
+    // The running-turn sentence is conditional on the client's knowledge
+    // (round-2 D): only claim a stop when a running turn is on screen.
+    const runningKnown = ((conv && conv.tasks) || []).some((t) => t && t.state === 'running');
+    openBulkRedirectConfirmSheet(aboveCount, runningKnown, proceed);
+  } else {
+    await proceed();
   }
 }
 
@@ -17175,6 +17682,31 @@ function openFollowupSheet(task, conv) {
   sheetEl.focus();
 }
 
+/** The turn's timeline sheet (2026-12-06 turn-timing slice 2): the whole
+ *  story on one card — asked, queued, routed, work started, each part as it
+ *  landed, replied. Same bottom-sheet chrome as the other sheets; a turn
+ *  with no parsable stamps never reaches here (the timing line is the only
+ *  way in, and it does not render without a readout). */
+function openTimingSheet(task, conv) {
+  const rows = timingSheetRows(task, turnTiming(task));
+  if (!rows || rows.length === 0) return;
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', {
+    class: 'sheet timing-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Turn timeline', tabindex: '-1',
+  },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Turn timeline')),
+    h('div', { class: 'timing-rows' }, ...rows.map((r) => h('div', { class: 'timing-row' },
+      h('span', { class: 'timing-label' }, r.label),
+      h('span', { class: 'timing-stamp' }, r.stamp),
+      r.gap ? h('span', { class: 'timing-gap' }, '+' + r.gap) : null))));
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  sheetEl.focus();
+}
+
 /** Edit a waiting follow-up's words in place. A correction still counting
  *  down is held first (undo → After this), so the old words never go out
  *  while the operator types; Save (or Cancel) then redirects with the words
@@ -17332,6 +17864,11 @@ function turnPartNode(task, conv, part) {
     kids.push(h('p', { class: 'answer answer-heading' }, h('strong', null, part.title.trim())));
   }
 
+  // Turn timing (2026-12-06): the part's arrival line sits directly under the
+  // part's lead-in or title. An Ask keeps its foot line below, untouched.
+  const partTiming = partTimingLabel(part, turnTiming(task));
+  if (partTiming) kids.push(h('p', { class: 'meta part-timing', title: String(part.at || '') }, partTiming));
+
   kids.push(...renderAnswerNodes(stripProducerLogLines(part.text), task.task_id));
 
   if (part.origin === 'ask') {
@@ -17346,9 +17883,7 @@ function turnPartNode(task, conv, part) {
  *  tap scrolls to the part in the answer region. */
 function turnPartMarker(part) {
   const at = String(part.at || '');
-  const raw = part.origin === 'ask' ? String(part.question || '') : String(part.title || part.text || '');
-  const plain = plainGlanceText(raw).replace(/\s+/g, ' ').trim();
-  const short = plain.length > 70 ? plain.slice(0, 70).replace(/\s+\S*$/, '') + '…' : plain;
+  const short = partRowText(part);
   const label = part.origin === 'ask' ? ' You asked: “' + short + '” ↓' : ' Shared: ' + short + ' ↓';
   return h('div', {
     class: 'work-line fu-mark', role: 'button', tabindex: '0',
@@ -17527,28 +18062,88 @@ function manualSelectChipLabel(sel) {
   return parts.join(' · ');
 }
 
+// The ONE in-flight conversation-default clear (the Auto-over-standing-default
+// PUT, the UI's only write through the /model-select endpoint). Set by the
+// sheet's write path, consumed by the send path (WP3c, 2026-12-07).
+let pendingModelSelectClear = null;
+
+/** The held pick THIS send rides (WP3c): the reply hold or the creation
+ *  hold — exactly one can be armed at a time. Null when nothing is armed. */
+function composerHeldPick(composer) {
+  return composer.promptSelect || composer.creationSelect;
+}
+
+/** The one-shot clear (WP3c): the pick rode a successful send, both hold
+ *  slots drop. Never called on a failed send — the pick survives and rides
+ *  the retry. */
+function clearComposerHeldPick(composer) {
+  composer.promptSelect = null;
+  composer.creationSelect = null;
+}
+
+/** The send path's gate on the in-flight default clear (WP3c, 2026-12-07):
+ *  a send tapped while the Auto-over-standing-default PUT is still in flight
+ *  (sheet dismissed mid-PUT) WAITS here, so the task can never be created
+ *  under the old default. Resolves null when nothing is pending, the clear
+ *  succeeded, or the session layer owns the failure (401); resolves the
+ *  plain failure notice text when the clear failed — the caller surfaces it
+ *  and the send proceeds either way. The marker is consumed on the read. */
+async function awaitModelSelectClear() {
+  if (!pendingModelSelectClear) return null;
+  const notice = await pendingModelSelectClear;
+  pendingModelSelectClear = null;
+  return notice;
+}
+
 /**
- * The composer's model chip (operator model select, 2026-11-13): shows the
- * conversation's pinned pick and opens the cascade sheet on tap. `holder`
- * is the mutable composer object whose .conv the sheet updates — the chip
- * repaints from the sheet's onPicked hook, never a local copy. onChange
- * fires after every successful pick (the composer's repaint hook).
+ * The composer's model chip (operator model select, 2026-11-13; TURN-SCOPED
+ * per the operator ruling 2026-12-07): shows what the NEXT send will use and
+ * opens the cascade sheet on tap. `holder` is the mutable composer object —
+ * the chip repaints from the sheet's onPicked hook, never a local copy.
+ * onChange fires after every pick (the composer's repaint hook).
+ *
+ * The pick is held ONE-SHOT on the composer and rides the next send's POST
+ * /tasks `model_select` field (SPEC §2.3); the composer clears it after the
+ * send. A NEW conversation holds it on creationSelect; an existing one holds
+ * it on promptSelect (the per-prompt slot) — the conversation default is
+ * never written by the UI. With nothing armed the label falls back to the
+ * conversation's standing default (conversation_meta.manual_select, from an
+ * older build or the API), so it always names what the next turn will use.
  */
 function composerModelChip(holder, onChange) {
   const conv = holder.conv || null;
+  const creation = !(conv && conv.conversation_id);
+  const current = () => (creation ? holder.creationSelect
+    : (holder.promptSelect || (conv && conv.manual_select)));
   const label = h('span', { class: 'composer-model-chip-label' },
-    manualSelectChipLabel(conv && conv.manual_select));
+    manualSelectChipLabel(current()));
   const paint = (sel) => {
     label.textContent = manualSelectChipLabel(sel);
-    chip.setAttribute('aria-label', 'Model for this conversation: ' + label.textContent + ' — tap to change');
+    chip.setAttribute('aria-label', 'Model for this message: ' + label.textContent + ' — tap to change');
   };
   const chip = h('button', {
     class: 'composer-model-chip cap-bar-steer', type: 'button',
-    'aria-label': 'Model for this conversation: ' + label.textContent + ' — tap to change',
-    title: 'Model for this conversation',
-    onclick: () => openModelSelectSheet(conv, {
-      onPicked: (sel) => { paint(sel); if (onChange) onChange(sel); },
-    }),
+    'aria-label': 'Model for this message: ' + label.textContent + ' — tap to change',
+    title: 'Model for this message',
+    onclick: () => {
+      // The slot's value when THIS sheet opened: a late resolution from an
+      // in-flight default clear (Auto over a standing default, sheet dismissed
+      // mid-PUT — WP3c 2026-12-07) applies its null only when the slot still
+      // holds what it held then, so a pick armed through a later sheet
+      // survives the stale clear.
+      const heldAtOpen = creation ? holder.creationSelect : holder.promptSelect;
+      openModelSelectSheet(conv, {
+        currentSel: current(),
+        onPicked: (sel) => {
+          if (sel === null
+            && heldAtOpen !== (creation ? holder.creationSelect : holder.promptSelect)) return;
+          if (creation) holder.creationSelect = sel;
+          else holder.promptSelect = sel;
+          paint(sel);
+          if (onChange) onChange(sel);
+        },
+      });
+    },
   }, label);
   return chip;
 }
@@ -17592,6 +18187,13 @@ function openComposer(opts) {
     continuesTaskId,
     feedback: fb,
     items: [],
+    // prompt-model-steering WP3 (SPEC §2.3; turn-scoped, operator ruling
+    // 2026-12-07): the model pick HELD for the NEXT send — promptSelect on a
+    // reply, creationSelect on a new conversation's first send. One-shot:
+    // the send reads it into the POST /tasks `model_select` field and
+    // clears both slots after success.
+    promptSelect: null,
+    creationSelect: null,
     steer: steerable ? (o.steer || replySteerMode(o.conv)) : undefined,
     intent: fuMode ? 'auto' : undefined,
     steerPicked: false,
@@ -17905,13 +18507,22 @@ function openComposer(opts) {
 
   // The model chip (operator model select, 2026-11-13): one reply-context
   // chip beside the steer control — it shows the conversation's pinned pick
-  // and opens the cascade sheet. Feedback captures carry no conversation,
-  // fresh conversations have nothing to pin to. It rides pillChildren (the
-  // pinned pill-row literal `...pillChildren, steerChip, closeBtn` stays
+  // and opens the cascade sheet. Feedback captures carry no conversation.
+  // prompt-model-steering WP3 (2026-12-06 SPEC §2.3): the chip now also
+  // mounts on a NEW conversation as the creation selector (held, rides the
+  // creation payload), and replies gain the per-prompt chip beside it —
+  // the next send only, one-shot. They ride pillChildren (the pinned
+  // pill-row literal `...pillChildren, steerChip, closeBtn` stays
   // byte-identical — phone-fixes pin), so the DOM order is
-  // pill, context, model chip, steer chip, close.
+  // pill, context, model chip, prompt chip, steer chip, close.
   let modelChip = null;
-  if (!fb && isReply && o.conv) {
+  if (!fb) {
+    // ONE model button per composer (operator rulings 2026-12-07): the pick
+    // is TURN-SCOPED — held one-shot for the NEXT send (promptSelect on a
+    // reply, creationSelect on a new conversation), never a standing
+    // default. With nothing armed the chip names what the next turn will
+    // use anyway: the conversation's standing default, if an older build or
+    // the API wrote one.
     modelChip = composerModelChip(composer);
     pillChildren.push(modelChip);
   }
@@ -18051,6 +18662,13 @@ function openComposer(opts) {
           }
         }
       }
+      // WP3c (2026-12-07): an in-flight Auto-clear of the conversation's
+      // standing default gates the send — the task must never be created
+      // under the old default (sheet dismissed mid-PUT, Send tapped). A
+      // failed clear never blocks the message: its plain notice surfaces
+      // here and the send proceeds on whatever the server still holds.
+      const clearNotice = await awaitModelSelectClear();
+      if (clearNotice) showNotice(clearNotice);
       const body = await createTask({
         text,
         blob,
@@ -18060,6 +18678,10 @@ function openComposer(opts) {
         steer,
         intent,
         feedbackAbout: composer.feedback ? composer.feedback.about : undefined,
+        // prompt-model-steering WP3 (SPEC §2.3): a held pick rides THIS send
+        // only — the per-prompt pick on a reply, the creation pick on a new
+        // conversation. Exactly one can be armed; both clear after the send.
+        modelSelect: composerHeldPick(composer),
       });
       const wasFeedback = !!composer.feedback;
       const continues = composer.continuesTaskId;
@@ -18067,6 +18689,7 @@ function openComposer(opts) {
       // close, or closeComposer would announce a discarded draft over the
       // success notice.
       composer.items.length = 0;
+      clearComposerHeldPick(composer);
       field.value = '';
       stopTakePreview();
       closeComposer(); // only after success — a failed send keeps every part
@@ -18466,6 +19089,11 @@ async function sendMicDiagReport(facts, conv) {
       + ' permission=' + facts.permission
       + ' retry1=' + facts.retry1
       + ' retry2=' + facts.retry2
+      // Shell v313: the zero-audio path's facts carry the dead take's byte
+      // count and elapsed time (the figures the v310 fix was built around) —
+      // render them whenever the producer supplied them.
+      + (facts.bytes !== undefined ? ' bytes=' + facts.bytes : '')
+      + (facts.elapsed_ms !== undefined ? ' elapsed_ms=' + facts.elapsed_ms : '')
       + ' secure=' + facts.secure
       + ' wrapper=' + facts.wrapper
       + ' shell=' + SHELL_VERSION
@@ -18568,6 +19196,20 @@ async function startCapture() {
     stream.getTracks().forEach((t) => t.stop());
     return;
   }
+  attachRecorder(stream, state.capture); // the live cap re-checked above
+}
+
+/**
+ * Wire a live take's recorder onto a stream and start it (mic-did-not-start,
+ * shell v306): the success-path tail of startCapture, extracted verbatim so
+ * finalizeCapture's ONE zero-audio retry can re-arm the SAME cap with a fresh
+ * stream through the identical wiring. Builds fresh chunks, wires the
+ * recorder stop/error listeners and the track ended listener — each tagged
+ * with the take's attempt number, so a stray event from a replaced attempt
+ * is a no-op in finalizeCapture — resets bytes, starts the recorder and
+ * keeps the screen awake. `cap` must be the live state.capture.
+ */
+function attachRecorder(stream, cap) {
   const chunks = [];
   // vi-9c17b02e9171 (2026-09-13): bitrate deliberately UNPINNED. The browser
   // default (~120 kbps measured) is speech-transparent and the operator
@@ -18585,16 +19227,107 @@ async function startCapture() {
   // mid-speech (screen lock, call, another app taking the mic). Finalize on
   // the recorder's own stop/error and on track end, so whatever was captured
   // is kept instead of silently dropped.
-  recorder.addEventListener('stop', () => finalizeCapture());
-  recorder.addEventListener('error', () => finalizeCapture());
+  cap.attempt = (cap.attempt || 0) + 1;
+  const attempt = cap.attempt;
+  recorder.addEventListener('stop', () => finalizeCapture(attempt));
+  recorder.addEventListener('error', () => finalizeCapture(attempt));
   stream.getAudioTracks().forEach((t) => t.addEventListener('ended', () => {
-    try { recorder.stop(); } catch { finalizeCapture(); }
+    try { recorder.stop(); } catch { finalizeCapture(attempt); }
   }));
   const startedAt = Date.now();
   const tickTimer = setInterval(() => updateSheetTimer(Date.now() - startedAt), 100);
-  Object.assign(state.capture, { stream, recorder, chunks, startedAt, tickTimer });
+  Object.assign(cap, { stream, recorder, chunks, startedAt, tickTimer, bytes: 0 });
   recorder.start(1000); // 1 s timeslice: chunks accumulate mid-recording and a partial capture survives
   keepScreenAwake();
+}
+
+/**
+ * The ONE automatic mic retry (mic-did-not-start, shell v306): a granted
+ * stream that delivered no audio and died on its own gets exactly one fresh
+ * getUserMedia on the SAME live cap. The caller set cap.micRetried and
+ * cap.micRetryPending synchronously before this ran, so a retry that also
+ * dies can never loop and a stray second stop/error from the dead attempt is
+ * a no-op while the retry is pending (the cap stays live — done stays false,
+ * the UI stays in its recording state, no "Too short" flicker). Success
+ * re-arms the cap through attachRecorder and says so; rejection hands the
+ * take back to finalizeCapture, which tears it down, shows the plain
+ * mic-did-not-start message and sends the automatic report.
+ */
+async function micRetryAfterDeath(cap) {
+  clearInterval(cap.tickTimer); // the dead attempt's clock stops; a fresh one rides the retry
+  cap.tickTimer = null;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    // Shell v311: the operator may have stopped or discarded this take (and started another)
+    // while the retry was waiting. A late refusal of an abandoned retry must touch nothing.
+    if (cap.done || state.capture !== cap) return;
+    cap.micRetryPending = false;
+    const name = String(err && err.name ? err.name : 'UnknownError');
+    clientLogFailure('mic retry failed ' + name.slice(0, 40));
+    cap.micRetry1 = 'fail:' + name;
+    finalizeCapture(); // finalize as a failure — no second retry
+    return;
+  }
+  if (cap.done || state.capture !== cap) { // stopped/discarded while the retry was pending
+    try { stream.getTracks().forEach((t) => t.stop()); } catch { /* already gone */ }
+    return;
+  }
+  cap.micRetryPending = false;
+  try { if (cap.stream) cap.stream.getTracks().forEach((t) => t.stop()); } catch { /* already dead */ }
+  // Shell v313: the granted stream alone is not success — attachRecorder can
+  // still throw on it (MediaRecorder constructor NotSupportedError, start()
+  // InvalidStateError; plausible on iOS Safari). Bare, that orphans a live
+  // granted stream (mic left hot, unhandled rejection from this fire-and-
+  // forget call) and a later keep-stop could stage the dead attempt's
+  // container bytes as a real recording. The same honest dead-take teardown
+  // as a refused retry: stop the fresh tracks, mark the retry failed,
+  // finalize — nothing staged, the plain message and the report fire.
+  try {
+    attachRecorder(stream, cap);
+  } catch (err) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch { /* already gone */ }
+    if (cap.done || state.capture !== cap) return; // stopped/discarded meanwhile — touch nothing
+    const name = String(err && err.name ? err.name : 'UnknownError');
+    clientLogFailure('mic retry attach failed ' + name.slice(0, 40));
+    cap.micRetry1 = 'fail:' + name;
+    finalizeCapture(); // finalize as a failure — no second retry
+    return;
+  }
+  showNotice('The microphone stopped for a moment but started again — recording now.');
+}
+
+/**
+ * Diagnostic facts for the mic-did-not-start exit (shell v306), in the same
+ * shape micDiagnosticCapture builds for the getUserMedia-failure path (same
+ * device/permission collection), plus the zero-audio specifics: the retry
+ * verdict, the dead take's elapsed time and its zero bytes.
+ */
+async function micDiagFacts(message, cap, elapsed) {
+  const facts = {
+    error: 'MicDiedZeroAudio',
+    message,
+    secure: !!window.isSecureContext,
+    wrapper: /VoiceInboxApp\//.test(navigator.userAgent),
+    devices: [],          // filled by enumerateDevices
+    permission: 'unknown',
+    retry1: String(cap.micRetry1 || (cap.micRetried ? 'ok' : 'skipped')),
+    retry2: null,
+    elapsed_ms: elapsed,
+    bytes: Number(cap.bytes) || 0, // what the recorder handed back for the dead take (a real browser gives 4–9 KB of container data)
+    version: SHELL_VERSION,
+  };
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    facts.devices = devs.filter((d) => d.kind === 'audioinput')
+      .map((d) => ({ label: d.label || '', isDefault: d.deviceId === 'default' }));
+  } catch { /* enumeration refused — leave [] */ }
+  try {
+    const st = await navigator.permissions.query({ name: 'microphone' });
+    facts.permission = st.state;
+  } catch { /* Permissions API unsupported for microphone — 'unknown' */ }
+  return facts;
 }
 
 /**
@@ -18605,23 +19338,94 @@ async function startCapture() {
  * stop, or the system ending the mic mid-speech. A take under MIN_CAPTURE_MS is
  * always dropped (a mis-tap is not a recording); an interrupted take is kept
  * with an honest notice, so capture never silently vanishes.
+ *
+ * Mic-did-not-start (shell v306): a take with ZERO audio that ended on its own
+ * (no operator stop, no discard) never says "Too short" — that blames the
+ * operator's tap for a microphone that never delivered audio. It retries the
+ * microphone EXACTLY ONCE on the same live cap (cap.micRetried is armed
+ * synchronously before the first await, so a retry that also dies can never
+ * loop; a stray second stop/error during the pending retry is a no-op). If the
+ * retry also dies with zero audio — or is refused, or the composer bar is
+ * already gone — the take is torn down like any finalize, with a plain message
+ * naming the browser fix and the automatic diagnostic report, regardless of
+ * elapsed. An operator stop or discard (cap.userStop / cap.discarded) keeps
+ * the existing too-short / empty / interrupted behaviour untouched.
+ * Shell v310: "no audio" is no longer decided by counting bytes. A real browser hands
+ * back 4–9 KB of container data for a track switched off 20 ms in, so a take that
+ * ended on its own before reaching MIN_CAPTURE_MS is a microphone that did not start
+ * whatever it weighs; a dead take with bytes logs and reports "inside the first
+ * second", one with none keeps "with zero audio". A keep-stop while the one retry is
+ * still waiting takes the same exit (nothing usable exists, nothing is staged); a
+ * discard is silent at any length.
  */
-function finalizeCapture() {
+function finalizeCapture(fromAttempt) {
   const cap = state.capture;
   if (!cap || cap.done) return;
+  if (fromAttempt !== undefined && fromAttempt !== cap.attempt) return; // stray event from a replaced attempt
+  const zeroAudio = !(Array.isArray(cap.chunks) && cap.chunks.some((c) => c && c.size > 0));
+  // Shell v310: a REAL browser does not hand back zero bytes for a dead take. Measured in
+  // Chrome 158 on macOS with the built-in microphone (2026-12-07): a track switched off 20 ms
+  // after it started still yields ONE blob of 4–9 KB of container data, delivered 300–650 ms
+  // later, then the recorder's stop — so a byte count cannot tell "no audio" there, and the
+  // take landed in "Too short" exactly when this rule should have fired. What identifies a
+  // microphone that did not start is the take itself: it ended on its own — no operator stop,
+  // no discard (a keep-stop inside the first second is ignored since v305, so an operator
+  // cannot end a take that early) — before it reached MIN_CAPTURE_MS, whatever it weighs.
+  // Zero bytes at any length stays the same verdict.
+  const elapsed = cap.startedAt ? Date.now() - cap.startedAt : 0;
+  const endedOnItsOwn = !cap.userStop && !cap.discarded;
+  if (cap.micRetryPending && endedOnItsOwn) return; // stray second stop/error while the one retry is pending
+  // The take's recorder already died once and the operator keep-stopped it while the one retry
+  // was still waiting for the microphone: nothing usable exists, whatever the dead recorder
+  // handed back — the same honest exit, never a staged part made of container data.
+  const endedMidRetry = !!cap.micRetryPending && cap.userStop && !cap.discarded;
+  // Shell v311: the retry was refused and hands the take back here. A refusal can answer long
+  // after the take started — a busy device replies late — while `startedAt` still holds the
+  // original start, so the first-second test would pass and the dead take's container data
+  // would be staged as a recording. A refused retry is the microphone not starting, whenever
+  // it answers.
+  const retryRefused = String(cap.micRetry1 || '').indexOf('fail:') === 0;
+  const diedHow = zeroAudio ? 'with zero audio' : (endedMidRetry ? 'before its retry could answer' : 'inside the first second');
+  let micDiedReason = null;
+  if (endedMidRetry) cap.micRetry1 = 'cut short';
+  const micDied = retryRefused || (endedOnItsOwn && (zeroAudio || elapsed < MIN_CAPTURE_MS)) || endedMidRetry;
+  if (micDied) {
+    clientLogFailure('mic died ' + diedHow);
+    if (!cap.micRetried && state.composer) { // ONE retry per take — nothing to re-enter without the composer bar
+      cap.micRetried = true;
+      cap.micRetryPending = true;
+      micRetryAfterDeath(cap); // async; the cap stays live (done stays false) while it runs
+      return;
+    }
+    micDiedReason = endedMidRetry
+      ? 'operator ended the take while the retry was still waiting'
+      : cap.micRetried
+        ? (String(cap.micRetry1 || '').indexOf('fail:') === 0 ? 'retry rejected' : 'retry died ' + diedHow)
+        : 'retry skipped — the composer was already closed';
+  }
   cap.done = true;
   state.capture = null;
   clearInterval(cap.tickTimer);
   releaseWakeLock(cap);
   try { if (cap.stream) cap.stream.getTracks().forEach((t) => t.stop()); } catch { /* already stopped */ }
-  const elapsed = cap.startedAt ? Date.now() - cap.startedAt : 0;
   const composer = state.composer;
   const sendAfter = !!(composer && composer.sendAfterStop);
   if (composer) composer.sendAfterStop = false;
   if (composerUi) composerUi.setRecordingUi(true);
+  if (micDiedReason) {
+    showNotice('The microphone did not start — nothing was recorded. Fully close and reopen your browser or the app (quit it completely, not just the window) so it rebuilds its audio connection, check the system microphone settings still allow it, and if a Bluetooth headset is the input, switch to the device\'s own microphone; then try again.');
+    if (String(micDiedReason).indexOf('retry died') === 0) {
+      clientLogFailure('mic retry died ' + diedHow);
+    }
+    micDiagFacts(micDiedReason, cap, elapsed)
+      .then((facts) => sendMicDiagReport(facts, cap.conv).catch(() => { /* never unhandled */ }))
+      .catch(() => { /* facts refused — the plain message already fired */ });
+    if (sendAfter && composerUi) composerUi.sendNow();
+    return;
+  }
   const tooShort = elapsed < MIN_CAPTURE_MS;
   if (cap.discarded || tooShort) {
-    if (tooShort) showNotice('Too short — nothing was recorded.');
+    if (tooShort && !cap.discarded) showNotice('Too short — nothing was recorded.'); // a discard is the operator's own choice — silent at any length (shell v310)
     if (sendAfter && composerUi) composerUi.sendNow();
     return;
   }
@@ -18649,10 +19453,15 @@ function finalizeCapture() {
  * Operator stop: mark intent, then stop the recorder — its stop event runs
  * finalizeCapture. `discard` drops the partial take instead of keeping it.
  * The composer bar stays open in both cases (it is the message being built).
+ * Shell v310: a take whose recorder already died is finalized here directly. Chrome's
+ * recorder.stop() on a stopped recorder neither throws nor fires any event (measured
+ * 2026-12-07), so the old catch never ran and a stop or discard during the pending mic
+ * retry was lost — the retry then revived a take the operator had cancelled.
  */
 function stopCapture(discard) {
   const cap = state.capture;
   if (!cap || cap.done) return;
+  if (discard !== true && (!cap.recorder || Date.now() - (cap.startedAt || 0) < MIN_CAPTURE_MS)) return;
   cap.discarded = !!discard;
   if (!cap.recorder) { // permission still pending — nothing captured yet
     cap.done = true;
@@ -18664,7 +19473,13 @@ function stopCapture(discard) {
     return;
   }
   cap.userStop = true;
-  try { cap.recorder.stop(); } catch { finalizeCapture(); }
+  try {
+    // Shell v310: on a take whose recorder already died, Chrome's stop() neither throws nor
+    // fires any event (measured 2026-12-07) — the old catch never ran, so a stop or discard
+    // during the pending mic retry was lost and the retry then revived a cancelled take.
+    if (cap.recorder.state === 'inactive') throw new Error('recorder already stopped');
+    cap.recorder.stop(); // its stop event runs finalizeCapture (asynchronously in a real browser)
+  } catch { finalizeCapture(); }
 }
 
 /**
@@ -18988,22 +19803,24 @@ function disconnectStream() {
  * A new shell is on disk — triggered by a push-channel `reload` frame, by an
  * `x-shell-version` header mismatch in `api()`, or by a controllerchange.
  *
- * NEVER auto-reloads (operator directive 2026-10-27). The old behaviour called
- * window.location.reload() directly, guarded by a module-level `shellReloadDone`
- * — but module state resets on every page load, so the guard only prevented
- * duplicate reloads WITHIN one page and nothing across them. When the client
- * could not actually pick up the new shell (an Android WebView serving the old
- * app.js into the new versioned cache), that produced an endless reload loop the
- * operator could not escape.
+ * Who reloads (shell v314, 2026-12-08): a plain browser reloads itself as soon
+ * as the new shell is live and nothing is in flight — no recording, no open
+ * composer, no sheet, form set or input widget on screen, no typed text in
+ * any field (`shellUpdateInFlight`). A
+ * detection that arrives while work IS in flight defers, and burns no attempt.
+ * The Android wrapper (`SHELL_WRAPPER`) keeps the ask-first bar. The automatic
+ * reload is the operator's choice of 2026-12-07; the never-auto-reload rule of
+ * 2026-10-27 still holds for the wrapper, where an automatic reload once
+ * looped: a WebView serving the old app.js into the new versioned cache made
+ * window.location.reload() fire again and again with no way out.
  *
- * Now we ASK. One prompt, dismissed only by the operator, remembered in
- * sessionStorage per version so a reload cannot re-raise it. The prompt's button
- * is the only thing that reloads — so the loop cannot form at all.
+ * A first-ever activation is not an update (shell v314, v315): the worker's
+ * first claim fires controllerchange too. `updateAndReload` refuses it when the
+ * page had no controller at boot, and that refusal arms the next one.
  *
- * The belt under the ask (WP-13): a persisted per-version attempt ceiling
+ * The belt under both paths (WP-13): a persisted per-target attempt ceiling
  * (vi.shell_update_attempts, sessionStorage) stops prompting AND reloading
- * after 3 attempts at the same target, logging once — a future automatic
- * path inherits the bound, and a different target re-arms it.
+ * after 3 attempts at the same target, logging once; a different target re-arms it.
  */
 const LS_UPDATE_PROMPTED = 'vi.shell_update_prompted';
 const LS_UPDATE_ATTEMPTS = 'vi.shell_update_attempts';
@@ -19116,6 +19933,58 @@ function showUpdatePrompt(version) {
   document.body.appendChild(bar);
 }
 
+/** WK-6: whether this page has ever had a service worker controlling it. Set by
+ *  boot() BEFORE sw.js is registered; a first-ever activation claims the page
+ *  and fires controllerchange, which is NOT an update. */
+let shellControllerHadControl = null;
+function setShellControllerHadControl(v) { shellControllerHadControl = v === true; }
+
+/** The Android wrapper never auto-reloads — an automatic reload looped there
+ *  (2026-10-27); it keeps the ask-first bar. Read once at module load. */
+const SHELL_WRAPPER = /VoiceInboxApp\//.test(navigator.userAgent);
+
+/** True while reloading would destroy work the operator is doing (WK-7). */
+function shellUpdateInFlight() {
+  if (state.capture) return true;
+  if (state.composer) return true;
+  try {
+    // Only a widget that can hold an answer counts (v316). The out-of-date
+    // card's own "Refresh the app" button and the "Could not load" notices are
+    // `.widget` blocks too: counted, they held every update back for as long
+    // as they were on screen.
+    if (document.querySelector('.sheet, .formset, .widget[data-widget-kind]')) return true;
+    // Typed text anywhere else on screen is a draft too (v316): a note in the
+    // dock, a search, a to-do being added, a pairing code.
+    const fields = document.querySelectorAll('textarea, input[type="text"], input[type="search"], input[type="email"], input[type="url"], input[type="tel"], input[type="password"], input:not([type])');
+    return Array.from(fields).some((el) => typeof el.value === 'string' && el.value.trim() !== '' && !el.disabled && !el.readOnly);
+  } catch {
+    return true;   // never reload when the check itself cannot run
+  }
+}
+
+/** Automatic reloads are for a plain browser only; the Android wrapper keeps
+ *  the ask-first bar (an automatic reload looped there, 2026-10-27). */
+function shellAutoReloadEligible(wrapper) {
+  return !wrapper && !shellUpdateInFlight();
+}
+
+/** The bare reload, after every gate has passed. */
+function doShellReload() {
+  if (shellReloadDone) return;
+  shellReloadDone = true;
+  window.location.reload();
+}
+
+/** One deferral timer, however many detections arrive while work is in flight. */
+let shellUpdateDeferTimer = null;
+function shellArmUpdateDeferral(version, fromControllerChange) {
+  if (shellUpdateDeferTimer) return;
+  shellUpdateDeferTimer = setTimeout(() => {
+    shellUpdateDeferTimer = null;
+    updateAndReload(version, fromControllerChange);
+  }, 5000);
+}
+
 /**
  * The reload seam kept for callers that must reload immediately (the prompt's own
  * button). Retains the mid-recording deferral — a reload would destroy a capture.
@@ -19131,20 +20000,22 @@ function reloadForNewShell() {
   // operator choice (the prompt's own button calls location.reload() directly),
   // but an automatic seam that outlives its attempts goes quiet like the prompt.
   if (shellUpdateAttempt(readShellUpdateAttempts()?.version) === 'suppress') return;
-  shellReloadDone = true;
-  window.location.reload();
+  doShellReload();
 }
 
-/** The prompt-or-defer entry every detection site calls. */
-function updateAndReload(version) {
+/** The entry every detection site calls. A first-ever activation is refused; a
+ *  detection while work is in flight defers without burning an attempt; a plain
+ *  browser reloads itself, while the Android wrapper still asks. */
+function updateAndReload(version, fromControllerChange) {
   if (shellReloadDone) return;
-  if (state.capture) {
-    // Never interrupt a recording — ask once the capture finalizes.
-    setTimeout(() => updateAndReload(version), 5000);
-    return;
-  }
-  if (shellUpdateAttempt(version === undefined ? 'unknown' : version) === 'suppress') return;
-  showUpdatePrompt(version === undefined ? 'unknown' : version);
+  // Refuse the FIRST activation only: it claims the page, so the next
+  // controllerchange in this same page is a genuine update — arm it here.
+  if (fromControllerChange === true && shellControllerHadControl !== true) { shellControllerHadControl = true; return; }
+  if (shellUpdateInFlight()) { shellArmUpdateDeferral(version, fromControllerChange); return; }
+  const target = version === undefined ? 'unknown' : version;
+  if (shellUpdateAttempt(target) === 'suppress') return;
+  if (shellAutoReloadEligible(SHELL_WRAPPER)) { doShellReload(); return; }
+  showUpdatePrompt(target);
 }
 
 function startPolling() {
@@ -19712,6 +20583,9 @@ async function boot() {
   window.addEventListener('wheel', markListInteraction, { passive: true });
   window.addEventListener('scroll', onListScroll, { passive: true });
   if ('serviceWorker' in navigator) {
+    // WK-6: record whether a worker already controls this page BEFORE
+    // registering — a first-ever activation's controllerchange is not an update.
+    setShellControllerHadControl(!!navigator.serviceWorker.controller);
     navigator.serviceWorker.register('sw.js').then((reg) => {
       if (reg) reg.update().catch(() => {});
     }).catch(() => { /* non-secure context */ });
@@ -19719,8 +20593,10 @@ async function boot() {
     // not strand the page on pre-update code (the operator then sees newly
     // shipped widget kinds as unsupported-type cards). sw.js always
     // skipWaiting()s and claims, so controllerchange means a new shell took
-    // over — reload once, deferred while a recording is in flight.
-    navigator.serviceWorker.addEventListener('controllerchange', () => updateAndReload());
+    // over — reload once, deferred while a recording is in flight. A
+    // controllerchange on a page that never had a controller is a first-ever
+    // activation, and updateAndReload refuses it (WK-6).
+    navigator.serviceWorker.addEventListener('controllerchange', () => updateAndReload(undefined, true));
   }
   // Cloud-gateway WP-08 (SPEC contract 8): BEFORE anything clears the hash —
   // ask the origin what it is, redeem a one-tap pass fragment (#pass=…), and

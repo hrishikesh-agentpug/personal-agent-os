@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+// Publisher pre-push hook (branch-merge-flow, build-spec WP-13a). Installed as hooks/pre-push of the Mac
+// publisher clone by `pa flow setup-publisher`. Node built-ins only.
+//
+// Refuses (stderr `PUBLISHER HOOK REFUSED <ref> <sha12> <why>`, exit 1) any push of the public merge or
+// release branch unless the ledger (<PA_HOME>/flow/ledger.jsonl) holds an open `intent` row with that ref and
+// the pushed commit as `new`; for the merge branch it also needs, from every machine named in the config
+// `machines` list, a CLEAN verdict tag whose content id equals the pushed commit's (the machine's newest
+// verdict for that content decides; a tie between CLEAN and anything else is not CLEAN). Every doubt
+// refuses: the default names `merge` and `main` are always protected besides the configured ones, every
+// `machines:` list in the config is required (their union), and an unreadable machine list refuses the merge
+// branch. Output holds refs, short shas and reason keys only.
+'use strict';
+const { spawnSync } = require('child_process');
+const { createHash } = require('crypto');
+const { existsSync, readFileSync } = require('fs');
+const { basename, dirname, join, resolve } = require('path');
+
+const ZERO = /^0+$/;
+const sha12 = (s) => String(s).slice(0, 12);
+
+function refuse(ref, sha, why) {
+  process.stderr.write(`PUBLISHER HOOK REFUSED ${ref} ${sha12(sha)} ${why}\n`);
+  process.exit(1);
+}
+
+function git(args) {
+  const env = { ...process.env };
+  delete env.GIT_INDEX_FILE; // the hook runs inside git's push: the repo location (GIT_DIR) stays as git set it
+  return spawnSync('git', args, { encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+}
+
+function gitDir() {
+  const r = git(['rev-parse', '--absolute-git-dir']);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+function paHome(gd) {
+  if (process.env.PA_HOME && process.env.PA_HOME.trim() !== '') return resolve(process.env.PA_HOME);
+  // <PA_HOME>/flow/publisher.git
+  if (gd && basename(dirname(gd)) === 'flow') return dirname(dirname(gd));
+  return null;
+}
+
+/** Minimal reader of the three config values (no YAML library in a built-ins-only hook). Every occurrence
+ *  counts (union), so a stray or duplicated key can only add protection, never remove it. */
+function readConfig(home) {
+  const out = { merge: [], release: [], machines: null };
+  if (!home) return out;
+  let text;
+  try { text = readFileSync(join(home, 'config.yaml'), 'utf8'); } catch { return out; }
+  const lines = text.split(/\r?\n/);
+  // a trailing ` # comment` is not part of a value
+  const unq = (v) => v.replace(/(^|\s)#.*$/, '').trim().replace(/^['"]|['"]$/g, '').trim();
+  for (let i = 0; i < lines.length; i++) {
+    let m = /^\s*merge_branch:\s*(\S.*)$/.exec(lines[i]);
+    if (m && unq(m[1]) !== '') out.merge.push(unq(m[1]));
+    m = /^\s*release_branch:\s*(\S.*)$/.exec(lines[i]);
+    if (m && unq(m[1]) !== '') out.release.push(unq(m[1]));
+    m = /^(\s*)machines:\s*(.*)$/.exec(lines[i]);
+    if (m) {
+      const rest = m[2].replace(/(^|\s)#.*$/, '').trim();
+      const list = out.machines || [];
+      if (rest.startsWith('[')) {
+        for (const x of rest.replace(/^\[|\]$/g, '').split(',')) if (unq(x) !== '') list.push(unq(x));
+      } else {
+        const indent = m[1].length;
+        for (let j = i + 1; j < lines.length; j++) {
+          const li = /^(\s*)-\s*(.+)$/.exec(lines[j]);
+          if (!li || li[1].length < indent) break;
+          if (unq(li[2]) !== '') list.push(unq(li[2]));
+        }
+      }
+      out.machines = list;
+    }
+  }
+  return out;
+}
+
+function openIntent(home, ref, sha) {
+  if (!home) return false;
+  const p = join(home, 'flow', 'ledger.jsonl');
+  if (!existsSync(p)) return false;
+  const rows = [];
+  for (const line of readFileSync(p, 'utf8').split('\n')) {
+    if (line.trim() === '') continue;
+    try { rows.push(JSON.parse(line)); } catch { /* a corrupt line can only hide an intent: refusing */ }
+  }
+  const closed = new Set(rows.filter((r) => r && r.status !== 'intent').map((r) => r.id));
+  return rows.some((r) => r && r.status === 'intent' && r.ref === ref && r.new === sha && !closed.has(r.id));
+}
+
+function contentId(sha) {
+  const r = git(['ls-tree', '-r', '-z', sha]);
+  if (r.status !== 0) return null;
+  const rows = [];
+  for (const e of r.stdout.split('\0')) {
+    if (e === '') continue;
+    const tab = e.indexOf('\t');
+    rows.push(Buffer.from(`${e.slice(tab + 1)}\t${e.slice(0, tab).split(' ')[2]}`, 'utf8'));
+  }
+  rows.sort(Buffer.compare);
+  const h = createHash('sha256');
+  rows.forEach((row, i) => { if (i > 0) h.update('\n'); h.update(row); });
+  h.update('\n');
+  return h.digest('hex');
+}
+
+function verdictFields(gd, tag) {
+  const r = git(['cat-file', 'tag', `refs/tags/${tag}`]);
+  if (r.status !== 0) return null;
+  const body = r.stdout.slice(r.stdout.indexOf('\n\n') + 2);
+  const f = {};
+  for (const line of body.split('\n')) {
+    const m = /^([a-z0-9-]+): (.*)$/.exec(line);
+    if (m && !(m[1] in f)) f[m[1]] = m[2];
+  }
+  return f;
+}
+
+/** CLEAN from `machine` for this content id: the newest verdict of that machine for the content decides. */
+function machineClean(gd, machine, cid) {
+  const r = git(['for-each-ref', '--format=%(refname:strip=2)', `refs/tags/verdict/${machine}/`]);
+  if (r.status !== 0) return false;
+  let newest = null;
+  for (const tag of r.stdout.split('\n').filter(Boolean)) {
+    const f = verdictFields(gd, tag);
+    if (!f) continue;
+    if (f.scanner !== machine || f['content-id'] !== cid) continue;
+    const at = f['finished-at'] || '';
+    if (!newest || at > newest.at) newest = { at, result: f.result };
+    else if (at === newest.at && f.result !== 'CLEAN') newest = { at, result: f.result }; // a tie is doubt
+  }
+  return !!newest && newest.result === 'CLEAN';
+}
+
+function main() {
+  const input = readFileSync(0, 'utf8');
+  const gd = gitDir();
+  const home = paHome(gd);
+  const cfg = readConfig(home);
+  const mergeNames = new Set(['merge', ...cfg.merge]);
+  const releaseNames = new Set(['main', ...cfg.release]);
+  for (const line of input.split('\n')) {
+    if (line.trim() === '') continue;
+    const [, localSha, remoteRef] = line.split(' ');
+    if (!remoteRef || !remoteRef.startsWith('refs/heads/')) continue;
+    const name = remoteRef.slice('refs/heads/'.length);
+    const isMerge = mergeNames.has(name);
+    const isRelease = releaseNames.has(name);
+    if (!isMerge && !isRelease) continue;
+    if (!localSha || ZERO.test(localSha)) refuse(remoteRef, localSha || '0', 'deletion');
+    if (!openIntent(home, remoteRef, localSha)) refuse(remoteRef, localSha, 'no-open-ledger-intent');
+    if (isMerge) {
+      if (!cfg.machines || cfg.machines.length === 0) refuse(remoteRef, localSha, 'machines-unknown');
+      const cid = contentId(localSha);
+      if (!cid) refuse(remoteRef, localSha, 'content-id-failed');
+      for (const m of cfg.machines) {
+        if (!machineClean(gd, m, cid)) refuse(remoteRef, localSha, `no-clean-verdict-from-${m}`);
+      }
+    }
+  }
+}
+
+main();

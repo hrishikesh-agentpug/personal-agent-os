@@ -301,7 +301,7 @@ const GET_BODY = {
   ok: true,
   commands: [
     { name: 'commit', label: 'Commit pending changes' },
-    { name: 'push', label: 'Build, test and push' },
+    { name: 'push', label: 'Publish (merge now, main tonight)' },
     { name: 'push-public', label: 'Push the public mirror' },
     { name: 'investigate-flagged', label: 'Investigate flagged changes' },
   ],
@@ -335,7 +335,7 @@ describe('openCommandsSheet (real slices, stub DOM)', () => {
     const rows = body.children.filter((c) => (c as FakeEl).attrsMap.get('class') === 'menu-row');
     assert.equal(rows.length, 5, 'diagnostics row + 4 server rows');
     const labels = rows.map((r) => rowText(r as FakeEl));
-    assert.deepEqual(labels, ['Send diagnostics to support', 'Commit pending changes', 'Build, test and push', 'Push the public mirror', 'Investigate flagged changes']);
+    assert.deepEqual(labels, ['Send diagnostics to support', 'Commit pending changes', 'Publish (merge now, main tonight)', 'Push the public mirror', 'Investigate flagged changes']);
     for (const r of rows) assert.equal((r as FakeEl).tag, 'button', 'each command row is a button');
   });
 
@@ -364,7 +364,7 @@ describe('openCommandsSheet (real slices, stub DOM)', () => {
 });
 
 describe('sendCommand (real slices, stub DOM)', () => {
-  const PUSH = { name: 'push', label: 'Build, test and push' };
+  const PUSH = { name: 'push', label: 'Publish (merge now, main tonight)' };
 
   it('200: POSTs {name,client_id} only, closes the sheet, notices the verbatim label', async () => {
     const t = await paletteApi();
@@ -383,7 +383,7 @@ describe('sendCommand (real slices, stub DOM)', () => {
     assert.equal(payload.name, 'push');
     assert.match(payload.client_id, /^uuid-\d+$/);
     assert.equal(t.sheetEl(), null, 'sheet closed on success');
-    assert.deepEqual(t.notices, ['Build, test and push started — the result follows on its own when it finishes.']);
+    assert.deepEqual(t.notices, ['Publish (merge now, main tonight) started — the result follows on its own when it finishes.']);
   });
 
   it('disables the row while the POST is in flight and re-enables on failure', async () => {
@@ -420,7 +420,7 @@ describe('sendCommand (real slices, stub DOM)', () => {
     const second = JSON.parse(String(posts[1].opts.body));
     assert.equal(first.client_id, second.client_id, 'the SAME client_id is resent');
     assert.equal(second.name, 'push');
-    assert.deepEqual(t.notices, ['Build, test and push started — the result follows on its own when it finishes.']);
+    assert.deepEqual(t.notices, ['Publish (merge now, main tonight) started — the result follows on its own when it finishes.']);
   });
 
   it('409 → already-running notice; 429 → rate notice; 500/other → retry notice; each leaves the sheet open and the row re-enabled', async () => {

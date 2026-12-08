@@ -60,7 +60,7 @@ export const AUDIT_FIELD_MAX = 200;
  *  no technical symbology, Telegram never named (answer-register). */
 export const COMMAND_ALLOWLIST: Readonly<Record<string, { skill: string; label: string }>> = {
   'commit':              { skill: 'commit',              label: 'Commit pending changes' },
-  'push':                { skill: 'push',                label: 'Build, test and push' },
+  'push':                { skill: 'push',                label: 'Publish (merge now, main tonight)' },
   'push-public':         { skill: 'push-public',         label: 'Push the public mirror' },
   'investigate-flagged': { skill: 'investigate-flagged', label: 'Investigate flagged changes' },
 };

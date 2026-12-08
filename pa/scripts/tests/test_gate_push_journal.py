@@ -32,6 +32,9 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _GATE_SCRIPT = _REPO_ROOT / 'pa' / 'scripts' / 'gate-push.mjs'
+# The fake phase commands run THIS interpreter: a bare `python` is not on every PATH (the Mac has only
+# python3), and the gate's own py-test phase honors PA_PYTHON the same way (branch-merge-flow WP-16).
+_PY = f'"{sys.executable}"'
 
 # FIVE phases since ca08b98 (gate-radius wave, 2026-11-26): vi-test
 # (projects/voice-inbox `npm test`) joined between pa-test and py-test. The
@@ -46,11 +49,11 @@ def _marker_command(name: str) -> str:
         "import pathlib,os;"
         f"pathlib.Path(os.environ['GATE_MARKER']).open('a').write('{name}\\n')"
     )
-    return f'python -c "{code}"'
+    return f'{_PY} -c "{code}"'
 
 
 def _fail_command(code_int: int) -> str:
-    return f'python -c "import sys;sys.exit({code_int})"'
+    return f'{_PY} -c "import sys;sys.exit({code_int})"'
 
 
 class GatePushJournalTestCase(unittest.TestCase):
@@ -668,6 +671,83 @@ class GatePushLaneTestCase(unittest.TestCase):
         entry = self._phase(self._journal(), 'pa-test')
         self.assertEqual(entry['status'], 'skipped')
         self.assertTrue(entry['command'].startswith('skipped:'), entry)
+
+    # -- PA_GATE_EXTRA_TESTS (branch-merge-flow WP-16 verify, spec 2.8 fixgate:
+    #    "plus the files red on M by name"). Applied ONLY under an active cheap
+    #    lane: appended to the lane's scoped command, or run alone when the lane
+    #    would skip the phase. A full gate already runs every file.
+
+    def test_extra_tests_append_to_lane_scoped_command(self):
+        self._commit('pa/tests/keep.test.ts', "import { test } from 'node:test';\n")
+        res = self._run_gate(extra_env={
+            'PA_GATE_EXTRA_TESTS': json.dumps(['/x/pa/tests/red.test.ts']),
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._npm_lines(), ['npm test -- keep.test.ts red.test.ts'])
+        entry = self._phase(self._journal(), 'pa-test')
+        self.assertEqual(entry['command'], 'npm test -- keep.test.ts red.test.ts')
+
+    def test_extra_tests_run_a_lane_skipped_phase(self):
+        self._commit('plans/guide.md', '# guide\n')
+        res = self._run_gate(extra_env={
+            'PA_GATE_EXTRA_TESTS': json.dumps(['/x/pa/tests/red.test.ts']),
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        # docs lane would skip pa-test; the red-on-base file runs alone instead.
+        self.assertEqual(self._npm_lines(), ['npm test -- red.test.ts'])
+        entry = self._phase(self._journal(), 'pa-test')
+        self.assertEqual(entry['status'], 'green')
+        self.assertEqual(entry['command'], 'npm test -- red.test.ts')
+
+    def test_extra_tests_append_to_py_lane_command(self):
+        # red_extra.py exists at the lane base (so discover runs it) but is NOT
+        # in the pending diff (so only the extras name puts it in the command).
+        self._commit('pa/scripts/tests/red_extra.py',
+                     'import unittest\n\nclass RedExtra(unittest.TestCase):\n'
+                     '    def test_ok(self):\n        self.assertTrue(True)\n')
+        self._git('update-ref', 'refs/remotes/origin/main',
+                  self._git('rev-parse', 'HEAD').strip())
+        self._commit('pa/scripts/tests/test_lane_py.py',
+                     'import unittest\n\nclass LanePy(unittest.TestCase):\n'
+                     '    def test_ok(self):\n        self.assertTrue(True)\n')
+        cmds = {name: {'cwd': '.', 'command': _marker_command(name)}
+                for name in ['pa-build', 'vi-build', 'vi-test']}
+        cmds_path = self.tmp / 'commands-nopy.json'
+        cmds_path.write_text(json.dumps(cmds), encoding='utf-8')
+        env = os.environ.copy()
+        env['GATE_MARKER'] = str(self.marker)
+        env.pop('PA_GATE_JOURNAL', None)
+        env.pop('PA_GATE_FULL', None)
+        env['PA_GATE_EXTRA_TESTS'] = json.dumps(['/x/pa/scripts/tests/red_extra.py'])
+        env['PA_PYTHON'] = sys.executable
+        env['PATH'] = str(self.fake_bin) + os.pathsep + env.get('PATH', '')
+        res = subprocess.run(
+            ['node', str(_GATE_SCRIPT),
+             '--worktree', str(self.worktree),
+             '--commands', str(cmds_path),
+             '--journal-dir', str(self.journal_dir)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            env=env, timeout=300)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        entry = self._phase(self._journal(), 'py-test')
+        self.assertEqual(entry['status'], 'green')
+        self.assertIn('test_lane_py.py', entry['command'])
+        self.assertIn('red_extra.py', entry['command'])
+
+    def test_extra_tests_do_not_scope_a_full_gate(self):
+        self._commit('scripts/tool.js', 'x\n')
+        res = self._run_gate(extra_env={
+            'PA_GATE_EXTRA_TESTS': json.dumps(['/x/pa/tests/red.test.ts']),
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._npm_lines(), ['npm test'])
+        self.assertNotIn('red.test.ts', res.stdout + res.stderr)
+
+    def test_malformed_extra_tests_are_ignored(self):
+        self._commit('pa/tests/keep.test.ts', "import { test } from 'node:test';\n")
+        res = self._run_gate(extra_env={'PA_GATE_EXTRA_TESTS': 'not-json{'})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._npm_lines(), ['npm test -- keep.test.ts'])
 
 
 if __name__ == '__main__':

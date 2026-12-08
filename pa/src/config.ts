@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'fs/promises';
 import { parse as parseYaml } from 'yaml';
 import { configPath } from './paths.js';
+import { isAbsolute, win32 } from 'path';
 import type { PaConfig, WorkerConfig, EvaluatorConfig, BgTasksConfig, TunableSpec, TunableValues, MaintenanceConfig, TranscriptionConfig, TranscriptionEnginePreference, TranscriptionWorkerMode, UsageConfig, GitWorkflowConfig, GitCommitCadence, GitReportLevel, BrowserConfig, VoiceInboxConfig, IdleConfig } from './types.js';
 import { DEFAULT_IDLE_AFTER_MINUTES, MIN_IDLE_AFTER_MINUTES, MAX_IDLE_AFTER_MINUTES, DEFAULT_IDLE_DEADLINE_HOURS, MAX_IDLE_DEADLINE_HOURS } from './types.js';
 import type { SystemicConfigInput } from './lib/systemic-types.js';
@@ -411,7 +412,122 @@ export function parseGitWorkflow(raw: any): GitWorkflowConfig | undefined {
       console.warn(`[config] ~/.pa/config.yaml: git_workflow.${key} must be one of ${allowed.join('|')} (got ${JSON.stringify(v)}); using the default`);
     }
   }
+  const refs = parseGitRefs(raw.refs);
+  if (refs) out.refs = refs;
+  const flow = parseGitFlow(raw.flow);
+  if (flow) out.flow = flow;
   return Object.keys(out).length > 0 ? (out as GitWorkflowConfig) : undefined;
+}
+
+const REF_KEYS = ['machine', 'private_remote', 'machine_branch', 'public_remote', 'merge_branch', 'release_branch'] as const;
+
+function gwWarn(key: string, want: string, got: unknown, fallback = 'using the default'): void {
+  console.warn(`[config] ~/.pa/config.yaml: git_workflow.${key} must be ${want} (got ${JSON.stringify(got)}); ${fallback}`);
+}
+function isMap(v: unknown): v is Record<string, any> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+function nonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+/** `git_workflow.refs` (build-spec 2.1): non-empty strings; a bad value warns and takes the default. */
+function parseGitRefs(raw: unknown): GitWorkflowConfig['refs'] {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isMap(raw)) {
+    gwWarn('refs', 'a mapping', raw, 'ignoring (single-remote defaults apply)');
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  for (const k of REF_KEYS) {
+    const v = raw[k];
+    if (v === undefined || v === null) continue;
+    if (nonEmptyString(v)) out[k] = v.trim();
+    else gwWarn(`refs.${k}`, 'a non-empty string', v);
+  }
+  return Object.keys(out).length > 0 ? (out as GitWorkflowConfig['refs']) : undefined;
+}
+
+/** `git_workflow.flow` (build-spec 2.1): per-key warn-and-skip. */
+function parseGitFlow(raw: unknown): GitWorkflowConfig['flow'] {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isMap(raw)) {
+    gwWarn('flow', 'a mapping', raw, 'ignoring (no flow jobs act)');
+    return undefined;
+  }
+  const out: Record<string, any> = {};
+  const str = (k: string, src: Record<string, any>, dst: Record<string, any>, path: string, check?: (s: string) => boolean, want = 'a non-empty string') => {
+    const v = src[k];
+    if (v === undefined || v === null) return;
+    if (nonEmptyString(v) && (!check || check(v.trim()))) dst[k] = v.trim();
+    else gwWarn(`${path}${k}`, want, v);
+  };
+  const abs = (s: string) => isAbsolute(s) || win32.isAbsolute(s);
+  const repo = (s: string) => /^[^/\s]+\/[^/\s]+$/.test(s);
+  const hhmm = (s: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
+  const v = raw.role;
+  if (v !== undefined && v !== null) {
+    if (v === 'publisher' || v === 'peer') out.role = v;
+    else gwWarn('flow.role', 'publisher or peer', v, 'no flow jobs act');
+  }
+  str('public_repo', raw, out, 'flow.', repo, 'owner/name');
+  str('private_repo', raw, out, 'flow.', repo, 'owner/name');
+  str('publisher_clone', raw, out, 'flow.', abs, 'an absolute path');
+  str('publisher_push_url', raw, out, 'flow.');
+  str('publisher_machine', raw, out, 'flow.');
+  str('gh_bin', raw, out, 'flow.');
+  str('python_bin', raw, out, 'flow.');
+  if (raw.public_identity !== undefined && raw.public_identity !== null) {
+    const id = raw.public_identity;
+    if (isMap(id) && nonEmptyString(id.name) && nonEmptyString(id.email)) out.public_identity = { name: id.name, email: id.email };
+    else gwWarn('flow.public_identity', '{name, email} strings', id);
+  }
+  if (raw.machines !== undefined && raw.machines !== null) {
+    if (Array.isArray(raw.machines) && raw.machines.length > 0 && raw.machines.every(nonEmptyString)) out.machines = raw.machines.map((m: string) => m.trim());
+    else gwWarn('flow.machines', 'a non-empty list of names', raw.machines);
+  }
+  if (raw.scan !== undefined && raw.scan !== null) {
+    if (!isMap(raw.scan)) gwWarn('flow.scan', 'a mapping', raw.scan);
+    else {
+      const scan: Record<string, any> = {};
+      const e = raw.scan.engine;
+      if (e !== undefined && e !== null) {
+        if (e === 'agy' || e === 'zclaude') scan.engine = e;
+        else gwWarn('flow.scan.engine', 'agy or zclaude', e);
+      }
+      str('engine_cmd', raw.scan, scan, 'flow.scan.');
+      const j = raw.scan.jobs;
+      if (j !== undefined && j !== null) {
+        if (Number.isInteger(j) && j >= 1 && j <= 8) scan.jobs = j;
+        else gwWarn('flow.scan.jobs', 'an integer 1..8', j);
+      }
+      if (Object.keys(scan).length > 0) out.scan = scan;
+    }
+  }
+  const d = raw.disk_floor_gb;
+  if (d !== undefined && d !== null) {
+    if (typeof d === 'number' && Number.isFinite(d) && d > 0) out.disk_floor_gb = d;
+    else gwWarn('flow.disk_floor_gb', 'a positive number', d);
+  }
+  if (raw.caps !== undefined && raw.caps !== null) {
+    const caps: Record<string, number> = {};
+    let ok = isMap(raw.caps);
+    if (ok) {
+      for (const [k, m] of Object.entries(raw.caps)) {
+        if (typeof m === 'number' && Number.isFinite(m) && m > 0) caps[k] = m;
+        else ok = false;
+      }
+    }
+    if (ok) out.caps = caps;
+    else gwWarn('flow.caps', 'a mapping of step to positive minutes', raw.caps);
+  }
+  if (raw.nightly !== undefined && raw.nightly !== null) {
+    const n = raw.nightly;
+    if (isMap(n) && typeof n.start === 'string' && typeof n.deadline === 'string' && hhmm(n.start) && hhmm(n.deadline)) {
+      out.nightly = { start: n.start, deadline: n.deadline };
+    } else gwWarn('flow.nightly', '{start: HH:MM, deadline: HH:MM}', n, 'no nightly run');
+  }
+  return Object.keys(out).length > 0 ? (out as GitWorkflowConfig['flow']) : undefined;
 }
 
 /** Parse the optional top-level `usage:` block. WARN-AND-SKIP, same
@@ -1737,6 +1853,7 @@ export function parseConfigText(raw: string, sourcePath: string): PaConfig {
       state_pattern: coercePatternScalar(w.state_pattern, w.name, 'state_pattern'),
       input_mode: w.input_mode || 'arg',
       output_format: w.output_format,
+      ...(w.stream_dialect === 'agy' || w.stream_dialect === 'kilo' ? { stream_dialect: w.stream_dialect } : {}),
       check_timeout: w.check_timeout || 30,
       ...(typeof w.first_output_ms === 'number' ? { first_output_ms: w.first_output_ms } : {}),
       tunables: parseTunables(w.tunables, w.name),

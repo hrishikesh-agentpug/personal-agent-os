@@ -17,10 +17,15 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { loadEnginePa, readManualSelectsFromLedger } from '../channel-engine.js';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadEnginePa, readManualSelectsFromLedger, readTaskCreatedAtFromLedger } from '../channel-engine.js';
+
+// projects/voice-inbox — the root the deliberate source pins read from (the
+// contracts.test.ts PKG_ROOT pattern).
+const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 import { createTask, openLedger, setConversationMeta } from '../ledger.js';
 
 describe('loadEnginePa — the production whitelist carries the steer-resume seams (SR-WPB)', () => {
@@ -58,6 +63,11 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     assert.equal(typeof s.followupAnswer?.answerFromEvidence, 'function', 'pa followupAnswer.answerFromEvidence');
     assert.equal(typeof s.followupAnswer?.redactEvidenceText, 'function', 'pa followupAnswer.redactEvidenceText');
     assert.ok(Array.isArray(s.followupAnswer?.READER_DENY_GLOBS), 'pa followupAnswer.READER_DENY_GLOBS');
+  });
+
+  it('carries kbSourcesPath (tells an unconfigured operator KB from a failed write)', async () => {
+    const s = await pa();
+    assert.equal(typeof (s as { kbSourcesPath?: unknown }).kbSourcesPath, 'function', 'loadEnginePa must expose pa kbSourcesPath');
   });
 
   it('carries runPromiseCritic (the vi-side unarmed_promise seam, 2026-10-16)', async () => {
@@ -238,6 +248,59 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     );
   });
 
+  it('carries modelSourceEnv + firstManualSelect (prompt-model-steering WP2, 2026-12-06)', async () => {
+    // The dead-seam trap's witness: the executor spreads the bare-pick model
+    // source through modelSourceEnv and derives the governing RAW envelope
+    // through firstManualSelect — both hand-injectable, so a whitelist miss
+    // ships them DEAD in production behind green harnesses. Remove either
+    // whitelist line in channel-engine.ts and THIS assert fails.
+    const s = await pa();
+    assert.equal(typeof s.modelSourceEnv, 'function', 'loadEnginePa must expose pa modelSourceEnv');
+    assert.deepEqual(s.modelSourceEnv!('prefs-row'), { PA_ROUTING_MODEL_SOURCE: 'prefs-row' });
+    assert.deepEqual(s.modelSourceEnv!('worker-default'), { PA_ROUTING_MODEL_SOURCE: 'worker-default' });
+    assert.deepEqual(s.modelSourceEnv!(undefined), {}, 'a named pick has no source key');
+    assert.equal(typeof s.firstManualSelect, 'function', 'loadEnginePa must expose pa firstManualSelect');
+    // Functional shape over the REAL module: the newest parseable envelope
+    // governs, by the ledger clock when one is supplied.
+    assert.deepEqual(
+      s.firstManualSelect!(
+        { a: '{"cli":"old"}', b: '{"cli":"new"}' },
+        ['a', 'b'],
+        { a: '2026-12-06T10:00:00.000Z', b: '2026-12-06T11:00:00.000Z' },
+      ),
+      { cli: 'new' },
+    );
+    assert.deepEqual(s.firstManualSelect!({ a: '{"cli":"old"}', b: null }, ['a', 'b']), { cli: 'old' });
+    assert.equal(s.firstManualSelect!(undefined, ['a']), undefined);
+  });
+
+  it('carries workerCoolingDown (WP2c: the resume-attach gate reads the live bench)', async () => {
+    // The dead-seam trap's witness: the resume premise gate consults this
+    // OPTIONAL seam, and a hand-injected harness would stay green through a
+    // whitelist miss (the seam inert → resumes stay availability-blind in
+    // production). Remove the whitelist line in channel-engine.ts and THIS
+    // assert fails. Functional shape over the REAL module: a bench seeded by
+    // the REAL producer (recordRateLimit) into a temp PA_HOME reads back
+    // cooling; an unbenched worker reads not-cooling.
+    const s = await pa();
+    assert.equal(typeof s.workerCoolingDown, 'function', 'loadEnginePa must expose pa workerCoolingDown');
+    const rl = await import('../../../../pa/dist/src/rate-limits.js');
+    const home = mkdtempSync(join(tmpdir(), 'vi-wcd-seam-'));
+    const prev = process.env.PA_HOME;
+    process.env.PA_HOME = home;
+    try {
+      rl.clearRateLimitCache();
+      await rl.recordRateLimit('claude', 30, '[usage-limit] surface-guard fixture', 'usage-limit-session');
+      assert.equal(await s.workerCoolingDown!('claude'), true, 'an active bench reads cooling through the surface');
+      assert.equal(await s.workerCoolingDown!('agy'), false, 'a worker with no bench reads not-cooling');
+    } finally {
+      rl.clearRateLimitCache();
+      if (prev === undefined) delete process.env.PA_HOME;
+      else process.env.PA_HOME = prev;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('wires readManualSelects (the ledger pick reader feeding the lane executor)', async () => {
     // readManualSelects is NOT a pa seam — it reads vi's OWN ledger
     // (tasks.manual_select, schema v24) and rides LaneExecutorDeps, wired in
@@ -270,5 +333,50 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     // dispatch (a no-pick turn is today's dispatch).
     const missing = await readManualSelectsFromLedger(join(dir, 'nope'), ['vi-0123456789ab']);
     assert.deepEqual(missing, {});
+  });
+
+  it('wires readTaskCreatedAtFromLedger (the fold-clock reader feeding decideLaneDispatch, WP2 2026-12-06)', async () => {
+    // Producer-to-consumer over a REAL ledger: createTask stamps created_at,
+    // the reader returns it per task id, missing ids are absent, and any
+    // fault (absent ledger) reads {} — the clock-less ask is the documented
+    // position fallback, never a dead lane. THE LIVE-WIRING GUARD: delete the
+    // readTaskCreatedAt wiring in startChannelEngine and WP1's clock-driven
+    // fold governance is dead in production while this stays the only suite
+    // asserting the reader exists.
+    const dir = mkdtempSync(join(tmpdir(), 'vi-ms-clock-'));
+    let db: ReturnType<typeof openLedger> | undefined;
+    try {
+      db = openLedger(join(dir, 'ledger.sqlite'));
+      db.prepare(
+        "INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at) VALUES ('t-ms2', 43, 43, 'MS Clock', '2026-12-06T00:00:00.000Z')"
+      ).run();
+      const a = createTask(db, 't-ms2', { source: 'text', requestText: 'first' });
+      const b = createTask(db, 't-ms2', { source: 'text', requestText: 'second' });
+      const clock = await readTaskCreatedAtFromLedger(dir, [a.task_id, b.task_id, 'vi-ffffffffffff']);
+      assert.match(String(clock[a.task_id]), /^\d{4}-\d{2}-\d{2}T/, 'created_at rides as an ISO string');
+      assert.match(String(clock[b.task_id]), /^\d{4}-\d{2}-\d{2}T/);
+      assert.ok(!('vi-ffffffffffff' in clock), 'missing ids are absent from the clock map');
+      // The clock is the REAL column: it matches the row's own created_at.
+      const row = db.prepare('SELECT created_at FROM tasks WHERE task_id = ?').get(a.task_id) as { created_at: string };
+      assert.equal(clock[a.task_id], row.created_at);
+    } finally {
+      try { db?.close(); } catch { /* already closed */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const missing = await readTaskCreatedAtFromLedger(join(dir, 'nope'), ['vi-0123456789ab']);
+    assert.deepEqual(missing, {});
+    assert.deepEqual(await readTaskCreatedAtFromLedger(dir, []), {}, 'no ids ⇒ no read');
+    // THE LIVE-WIRING PIN (dead-seam trap, proven 2026-12-06): MS-FS10
+    // injects the seam by hand, so deleting the startChannelEngine wiring
+    // leaves every functional suite green while production stays clock-less
+    // (WP1's fold governance dead on steer folds). The reader is wired ONCE,
+    // beside readManualSelects; this pin is the assertion that fires when
+    // the line is removed (deliberate source pin, the test_task_telemetry
+    // T24 pattern). Proven red: removing the wiring line fails this assert.
+    const engineSrc = readFileSync(join(PKG_ROOT, 'src', 'channel-engine.ts'), 'utf8');
+    assert.ok(
+      engineSrc.includes('readTaskCreatedAt: (taskIds) => readTaskCreatedAtFromLedger(viDir, taskIds)'),
+      'startChannelEngine must wire readTaskCreatedAt beside readManualSelects',
+    );
   });
 });

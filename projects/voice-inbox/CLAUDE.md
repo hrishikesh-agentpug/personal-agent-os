@@ -6,7 +6,7 @@ RULES ONLY here. Mechanics/stories/harnesses: `FEATURE-NOTES.md`; contracts: `CO
 
 Directory brains auto-load on reads inside each directory — read the named one before touching its area: `src/CLAUDE.md` (server: routes, ledger readers, channel + lane engine, WS, settings, system endpoints), `public/CLAUDE.md` (PWA client: shell rule, render, form-set, gestures), `relay/CLAUDE.md` (edge relay + edge trust), `android/CLAUDE.md` (Android wrapper). On-demand topic brains under `docs/` fire via the pointers below.
 
-## Runtime state — `~/.pa/voice-inbox/`
+## Runtime state — `$PA_HOME/voice-inbox/` (paHome(): `PA_HOME` env, else `~/.pa`; `~/.pa-work/voice-inbox/` on this Mac)
 
 - `ledger.sqlite` — source of truth. `openLedger()` applies schema idempotently (per-version list in `ledger.ts`), never demoting `user_version`.
 - `route-queue.jsonl` + `route-queue-pwa.jsonl` — cross-process, one channel file per drain; writers demux (CONTRACTS.md § Channel demux).
@@ -15,6 +15,11 @@ Directory brains auto-load on reads inside each directory — read the named one
   - `logs/`: `requests.log`, `command-audit.jsonl`, `lane-claims.jsonl` (append-only v1); `server.lock` — launcher liveness gate.
 
 - **FROZEN (telegram elimination 2026-11-14; bot excised 2026-11-15, WP-12)**: the telegram raw-history stores are read-only — `~/.pa/conversation-history.jsonl` + its permanent `~/.pa/archive/` shards, `~/.pa/telegram-bot-topic-*.json`, `~/.pa/topic-brains/` `chatId_threadId` dirs (the `0_<seq>` lane dirs stay LIVE), `~/.pa/topic-threads/` telegram-keyed records, the telegram rows of `~/.pa/telegram-topic-names.json` (dead rows marked `hidden` with live `0_<seq>` successors — the rows themselves never deleted or renamed), `~/.pa/telegram-dlq.jsonl`, `~/.pa/telegram-delivered.jsonl`. Never write, rewrite or delete them (the bot that wrote them no longer exists); counts + provenance: `~/.pa/archive/telegram-freeze-MANIFEST.md`. `decisions.sqlite` stays LIVE (old thread-referencing rows untouched).
+
+## Diagnosing stuck / waiting thread cards
+
+- UI thread-card status labels come from `src/lane-status.ts` `STATUS_DETAIL_TEXT`: 'Waiting to start: other tasks are using every worker' = parkKind `'cap'` (the chosen helper's model cap is full), 'no assistant available' = `'wall'`, `CONTENTION_PARK_REASON` = `'contention'`. Cap-park cycle: dispatch holds a model-slot claim up to 120 s (`PA_MODEL_CAP_WAIT_MS`), then parks ~5 min and retries.
+- Live state: thread records per lane key in `~/.pa-work/voice-inbox/lane-threads/<key>.json` (`0_0` = pwa); tasks in `~/.pa-work/voice-inbox/ledger.sqlite` (`tasks` table; the repo copy `projects/voice-inbox/ledger.sqlite` is a zero-byte stub — never query that one); app log `~/.pa-work/app.log.jsonl` (grep 'cap-park', 'model-cap hold'); model caps `~/.pa-work/model-concurrency.json` + held claims `~/.pa-work/model-concurrency-slots/<tag>.<k>/` (`pid`/`ts`/`writer`; heartbeat ≤60 s; stale after `PA_MODEL_CAP_STALE_SLOT_MS`=600 s, reaped by the model-slot-reap maintenance job every 5 min).
 
 ## Load-bearing contracts
 
@@ -46,7 +51,7 @@ Directory brains auto-load on reads inside each directory — read the named one
 
 - **Cleaned request**: `transcript` = IMMUTABLE raw ASR (speech-to-text). `task_request.py clean` may rewrite `request_text` (`received` only, voice only, growth-capped, no event) — cleanup, never authorship. Since phase E no pipeline step calls it — a voice request shows the raw transcript. The PWA renders `request_text` with the raw words one tap away ("Your exact words").
 
-- **Worker selection is NOT this app's job**: `route_task.py` routes to a lane; pa's model router (or the destination default worker) applies downstream — no worker fields in the route contract. The one exception is the operator's PER-CONVERSATION model pick (2026-11-13, schema v24): the conversation stores the pick, and pa's router applies it downstream.
+- **Worker selection is NOT this app's job**: `route_task.py` routes to a lane; pa's model router (or the destination default worker) applies downstream — no worker fields in the route contract. The one exception is the operator's model pick (2026-11-13, schema v24): the UI pick is TURN-SCOPED (2026-12-07, v312): held one-shot, rides the next send's `model_select`, cleared after it; the UI's only PUT is Auto over a standing default (writes null).
   - **Pick persistence (schema v24)**: every create snapshots the conversation's pick RAW (`createTask` + `create_conversation_task.py`; `--create` skill cards do not); a folded lane follows the FIRST task carrying a pick. `router_operator_select` twins pa's `operator|overridden` vocabulary byte-for-byte. The share drop-list names both new fields explicitly.
 
 - **Name corpus (NN1 WP-A, 2026-11-12; Mac port 2026-11-28)**: `scripts/generate_name_corpus.py` builds `$PA_HOME/data/name_corpus.json` (`--out` overrides; canonical terms only, NEVER variant mappings) from EVERY memory dir's `*.md` titles/`name:`/first heading + the KB contact roster (`$PA_KB_PEOPLE_PATH`; the Windows default only when that file exists; else skipped silently) + hand-appended extras (one term per line, `#` comments — the ONLY manual surface): `<repo>/pa/data/name_corpus.extra.txt` FIRST, then `$PA_HOME/data/name_corpus.extra.txt`; extras lead the output in FILE ORDER and win case-insensitive dedup (keyword consumers cap the list, deepgram at 50). `--check` = parses + <30 days old. Gotcha: contact names no source carries (exampleterm8, Vendrik, Tavrek, Kelvu — only Onyva reached the 2026-11-28 corpus) simply never land; ride the extras files, whose spelling wins any widening dedup.
@@ -57,6 +62,8 @@ Directory brains auto-load on reads inside each directory — read the named one
   - A same-named topic is REUSED, never duplicated; a matched topic lacking a description gets one backfilled. Incident + fix contract: `plans/2026-09-24-continuation-mint-guard.md` (archived; not in this repo).
 
 - **Follow-ups v2** (imported 2026-11-16; always on): a reply into busy work is decided ONCE and acts in ONE engine — `src/followups.ts` is the sole table writer. Wiring + contract: `docs/brain-followups-v2.md` § Follow-ups v2; design: `docs/followups-v2-design.md` — read before touching followup paths.
+
+- **Bulk redirect (2026-12-07)**: "Answer together now" on a waiting prompt folds it and all prompts still waiting above into one turn that answers them together (text oldest-first under `[Batched: N messages]`, attachments copied); undecided drafts, live runs and transcribing rows stay untouched; N=0 keeps "Redirect now". Contract: `steer-api.test.ts` header.
 
 - **To-dos (2026-11-25, schema v27)**: SERVER-side, tenant-scoped (`src/todos.ts` sole TS reader/writer, `scripts/todos.py` operator-tenant CLI writer; `vi.todos` localStorage is import-page-only and migrates up via `migrateLocalTodos` after first `fetchTodos`). `pollTick()` syncs via WS `data_version`; strip pins live in `todo-compact-strip.test.ts`.
 - **Conversation Notes + Ask side thread (2026-11-30, schema v28; always on)**: per-conversation notes (auto-written by a separate cheap call after every closed turn via pa `notes-refresher.ts`; locked notes are never changed by auto ops, which remove only untouched auto notes) and ONE persistent Ask thread per conversation (replayed stable-prefix-first so the provider cache hits; never a turn, never reaches the lane worker). `src/thread-notes-store.ts` sole table writer, `src/thread-notes-engine.ts` engine, `src/conversation-context.ts` history renderer; the notes digest rides both prompt texts (`route_task.py` + TS twin). Contract: CONTRACTS.md (thread notes section); design/spec/verify: `plans/2026-11-30-threadnotes-briefs/`.
@@ -128,6 +135,7 @@ Directory brains auto-load on reads inside each directory — read the named one
 - Full pin list + harness gotchas (relay_smoke teardown hang, bridge-writer ELOCK fix/AI-237, sliced-recorder rule, route-source pin anchoring): `FEATURE-NOTES.md`.
 - Relay `.mjs` suite gotchas (scoped-run basenames, top-level `after()` close, behavioral-probe imports, `relay_smoke.mjs` gating): `relay/CLAUDE.md` § Relay tests.
 - **The resumed prompt skeleton is pinned in `pwa-continuation.test.ts` V3** — edit prompt text only with that pin.
+- **A benched worker's captured session is never resumed (WP2c, 2026-12-07)**: vi's dispatch-time attach gate (`lane-executor.ts` validSessions) and restart-adoption's composition fork move with pa's arms. Contract: `lane-resume-cooling` header.
 - **A pathspec commit is file-scoped, not diff-scoped (2026-11-13, DRAFTCOPY landing 3692935)**: `git commit -- <paths>` commits the CURRENT bytes of those paths, not the diff you audited — mid-gate, another session's whole in-flight `public/app.js`/`styles.css` feature (the To-do section) rode into the wave's commit under a message that never mentions it. Before ANY commit in this shared tree, re-run `git diff --stat -- <owned paths>` and compare against the diff you verified; a mismatch is a STOP-and-report, never a commit. A contaminated commit is repaired only by the orchestrator — never by a follow-up edit that strips the foreign hunks (that deletes a live session's uncommitted work from the tree).
 
 ## Park rule

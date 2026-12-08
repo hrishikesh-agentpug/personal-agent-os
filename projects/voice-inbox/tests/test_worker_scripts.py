@@ -49,6 +49,7 @@ SCRIPT_NAMES = ["route_task.py", "task_telemetry.py", "task_input.py", "task_com
 
 sys.path.insert(0, str(SCRIPTS))
 import route_task  # noqa: E402
+import dir_lock_refusal  # noqa: E402 — on sys.path once route_task is imported
 import task_complete  # noqa: E402
 import task_input  # noqa: E402
 import task_telemetry  # noqa: E402
@@ -122,7 +123,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   router_decline  TEXT,                      -- v21: the decline cause when the routing brain produced NO judgment and the floor placed the task ('timeout' | 'schema-reject' | 'below-confidence' | 'unavailable') — a PLACEMENT-time fact written by route_task.py --router-decline; NULL when a judgment was made
   router_resume   TEXT,                      -- v22: how the resume/fresh decision was made ('router-resume' | 'router-fresh' | 'floor-resume' | 'floor-fresh' | 'premise-failed'); NULL when uninstrumented
   router_operator_select TEXT,               -- v24 (operator model select, 2026-11-13): PA_ROUTING_OPERATOR_SELECT ('operator' | 'overridden') — whether the serving turn honored the conversation's operator pick; NULL when uninstrumented
-  manual_select   TEXT                       -- v24 (operator model select, 2026-11-13): the conversation's pick, snapshotted RAW (JSON-TEXT) from conversation_meta at createTask; NULL = Auto, no meta row, or a pre-v24 row
+  manual_select   TEXT,   -- v24 (operator model select, 2026-11-13): the conversation's pick, snapshotted RAW (JSON-TEXT) from conversation_meta at createTask; NULL = Auto, no meta row, or a pre-v24 row
+  last_heartbeat_at TEXT,                    -- v30: ISO Z time of the last proof of life from this task's run; written by task_telemetry.py; NULL = none
+  router_model_source TEXT                    -- v31 (prompt-model-steering, 2026-12-06): PA_ROUTING_MODEL_SOURCE ('prefs-row' | 'worker-default') — WHY a bare pick's model serves; NULL on named picks (the model is its own source) and uninstrumented rows. DECLARED LAST deliberately: ALTER TABLE always appends, so the migrated v30 tail matches this fresh tail exactly
 );
 CREATE INDEX IF NOT EXISTS tasks_tenant_created ON tasks(tenant_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS input_requests (
@@ -5668,7 +5671,7 @@ def test_route_lock_retries_until_acquire_on_vanish(tmp_path, monkeypatch):
 
 
 class _OsStandIn:
-    """route_task's view of `os` with a chosen name and mkdir. Patching the real
+    """A module's view of `os` with a chosen name and mkdir. Patching the real
     os.name would leak into pathlib and every other module in the process."""
 
     def __init__(self, name, mkdir):
@@ -5677,6 +5680,14 @@ class _OsStandIn:
 
     def __getattr__(self, attr):
         return getattr(os, attr)
+
+
+def _patch_route_lock_os(monkeypatch, name, mkdir):
+    """route_task does the mkdir; the shared refusal helper reads
+    dir_lock_refusal's `os.name`, so both modules see the same stand-in."""
+    stand_in = _OsStandIn(name, mkdir)
+    monkeypatch.setattr(route_task, "os", stand_in)
+    monkeypatch.setattr(dir_lock_refusal, "os", stand_in)
 
 
 def _lock_cases(tmp_path):
@@ -5701,7 +5712,7 @@ def test_lock_waits_out_windows_access_denied_on_mkdir(tmp_path, monkeypatch, wh
             raise PermissionError(13, "Access is denied")
         return os.mkdir(path, *args, **kwargs)
 
-    monkeypatch.setattr(route_task, "os", _OsStandIn("nt", denied_once))
+    _patch_route_lock_os(monkeypatch, "nt", denied_once)
     monkeypatch.setattr(route_task.time, "sleep", sleeps.append)
 
     with lock_fn():
@@ -5721,7 +5732,7 @@ def test_lock_fails_loudly_when_access_denied_persists(tmp_path, monkeypatch, wh
         calls.append(path)
         raise PermissionError(13, "Access is denied")
 
-    monkeypatch.setattr(route_task, "os", _OsStandIn("nt", always_denied))
+    _patch_route_lock_os(monkeypatch, "nt", always_denied)
     monkeypatch.setattr(route_task.time, "sleep", lambda s: None)
 
     with pytest.raises(SystemExit):
@@ -5740,10 +5751,75 @@ def test_lock_permission_error_propagates_off_windows(tmp_path, monkeypatch, whi
         calls.append(path)
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(route_task, "os", _OsStandIn("posix", always_denied))
+    _patch_route_lock_os(monkeypatch, "posix", always_denied)
 
     with pytest.raises(PermissionError):
         with lock_fn():
+            pytest.fail("must never run unlocked")
+    assert len(calls) == 1
+
+
+def _patch_rename_lock_os(monkeypatch, name, mkdir):
+    """rename_topics does the mkdir; the shared refusal helper reads
+    dir_lock_refusal's `os.name`, so both modules see the same stand-in."""
+    import rename_topics
+
+    stand_in = _OsStandIn(name, mkdir)
+    monkeypatch.setattr(rename_topics, "os", stand_in)
+    monkeypatch.setattr(dir_lock_refusal, "os", stand_in)
+    return rename_topics
+
+
+def test_rename_lock_waits_out_windows_access_denied_on_mkdir(tmp_path, monkeypatch):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    lock = tmp_path / "telegram-topic-names.json.lock"
+    calls, sleeps = [], []
+
+    def denied_once(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError(13, "Access is denied")
+        return os.mkdir(path, *args, **kwargs)
+
+    rename_topics = _patch_rename_lock_os(monkeypatch, "nt", denied_once)
+    monkeypatch.setattr(rename_topics.time, "sleep", sleeps.append)
+
+    with rename_topics.topic_registry_lock():
+        assert lock.is_dir(), "must hold the mkdir lock inside the context"
+    assert not lock.exists(), "release must remove the lock directory"
+    assert len(calls) == 2
+    assert len(sleeps) == 1, "a denied mkdir must back off before retrying"
+
+
+def test_rename_lock_fails_loudly_when_access_denied_persists(tmp_path, monkeypatch):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Access is denied")
+
+    rename_topics = _patch_rename_lock_os(monkeypatch, "nt", always_denied)
+    monkeypatch.setattr(rename_topics.time, "sleep", lambda s: None)
+
+    with pytest.raises(RuntimeError, match="locked by another writer"):
+        with rename_topics.topic_registry_lock():
+            pytest.fail("must never run unlocked")
+    assert len(calls) == rename_topics.TOPIC_REGISTRY_LOCK_RETRIES + 1
+
+
+def test_rename_lock_permission_error_propagates_off_windows(tmp_path, monkeypatch):
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Permission denied")
+
+    rename_topics = _patch_rename_lock_os(monkeypatch, "posix", always_denied)
+
+    with pytest.raises(PermissionError):
+        with rename_topics.topic_registry_lock():
             pytest.fail("must never run unlocked")
     assert len(calls) == 1
 

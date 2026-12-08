@@ -58,6 +58,10 @@ const withRateLimitLock = withRateLimitStoreLock;
 export type RateLimitSource =
   | 'claude-session'
   | 'claude-text'
+  // The CLI's pre-request subscription rejection in stream-json stdout
+  // (rate_limit_event, status "rejected") — no session-JSONL evidence exists
+  // for it (2026-12-06 Mac incident).
+  | 'claude-rate-limit-event'
   | 'zhipu-text'
   | 'gemini-stderr'
   // agy's own CLI-level text ("Individual quota reached...") — a terminal
@@ -330,6 +334,15 @@ async function classifyRateLimitInner(
     if (terminal) {
       await alertAccountExhausted(worker, terminal);
       return terminal;
+    }
+
+    // Pre-request subscription rejection (rate_limit_event, stdout): no
+    // session-JSONL evidence exists for it — check BEFORE the session path.
+    const { classifyClaudeRateLimitEvent } = await import('./rate-limits-claude.js');
+    const rlEvent = classifyClaudeRateLimitEvent(stdout);
+    if (rlEvent) {
+      await alertAccountExhausted(worker, rlEvent);
+      return rlEvent;
     }
 
     const errors = stateDir && statePattern

@@ -27,8 +27,10 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-11-27 (idle-restart carry, build-host build+verify PASS): +inbox-idle-restart (macOS voice-inbox idle restart) → 64.
   // 2026-11-28 (model-arrival autopilot): +model-arrival-autopilot (self-provisioning + retired-route self-heal) → 65.
   // 2026-11-30 (bus-unify P7): +bus-ingest (cross-machine link: inbound gate, receipts, outbox) → 66.
-  it('registry declares 66 jobs (66 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 66);
+  // 2026-12-05 (branch-merge-flow WP-17): +release-nightly, +flow-watch, +flow-pullback → 69.
+  // 2026-12-06 (model-slot-reap): +model-slot-reap (leaked model-concurrency slot claims) → 70.
+  it('registry declares 70 jobs (70 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 70);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -53,6 +55,8 @@ describe('MAINTENANCE_JOBS registry', () => {
       'dictation-app-profile-review',
       'dictation-prune',
       'end-of-day-commit',
+      'flow-pullback',
+      'flow-watch',
       'inbox-idle-restart',
       'integrations-health',
       'knowledge-publish',
@@ -62,6 +66,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'model-profile-recalibrate',
       'model-profile-research',
       'model-router-cooldown-normalize',
+      'model-slot-reap',
       'name-corpus-refresh',
       'nonpaged-pool-watch',
       'observations-prune',
@@ -75,6 +80,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'rate-limit-interpreter',
       'recall-index',
       'redteam-recurring',
+      'release-nightly',
       'reminder-resume-drain',
       'reminders-liveness',
       'reservation-gc',
@@ -112,8 +118,8 @@ describe('MAINTENANCE_JOBS registry', () => {
     assert.equal(names.indexOf('bus-ingest'), names.indexOf('bus-prune') + 1, 'registered right after bus-prune');
   });
 
-  it('splits jobs correctly by host (66 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 66);
+  it('splits jobs correctly by host (70 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 70);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });
@@ -221,6 +227,25 @@ describe('MAINTENANCE_JOBS registry', () => {
     assert.equal(findJob('proxy-pool-refresh'), undefined);
     assert.equal(findJob('dashboard-refresh'), undefined);
     assert.equal(findJob('delivered-store-compact'), undefined);
+  });
+
+  it('model-slot-reap is declared for host pa, 5-minute cadence, destructive, one dot-digits slot target', () => {
+    const job = findJob('model-slot-reap');
+    assert.ok(job, 'model-slot-reap should exist');
+    assert.equal(job!.host, 'pa');
+    assert.equal(resolveEvery(job!), 5 * 60_000);
+    assert.equal(job!.destructive, true);
+    assert.equal(job!.shedWhenDegraded, true);
+    assert.equal(job!.targets.length, 1);
+    const t = job!.targets[0];
+    // Tags may contain dots — the anchor is the trailing slot index only.
+    assert.ok(t.match.test('opencode-opencode_deepseek-v4.1-flash-free.1'));
+    assert.ok(t.match.test('claude-default.3'));
+    assert.equal(t.match.test('not-a-slot'), false);
+    assert.equal(t.action, 'delete');
+    assert.equal(t.ownership, 'pa-owned');
+    assert.ok(t.evidence.includes('model-concurrency.ts'), 'evidence names the sole writer');
+    assert.ok(t.note, 'the liveness-based selection must be declared in the target note');
   });
 
   function resolveEvery(job: (typeof MAINTENANCE_JOBS)[number]): number {
@@ -418,6 +443,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'dictation-prune',
       'knowledge-publish',
       'model-router-cooldown-normalize',
+      'model-slot-reap',
       'observations-prune',
       'orphan-ledger-prune',
       'orphan-worker-reap',
@@ -479,9 +505,10 @@ describe('MAINTENANCE_JOBS registry', () => {
       doc.includes('backlog-fragments-drain'),
       'the drain must be documented in docs/maintenance-jobs.md',
     );
-    // The counts line states the current registry total (the 2026-09-13 trim
-    // moved the per-join history to git log). The numbers are derived from the
-    // registry itself, so the doc pin cannot go stale at the next job addition.
+    // Registry-derived but NOT self-maintaining ("cannot go stale" died with
+    // model-slot-reap, 2026-12-06): adding or removing a job requires, in ONE
+    // change — (1) the registry table entry, (2) this test's count/name pins,
+    // (3) the counts line + dated clause in docs/maintenance-jobs.md.
     const paHostCount = MAINTENANCE_JOBS.filter((j) => j.host === 'pa').length;
     const botHostCount = MAINTENANCE_JOBS.filter((j) => j.host === 'bot').length;
     assert.ok(

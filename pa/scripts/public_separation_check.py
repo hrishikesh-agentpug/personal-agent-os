@@ -28,7 +28,7 @@ CLI:
   python pa/scripts/public_separation_check.py \\
     --repo <git-dir-or-worktree> \\
     --patterns <patterns-file> [--patterns <more> ...]  # unioned
-    [--mode contents|paths|history|all]                 # default all
+    [--mode contents|paths|history|published|all]       # default all
     [--paths <file|"-">]                                # newline-separated; "-" = stdin
 
 Patterns file format = the pii-tripwires format: one Python regex per line,
@@ -45,6 +45,12 @@ Modes:
              (raw, separators -> spaces, camelCase split). With --paths,
              restricted to EXACTLY that newline-separated set.
              Reports: VIOLATION PATH <path> pattern#<N>
+  published — what a publication carries: the `contents` layer over the tree at
+             HEAD, then the `paths` layer over the tree's own tracked paths
+             (git ls-files) ONLY. Never reads `git log`, history-touched paths
+             or commit messages; `commits=0` in the summary.
+             Reports: VIOLATION CONTENT <file>:<line> pattern#<N>
+                      VIOLATION PATH <path> pattern#<N>
   history  — over `git log --all`: every touched path, every blob content,
              every commit message.
              Reports: VIOLATION HISTORY-CONTENT <sha> <file>:<line> pattern#<N>
@@ -270,7 +276,8 @@ def mode_contents(repo: str, sc: Scanner) -> None:
             sc.match_content_line(f"{path}:{i}", line)
 
 
-def mode_paths(repo: str, sc: Scanner, restrict: list[str] | None) -> None:
+def mode_paths(repo: str, sc: Scanner, restrict: list[str] | None, *,
+               tree_only: bool = False) -> None:
     if restrict is not None:
         paths = list(restrict)
     else:
@@ -278,11 +285,12 @@ def mode_paths(repo: str, sc: Scanner, restrict: list[str] | None) -> None:
         if r.returncode != 0:
             raise RuntimeError(f"git ls-files failed: {r.stderr.strip()[:200]}")
         paths = [p for p in r.stdout.splitlines() if p.strip()]
-        # plus every path ever touched in history
-        for touched in history_touched_paths(repo):
-            for p in touched:
-                if p and p not in paths:
-                    paths.append(p)
+        # plus every path ever touched in history (unless only the tree matters)
+        if not tree_only:
+            for touched in history_touched_paths(repo):
+                for p in touched:
+                    if p and p not in paths:
+                        paths.append(p)
     sc.files += len(paths)
     for path in paths:
         sc.match_path(path)
@@ -380,12 +388,17 @@ def run(repo: str, patterns: list[tuple[str, frozenset | None]], mode: str, path
         restrict = read_paths_arg(paths_arg)
         if mode == "all":
             mode = "paths"  # --paths restricts only the paths layer
-    modes = ["contents", "paths", "history"] if mode == "all" else [mode]
+    if mode == "all":
+        modes = ["contents", "paths", "history"]
+    elif mode == "published":
+        modes = ["contents", "paths"]
+    else:
+        modes = [mode]
     for m in modes:
         if m == "contents":
             mode_contents(repo, sc)
         elif m == "paths":
-            mode_paths(repo, sc, restrict)
+            mode_paths(repo, sc, restrict, tree_only=(mode == "published"))
         elif m == "history":
             mode_history(repo, sc)
         else:
@@ -405,7 +418,7 @@ def main() -> int:
     ap.add_argument("--patterns", action="append", required=True,
                     help="patterns file (guard pii-tripwires format); repeatable, unioned")
     ap.add_argument("--mode", default="all",
-                    choices=["contents", "paths", "history", "all"])
+                    choices=["contents", "paths", "history", "published", "all"])
     ap.add_argument("--paths", default=None,
                     help="file with newline-separated paths ('-' = stdin); "
                          "restricts --mode paths to exactly that set")

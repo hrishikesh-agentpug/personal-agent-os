@@ -597,6 +597,12 @@ a.cmp-act[target="_blank"]::after { content: "\2197"; font-size: 0.9em; line-hei
   .work.work-live .live-dot { animation: live-pulse 1.6s ease-in-out infinite; }
 }
 .work-log { margin-left: 22px; display: flex; flex-direction: column; gap: 10px; }
+/* Run heartbeat: one quiet line under a running turn's work block. */
+.run-heartbeat { display: flex; align-items: center; gap: 8px; margin: 6px 0 0 22px; font-size: var(--text-xs); color: var(--faint); font-variant-numeric: tabular-nums; }
+.run-heartbeat-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+@media (prefers-reduced-motion: no-preference) { .run-heartbeat-dot { animation: live-pulse 1.6s ease-in-out infinite; } }
+.run-heartbeat-stale { color: var(--danger-ink); }
+.run-heartbeat-stale .run-heartbeat-dot { animation: none; }
 /* WP-5/WP-8b fix (2026-09-22, feedback vi-e02a0d7e7506): the step label,
    timestamp AND any fold-in card (ask/answer/snap) used to sit as siblings
    in one flex-wrap row — a wide card (.ask-card's flex-basis:90%) forced the
@@ -3320,5 +3326,50 @@ textarea.notes-editor-text:focus { outline: none; border-color: var(--accent-ink
 .notes-hit-group { margin: 6px 0 0; font-size: var(--text-sm); font-weight: 600; color: var(--dim); overflow-wrap: anywhere; }
 .notes-hit.clamp .notes-text { max-height: 6em; overflow: hidden; }
 .archive-notes-head { margin: 4px 0 0; font-size: var(--text-sm); font-weight: 600; color: var(--dim); }
+
+/* Turn timing (2026-12-06 turn-timing): the per-turn readout under the
+   answer (faint meta weight via .meta; wraps on a narrow phone) and the
+   per-part arrival line. Only declared tokens; appended BEFORE the
+   .chip-flash rule — theme-icons T4c pins .chip-flash as the file's LAST
+   rule. */
+.turn-timing {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.turn-timing.meta { line-height: 1.35; }
+.part-timing {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.part-timing.meta { line-height: 1.35; }
+
+/* Timing sheet (2026-12-06 turn-timing slice 2): the timeline sheet rows and
+   the .turn-timing line's tap-target reset. Declared tokens only; appended
+   BEFORE the .chip-flash rule — theme-icons T4c pins it as the file's LAST
+   rule. Readable at 360 px: rows wrap, no fixed widths. */
+button.turn-timing {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit; font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.timing-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.timing-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.timing-row .timing-label { flex: none; min-width: 9ch; color: var(--faint); }
+.timing-row .timing-stamp { flex: none; font-variant-numeric: tabular-nums; }
+.timing-row .timing-gap { color: var(--faint); font-variant-numeric: tabular-nums; }
 
 .chip-flash { background-color: var(--accent-tint-hover); }

@@ -39,6 +39,10 @@ from pathlib import Path
 from typing import NoReturn, Iterator
 
 import topic_ownership  # noqa: E402  (account-isolation §3.9.6: ONE python twin of the ownership rule)
+# pa/scripts holds the helpers both packages share; located from this file so the
+# import does not depend on cwd or PYTHONPATH.
+sys.path.append(str(Path(__file__).resolve().parents[3] / "pa" / "scripts"))
+from dir_lock_refusal import _refused_lock_age_ms  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # BEGIN SHARED LEDGER HELPER
@@ -1641,23 +1645,6 @@ def route_queue_pwa_path() -> str:
     Writers demux into it via resolve_append_target. Twin filename of pa's
     ROUTE_QUEUE_PWA_FILENAME (contract §1.1)."""
     return os.path.join(pa_home(), "voice-inbox", "route-queue-pwa.jsonl")
-
-
-def _refused_lock_age_ms(lock_dir: str, refusal: OSError) -> float | None:
-    """Age of the lock that refused our mkdir; None if it has since vanished.
-
-    Windows answers mkdir with access-denied, not "exists", while the previous
-    holder's rmdir is still pending. That counts as a live lock (age 0: wait,
-    never steal). Elsewhere PermissionError is a real permission problem and
-    propagates."""
-    if isinstance(refusal, PermissionError):
-        if os.name != "nt":
-            raise refusal
-        return 0.0
-    try:
-        return (time.time() - os.stat(lock_dir).st_mtime) * 1000
-    except FileNotFoundError:
-        return None
 
 
 @contextmanager

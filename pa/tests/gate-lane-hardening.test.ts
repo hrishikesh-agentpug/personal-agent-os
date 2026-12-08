@@ -21,6 +21,10 @@ import { createRequire } from 'node:module';
 const REPO = join(__dirname, '..', '..', '..');
 const GATE = join(REPO, 'pa', 'scripts', 'gate-push.mjs');
 const gate = createRequire(__filename)(GATE);
+// The interpreter of the py-test phase is the gate's own rule (build spec 2.8, gate-push.mjs):
+// PA_PYTHON when it is set and not blank, else a bare `python`; quoted when the path holds a space.
+const PY_BIN = (process.env.PA_PYTHON ?? '').trim() || 'python';
+const PY = /\s/.test(PY_BIN) && !/^".*"$/.test(PY_BIN) ? `"${PY_BIN}"` : PY_BIN;
 
 type Radius = { pa: string[]; vi?: string[]; py: string[] };
 type Plan = {
@@ -73,7 +77,7 @@ describe('F2 docs lane only skips docs no test reads', () => {
     assert.equal(p.lane, 'docs-read');
     assert.equal(p.commands!['pa-test'].command, 'npm test -- docs-crossref.test.ts docs-lint.test.ts');
     assert.equal(p.commands!['pa-test'].cwd, 'pa');
-    assert.equal(p.commands!['py-test'].command, 'python -m unittest discover -s pa/scripts/tests -p "test_docs.py"');
+    assert.equal(p.commands!['py-test'].command, `${PY} -m unittest discover -s pa/scripts/tests -p "test_docs.py"`);
     // 2026-11-26 gate-radius re-anchor: the docs lane now also skips vi-test
     // (the gate gained the phase).
     assert.equal(p.skip!['vi-test'], 'docs-read lane (no voice-inbox test files to run)');
@@ -188,7 +192,7 @@ describe('F5 code-small is radius-owned, one hop, all roots', () => {
 
   it('code-small plan: py-test runs the python radius, skips when it is empty', () => {
     const withPy = plan('code-small', ['pa/src/lib/a.ts'], { pa: ['a.test.ts'], py: ['test_c.py'] });
-    assert.equal(withPy.commands!['py-test'].command, 'python -m unittest discover -s pa/scripts/tests -p "test_c.py"');
+    assert.equal(withPy.commands!['py-test'].command, `${PY} -m unittest discover -s pa/scripts/tests -p "test_c.py"`);
     const noPy = plan('code-small', ['pa/src/lib/a.ts'], { pa: ['a.test.ts'], py: [] });
     assert.equal(noPy.commands!['py-test'], undefined);
     assert.ok(noPy.skip!['py-test']);

@@ -221,8 +221,9 @@ describe('runEndOfDayCommit push arm (pushcad 2026-11-18)', () => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
+  /** The pair the degenerate ref map dispatches: framework.release (spec 2.9). */
   function writeState(home: string, state: Record<string, unknown>): void {
-    writeFileSync(join(home, 'push-cadence-state.json'), JSON.stringify(state), 'utf8');
+    writeFileSync(join(home, 'push-cadence-state.framework.release.json'), JSON.stringify(state), 'utf8');
   }
 
   it('push disabled (default config, no push key) ⇒ zero spawns and detail.push = { skipped: push-disabled }', async () => {
@@ -244,7 +245,11 @@ describe('runEndOfDayCommit push arm (pushcad 2026-11-18)', () => {
     assert.equal(h.spawnCalls.length, 1);
     const call = h.spawnCalls[0];
     assert.equal(call.cmd, process.execPath, 'the wrapper runs under the same node');
-    assert.equal(call.args.length, 1, 'argv[1] is exactly the wrapper path');
+    assert.deepEqual(
+      call.args.slice(1),
+      ['--flow', 'release', '--repo-root', h.repoRoot],
+      'the degenerate framework arm: --flow release, no --repo, always --repo-root (spec 2.9)',
+    );
     const script = call.args[0];
     assert.ok(script.endsWith(join('pa', 'scripts', 'push-cadence.mjs')), `wrapper path in argv: ${script}`);
     // The job→wrapper file pairing is pinned, not assumed: the SAME relative path
@@ -321,7 +326,7 @@ describe('runEndOfDayCommit push arm (pushcad 2026-11-18)', () => {
   it('a corrupt state file fails open: the arm proceeds as if state were default', async () => {
     const h = makeHarness();
     h.setConfig({ enabled: true, commit: 'end_of_day', push: true });
-    writeFileSync(join(tempDir, 'push-cadence-state.json'), '{not json at all', 'utf8');
+    writeFileSync(join(tempDir, 'push-cadence-state.framework.release.json'), '{not json at all', 'utf8');
     const r = await runEndOfDayCommit(CTX, h.deps);
     assert.equal(h.spawnCalls.length, 1, 'corrupt state = default = dispatch');
     assert.deepEqual((r.detail as any).push, { dispatched: true });

@@ -45,6 +45,51 @@ const FIXTURE_CATALOG: NonNullable<ModelResolutionDeps['catalog']> = {
       probed: false,
       default: 'gemini-3-pro',
     },
+    // A zclaude-SHAPED worker (2026-12-06 anomaly-A evidence): live ids carry
+    // a `[1m]` context suffix, the bare words are aliases, and there is NO
+    // aliasTargets mapping — the prefix rule is the only translation path.
+    zcl: {
+      live: ['glm-5.4[1m]', 'glm-5.3-flash[1m]'],
+      aliases: ['glm-5.3', 'glm-5.3-flash', 'glm-5.4', 'ghost'],
+      source: 'test fixture',
+      probed: false,
+    },
+    // A claude-SHAPED worker: aliasTargets maps each alias to its concrete id.
+    kb: {
+      live: ['claude-fable-5-2', 'claude-opus-5-5'],
+      aliases: ['fable', 'opus'],
+      aliasTargets: { fable: ['claude-fable-5-2'], opus: ['claude-opus-5-5'] },
+      source: 'test fixture',
+      probed: false,
+    },
+    // A family-slug worker: one alias, MULTIPLE targets (catalog target order
+    // is the tie-break).
+    fam: {
+      live: ['fam-a-high', 'fam-a-low', 'fam-b-high'],
+      aliases: ['fam'],
+      aliasTargets: { fam: ['fam-b-high', 'fam-a-high'] },
+      source: 'test fixture',
+      probed: false,
+    },
+    // An AMBIGUOUS prefix worker: the alias prefixes TWO live ids — no unique
+    // translation, the pick stands.
+    amb: {
+      live: ['x-1m', 'x-2m'],
+      aliases: ['x'],
+      source: 'test fixture',
+      probed: false,
+    },
+    // An IN-POOL alias (claude-shaped live carries the alias id): 'nick' has
+    // no targets and no prefix hit — the verbatim fallback keeps it servable
+    // as itself; 'vic' HAS a targets mapping and translates even though it
+    // was already servable verbatim (the mapping wins over verbatim).
+    inpool: {
+      live: ['a-1', 'a-2', 'nick', 'vic'],
+      aliases: ['nick', 'vic'],
+      aliasTargets: { vic: ['a-2'] },
+      source: 'test fixture',
+      probed: false,
+    },
   },
   deprecated: {},
 };
@@ -134,10 +179,12 @@ describe('parseManualSelect — the ONE tolerant parser (JSON-TEXT -> envelope |
 // ---------------------------------------------------------------------------
 
 describe('resolveManualSelect — resolvability + resolution, checks in order', () => {
-  it('happy cli-only pick resolves to { cli }', () => {
+  it('happy cli-only pick resolves to the worker and FILLS its default model (§2.6)', () => {
+    // claude's fixture default is claude-opus-4-5; zero prefs rows =>
+    // 'worker-default' — the block-list fill, not a pin.
     assert.deepEqual(
       resolveManualSelect({ cli: 'claude' }, deps(), { workerNames: ['claude', 'codex', 'agy'] }),
-      { cli: 'claude' },
+      { cli: 'claude', model: 'claude-opus-4-5', modelSource: 'worker-default' },
     );
   });
 
@@ -221,7 +268,7 @@ describe('resolveManualSelect — resolvability + resolution, checks in order', 
     // runtime would refuse it unpicked (manual_only).
     assert.deepEqual(
       resolveManualSelect({ cli: 'claude' }, deps(), { workerNames: ['claude'] }),
-      { cli: 'claude' },
+      { cli: 'claude', model: 'claude-opus-4-5', modelSource: 'worker-default' },
     );
   });
 
@@ -238,19 +285,234 @@ describe('resolveManualSelect — resolvability + resolution, checks in order', 
       undefined,
     );
     // And a cli-only pick on the same faulty deps still resolves — the fault
-    // only matters for the checks that need the catalog.
-    assert.deepEqual(resolveManualSelect({ cli: 'claude' }, faulty), { cli: 'claude' });
+    // only matters for the checks that need the catalog; the fill degrades to
+    // no model and stamps the source word.
+    assert.deepEqual(resolveManualSelect({ cli: 'claude' }, faulty), {
+      cli: 'claude', modelSource: 'worker-default',
+    });
   });
 
   it('an absent pick is undefined (NULL = Auto)', () => {
     assert.equal(resolveManualSelect(undefined, deps()), undefined);
   });
-
   it('never mutates the pick', () => {
     const pick: ManualSelectEnvelope = { cli: 'agy', model: 'gemini-3-pro', effort: 'high' };
     const before = JSON.stringify(pick);
     resolveManualSelect(pick, deps());
     assert.equal(JSON.stringify(pick), before);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('resolveManualSelect — model ALIAS translation (2026-12-06 SPEC §3.1 edit 3, anomaly A)', () => {
+  // ANOMALY A REPRO (suspect ii): the operator picks a bare alias word
+  // (`glm-5.3-flash`), the serving hop carries the LIVE id the CLI expands it
+  // to (`glm-5.3-flash[1m]`), and the old resolver returned the alias
+  // verbatim — so an IDENTICAL served worker+model read `overridden`. The
+  // fix: an alias pick resolves to the live id it aliases.
+  it('MS-AL1: a prefix-only alias pick resolves to the unique live id it prefixes (zclaude shape)', () => {
+    assert.deepEqual(
+      resolveManualSelect({ cli: 'zcl', model: 'glm-5.3-flash' }, deps()),
+      { cli: 'zcl', model: 'glm-5.3-flash[1m]' },
+      'the resolved model is the LIVE id — never the bare alias the hop cannot compare',
+    );
+    assert.deepEqual(
+      resolveManualSelect({ cli: 'zcl', model: 'glm-5.4' }, deps()),
+      { cli: 'zcl', model: 'glm-5.4[1m]' },
+    );
+    assert.deepEqual(
+      resolveManualSelect({ cli: 'zcl', model: 'glm-5.3' }, deps()),
+      { cli: 'zcl', model: 'glm-5.3-flash[1m]' },
+      'the single live id sharing the prefix is the translation, however short the alias',
+    );
+  });
+
+  it('MS-AL2: an aliasTargets mapping wins and takes the FIRST target in the catalog order', () => {
+    assert.deepEqual(
+      resolveManualSelect({ cli: 'kb', model: 'fable' }, deps()),
+      { cli: 'kb', model: 'claude-fable-5-2' },
+    );
+    assert.deepEqual(
+      resolveManualSelect({ cli: 'fam', model: 'fam' }, deps()),
+      { cli: 'fam', model: 'fam-b-high' },
+      'multi-target: catalog target order is the tie-break, not alphabetical luck',
+    );
+  });
+
+  it('MS-AL3: an alias word outside the pool with no unique translation is NOT resolvable', () => {
+    // No mapping and no live id sharing the prefix — the CLI could not serve
+    // the bare word anyway.
+    assert.equal(resolveManualSelect({ cli: 'zcl', model: 'ghost' }, deps()), undefined);
+    // A prefix matching SEVERAL live ids is ambiguous — no guess.
+    assert.equal(resolveManualSelect({ cli: 'amb', model: 'x' }, deps()), undefined);
+  });
+
+  it('MS-AL3b: an IN-POOL alias with no translation stands verbatim — it was servable as itself', () => {
+    assert.deepEqual(resolveManualSelect({ cli: 'inpool', model: 'nick' }, deps()), {
+      cli: 'inpool', model: 'nick',
+    });
+  });
+
+  it('MS-AL3c: an IN-POOL alias WITH a targets mapping still translates (mapping wins over verbatim)', () => {
+    assert.deepEqual(resolveManualSelect({ cli: 'inpool', model: 'vic' }, deps()), {
+      cli: 'inpool', model: 'a-2',
+    }, 'servable-verbatim never suppresses an explicit aliasTargets mapping');
+  });
+
+  it('MS-AL4: a NON-alias model pick is untouched by the translation', () => {
+    assert.deepEqual(resolveManualSelect({ cli: 'zcl', model: 'glm-5.3-flash[1m]' }, deps()), {
+      cli: 'zcl', model: 'glm-5.3-flash[1m]',
+    }, 'a live id picked verbatim resolves to itself');
+    assert.deepEqual(resolveManualSelect({ cli: 'claude', model: 'claude-opus-4-5' }, deps()), {
+      cli: 'claude', model: 'claude-opus-4-5',
+    });
+  });
+
+  it('MS-AL5: a bare cli pick FILLS the worker default (first live candidate — no catalog default field)', () => {
+    assert.deepEqual(resolveManualSelect({ cli: 'zcl' }, deps()), {
+      cli: 'zcl', model: 'glm-5.4[1m]', modelSource: 'worker-default',
+    });
+  });
+
+  it('MS-AL6: a catalog-less worker + model pick is NOT resolvable (the qwen4 case)', () => {
+    assert.equal(resolveManualSelect({ cli: 'nosuchworker', model: 'm' }, deps()), undefined);
+    // And a cli-only pick on the same catalog-less worker stays resolvable —
+    // model stays UNDEFINED (the executor's config floor supplies it) and the
+    // source word stamps 'worker-default' (§2.6, the qwen4 shape).
+    assert.deepEqual(resolveManualSelect({ cli: 'nosuchworker' }, deps()), {
+      cli: 'nosuchworker', modelSource: 'worker-default',
+    });
+  });
+
+  it('MS-AL7: the translation is DETERMINISTIC — resolve twice, identical result (anomaly A suspect iii ruled out)', () => {
+    const a = resolveManualSelect({ cli: 'zcl', model: 'glm-5.3-flash' }, deps());
+    const b = resolveManualSelect({ cli: 'zcl', model: 'glm-5.3-flash' }, deps());
+    assert.deepEqual(a, b);
+    assert.deepEqual(a, { cli: 'zcl', model: 'glm-5.3-flash[1m]' });
+  });
+
+  it('MS-AL8: the applied hop carries the LIVE id, not the alias', () => {
+    const r = applyManualSelect(
+      ['codex', 'zcl'],
+      [{ worker: 'codex', model: 'gpt-5.1', effort: 'medium' }, { worker: 'zcl', model: 'glm-5.4[1m]' }],
+      { cli: 'zcl', model: 'glm-5.3-flash' },
+      deps(),
+      { workerNames: ['codex', 'zcl'] },
+    );
+    assert.equal(r.honored, true);
+    assert.deepEqual(r.order, ['zcl', 'codex']);
+    assert.deepEqual(
+      r.hops[0],
+      { worker: 'zcl', model: 'glm-5.3-flash[1m]' },
+      'the hop override speaks the translated id so the serving comparison can honor',
+    );
+    assert.deepEqual(r.resolved, { cli: 'zcl', model: 'glm-5.3-flash[1m]' });
+  });
+
+  it('MS-AL9: never mutates the pick — the envelope keeps the alias the operator picked', () => {
+    const pick: ManualSelectEnvelope = { cli: 'zcl', model: 'glm-5.3-flash' };
+    const before = JSON.stringify(pick);
+    resolveManualSelect(pick, deps());
+    assert.equal(JSON.stringify(pick), before);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('resolveManualSelect — block-list fill + modelSource (2026-12-06 SPEC §2.6)', () => {
+  it('MS-BL1: zero prefs rows => the catalog default fills and stamps worker-default', () => {
+    assert.deepEqual(resolveManualSelect({ cli: 'claude' }, deps()), {
+      cli: 'claude', model: 'claude-opus-4-5', modelSource: 'worker-default',
+    });
+  });
+
+  it('MS-BL2: an explicit non-false prefs row on the resolved id stamps prefs-row', () => {
+    const d = deps({ prefs: { cli: {}, model: { 'claude/claude-opus-4-5': true } } });
+    assert.deepEqual(resolveManualSelect({ cli: 'claude' }, d), {
+      cli: 'claude', model: 'claude-opus-4-5', modelSource: 'prefs-row',
+    });
+  });
+
+  it('MS-BL3: an explicit FALSE row on the default removes it from the pool — the fill falls through (fail-closed on the row, fail-open on the worker)', () => {
+    const d = deps({ prefs: { cli: {}, model: { 'claude/claude-opus-4-5': false } } });
+    assert.deepEqual(resolveManualSelect({ cli: 'claude' }, d), {
+      cli: 'claude', model: 'claude-sonnet-4-5', modelSource: 'worker-default',
+    });
+  });
+
+  it('MS-BL4: a NAMED model pick is its own source — NO modelSource key, even with a prefs row present', () => {
+    const d = deps({ prefs: { cli: {}, model: { 'claude/claude-opus-4-5': true } } });
+    const r = resolveManualSelect({ cli: 'claude', model: 'claude-opus-4-5' }, d);
+    assert.deepEqual(r, { cli: 'claude', model: 'claude-opus-4-5' });
+    assert.ok(!('modelSource' in (r as object)), 'the word rides ONLY bare picks');
+  });
+
+  it('MS-BL5: an explicit FALSE row on a NAMED model is not resolvable (fail-closed)', () => {
+    const d = deps({ prefs: { cli: {}, model: { 'claude/claude-opus-4-5': false } } });
+    assert.equal(resolveManualSelect({ cli: 'claude', model: 'claude-opus-4-5' }, d), undefined);
+  });
+
+  it('MS-BL6: an alias whose targets are ALL disabled is not resolvable — the alias inherits off (§2.6 block-list)', () => {
+    const off = deps({ prefs: { cli: {}, model: { 'kb/claude-fable-5-2': false } } });
+    assert.equal(resolveManualSelect({ cli: 'kb', model: 'fable' }, off), undefined,
+      'the kb fixture maps fable to claude-fable-5-2 ONLY, so that target being off disables the alias');
+    // (One enabled target keeping the alias on is pinned at the helper level:
+    // model-prefs MP-AL3.)
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('applyManualSelect — fill-when-missing: never re-pin an existing hop model (§2.6)', () => {
+  const FILL_HOPS: DispatchHop[] = [
+    { worker: 'claude', model: 'brain-chose-this' },
+    { worker: 'codex' },
+  ];
+
+  it('MS-BL7: a bare pick NEVER re-pins an existing hop model — the brain model stays', () => {
+    const r = applyManualSelect(
+      ['codex', 'claude'], FILL_HOPS, { cli: 'claude' }, deps(), { workerNames: ['claude', 'codex'] },
+    );
+    assert.equal(r.honored, true);
+    assert.deepEqual(r.order, ['claude', 'codex']);
+    assert.deepEqual(
+      r.hops[0],
+      { worker: 'claude', model: 'brain-chose-this' },
+      'the default fill (claude-opus-4-5) is NOT stamped over the brain-resolved model',
+    );
+    assert.deepEqual(r.resolved, { cli: 'claude', model: 'claude-opus-4-5', modelSource: 'worker-default' });
+  });
+
+  it('MS-BL8: a bare pick FILLS a hop that would otherwise carry none', () => {
+    const r = applyManualSelect(
+      ['codex', 'claude'], FILL_HOPS, { cli: 'codex' }, deps(), { workerNames: ['claude', 'codex'] },
+    );
+    assert.equal(r.honored, true);
+    assert.deepEqual(
+      r.hops.find((h) => h.worker === 'codex'),
+      { worker: 'codex', model: 'gpt-5.1' },
+      'the bare hop (the carry/manual_only incident shape) receives the filled default',
+    );
+    assert.deepEqual(
+      r.hops.find((h) => h.worker === 'claude'),
+      { worker: 'claude', model: 'brain-chose-this' },
+      'the other worker is untouched',
+    );
+  });
+
+  it('MS-BL9: an EXPLICIT model pick still overrides the hop — the pick is the ladder top', () => {
+    const r = applyManualSelect(
+      ['codex', 'claude'], FILL_HOPS,
+      { cli: 'claude', model: 'claude-sonnet-4-5' }, deps(), { workerNames: ['claude', 'codex'] },
+    );
+    assert.equal(r.honored, true);
+    assert.deepEqual(
+      r.hops[0],
+      { worker: 'claude', model: 'claude-sonnet-4-5' },
+      'a named model overrides the brain-resolved hop model — never suppressed',
+    );
+    assert.ok(!('modelSource' in (r.resolved as object)));
   });
 });
 

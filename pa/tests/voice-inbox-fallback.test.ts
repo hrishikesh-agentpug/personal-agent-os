@@ -194,7 +194,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   router_decline  TEXT,                      -- v21 — route_task.py writes it in the routed transition (AI-405)
   router_resume   TEXT,                      -- v22 — task_telemetry.py writes it from PA_ROUTING_RESUME (2026-10-19)
   router_operator_select TEXT,               -- v24 — task_telemetry.py writes it from PA_ROUTING_OPERATOR_SELECT ('operator' | 'overridden')
-  manual_select   TEXT                       -- v24 — the conversation's pick, snapshotted RAW from conversation_meta at createTask (operator model select, 2026-11-13); NULL = Auto
+  manual_select   TEXT,                      -- v24 — the conversation's pick, snapshotted RAW from conversation_meta at createTask (operator model select, 2026-11-13); NULL = Auto
+  last_heartbeat_at TEXT,                    -- v30 — last proof of life from the task's run (task_telemetry.py)
+  router_model_source TEXT                    -- v31 - why the model was picked for the task (prompt-model-steering)
 );
 CREATE INDEX IF NOT EXISTS tasks_tenant_created ON tasks(tenant_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS input_requests (

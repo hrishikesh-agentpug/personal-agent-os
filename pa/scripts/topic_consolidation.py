@@ -74,6 +74,8 @@ from datetime import datetime, timezone, timedelta
 
 from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+from dir_lock_refusal import _refused_lock_age_ms
+
 # The CONFIGURED local timezone: PA_TZ_OFFSET_MINUTES minutes east of UTC,
 # default (and invalid-input fallback) 0 = UTC — same convention as
 # topic_brains.py and the TS ist.ts helpers (never a bare timedelta shift on
@@ -317,12 +319,9 @@ def topic_registry_lock(path: str) -> Iterator[None]:
         try:
             os.mkdir(lock_dir)
             break  # acquired
-        except FileExistsError:
-            held = True
-            try:
-                age_ms = (time.time() - os.stat(lock_dir).st_mtime) * 1000
-            except FileNotFoundError:
-                held = False  # holder released between mkdir and stat — retry now
+        except (FileExistsError, PermissionError) as refusal:
+            age_ms = _refused_lock_age_ms(lock_dir, refusal)
+            held = age_ms is not None  # None: released between mkdir and stat — retry now
             if held and age_ms > TOPIC_REGISTRY_LOCK_STALE_MS:
                 shutil.rmtree(lock_dir, ignore_errors=True)  # dead holder: steal
                 held = False
@@ -961,7 +960,10 @@ def _acquire_topic_tasks_lock(lock_dir: str) -> bool:
         try:
             os.mkdir(lock_dir)
             return True
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as refusal:
+            # This lock never steals, so the age is unused; the call re-raises a
+            # PermissionError that is a real permission problem.
+            _refused_lock_age_ms(lock_dir, refusal)
             if attempt == 4:
                 return False
             _time.sleep(sleep_s)

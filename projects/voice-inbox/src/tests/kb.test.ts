@@ -379,7 +379,7 @@ describe('kb parser (vi-19787afc4b2e)', () => {
 describe('defaultKbRoots has no operator-path fallback (AI-264)', () => {
   it('unset PA_KB_SOURCES_PATH yields no domains dir that exists; set value rides dirname()', () => {
     // PA_HOME must be pinned to a secrets-less temp dir too: with env unset
-    // defaultKbRoots falls back to <PA_HOME>/secrets.env (kbSourcesFromSecrets),
+    // defaultKbRoots falls back to <PA_HOME>/secrets.env (kbSourcesFile),
     // so a live deployment's key would otherwise leak into this assertion.
     const home = mkdtempSync(join(tmpdir(), 'kb-home-'));
     const prev = process.env.PA_KB_SOURCES_PATH;

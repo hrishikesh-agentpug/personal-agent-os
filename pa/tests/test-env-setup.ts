@@ -21,6 +21,8 @@ process.env.PA_NOTIFY_DISABLED = '1';
 // 'teePath should be keyed by contextId' (false red at the push gate, 2026-08-24).
 // Scrub it before any module loads, like PA_HOME above.
 delete process.env.AGY_TEE_OUT;
+// Same for the lane heartbeat path: it names a live log whose mtime a lane reads as liveness.
+delete process.env.PA_LANE_HEARTBEAT_FILE;
 
 // Phase-1 awareness publication (2026-09-25, WP-A): once executeWorker opens
 // a dispatch edit-audit window on every dispatch, an un-flagged pa test that

@@ -31,6 +31,7 @@
 import { logger } from '../log.js';
 import { sqliteQuery } from '../db.js';
 import { voiceInboxLedgerPath, VOICE_INBOX_TERMINAL_STATES } from '../voice-inbox-ledger.js';
+import { isWorkerCoolingDown } from '../../rate-limits.js';
 import { parseBrainCarry } from '../model-router/brain.js';
 import { listThreads, updateThread, queueThreadInput, MAX_PENDING_INPUT_PER_THREAD, threadStoreConfig, type ThreadRecord } from './thread-store.js';
 import { isThreadExecutionInFlight } from './executor.js';
@@ -62,6 +63,7 @@ export type LaneContinuationSpawnReason =
   | 'workdir-mismatch'        // Claude transcripts are keyed by cwd, so another cwd has no session
   | 'session-unusable'        // absent, past the 24h TTL, or the transcript is gone
   | 'cli-changed'             // first hop is neither the session's CLI nor its sibling
+  | 'worker-cooling'          // WP2c (2026-12-07): the captured session's worker has an ACTIVE bench — resuming would re-drive a quota-dead CLI; the fresh-dispatch routing honors benches
   | 'brain-fresh';            // routing-brain-owns-dispatch §0.5: the intake brain's resume answer was 'fresh'
 
 export type LaneContinuationDecision =
@@ -102,6 +104,13 @@ export interface LaneContinuationFacts {
    *  still 'incumbent-in-flight'); it only redirects a WOULD-BE wake to
    *  'brain-fresh'. 'resume'/absent ⇒ today's wake, byte-identical. */
   brainResume?: 'resume' | 'fresh';
+  /** WP2c (2026-12-07): `isWorkerCoolingDown(incumbent.session.worker)` — the
+   *  captured run's worker has an ACTIVE bench. A guard like the CLI check,
+   *  resolved by the caller and FAIL-OPEN there (a thrown check reads as not
+   *  cooling — byte-identical resume). Absent/false ⇒ today's wake,
+   *  byte-identical; true declines the wake ('worker-cooling') so the turn
+   *  spawns through the fresh-dispatch routing, which honors benches. */
+  sessionWorkerCooling?: boolean;
 }
 
 /** The conversation's incumbent in this lane: the NEWEST record carrying one
@@ -242,6 +251,19 @@ export function decideLaneContinuation(facts: LaneContinuationFacts): LaneContin
     const sessionCli = incumbent.session.worker;
     if (facts.chainHead !== sessionCli && RESUME_COMPATIBLE[sessionCli] !== facts.chainHead) return spawn('cli-changed');
   }
+
+  // WP2c (2026-12-07) — the availability guard. The CLI check above asks
+  // whether the head COULD resume; this asks whether the captured run's OWN
+  // worker is ALLOWED to run at all: an active bench (quota window, provider
+  // outage rest) means the resume would re-drive a dead CLI. Declining spawns —
+  // the caller's fresh-dispatch routing honors benches and picks a healthy
+  // worker. A guard like the CLI check: it sits BEFORE the brain's resume
+  // answer (a bench is an availability fact, not a preference — the brain's
+  // 'fresh' answer and the bench both decline, and the bench is the honest
+  // reason word). A resume-compatible sibling head does NOT escape it:
+  // whether a sibling may take the work at all is the fresh chain's per-hop
+  // eligibility decision (autoDispatchEligibility), never this table's.
+  if (facts.sessionWorkerCooling === true) return spawn('worker-cooling');
 
   // §0.5 — the brain's resume answer, applied AT the wake return only: every
   // guard above keeps its own arm (a 'fresh' answer never overrides a live
@@ -436,6 +458,16 @@ export async function continueLaneConversation(args: ContinueLaneConversationArg
     const sessionUsable = incumbent?.session
       ? await isLaneSessionValid(incumbent.session, incumbent.workdir).catch(() => false)
       : false;
+    // WP2c (2026-12-07): is the captured run's worker allowed to run at all?
+    // The ONE availability seam every dispatch consumer already uses
+    // (autoDispatchEligibility's cooling arm). FAIL-OPEN: a thrown check reads
+    // as not-cooling — today's wake, byte-identical — the consult must never
+    // cost the turn. (A store-unreadable fault inside the seam itself reads as
+    // cooling, the seam's own fail-closed-per-worker posture — the same
+    // posture the fresh dispatch applies, so both paths agree on unknown.)
+    const sessionWorkerCooling = incumbent?.session !== undefined
+      ? await isWorkerCoolingDown(incumbent.session.worker).catch(() => false)
+      : false;
     const inFlight = incumbent !== undefined && isThreadExecutionInFlight(args.key, incumbent.id);
     const decision = decideLaneContinuation({
       threads,
@@ -448,6 +480,7 @@ export async function continueLaneConversation(args: ContinueLaneConversationArg
       sessionUsable,
       inFlight,
       pendingInputCap: MAX_PENDING_INPUT_PER_THREAD,
+      ...(sessionWorkerCooling ? { sessionWorkerCooling: true } : {}),
       ...(args.resumeAnswer !== undefined ? { brainResume: args.resumeAnswer } : {}),
     });
     if (decision.kind === 'spawn') {

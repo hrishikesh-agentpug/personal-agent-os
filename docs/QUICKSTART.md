@@ -24,7 +24,7 @@ New here? [`docs/FEATURES.md`](FEATURES.md) is the one-screen inventory of every
 These commands work identically on Windows (PowerShell 7+), macOS, and Linux:
 
 ```bash
-git clone https://github.com/coderexpert123/pa-framework.git
+git clone https://github.com/<owner>/personal-agent-os.git pa-framework
 cd pa-framework
 
 # pa orchestrator

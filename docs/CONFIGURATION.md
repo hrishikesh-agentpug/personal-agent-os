@@ -121,14 +121,14 @@ Run `pa costs [--day|--week|--month] [--skill] [--json]` for rollups by worker/m
 
 ### GitWorkflowConfig
 
-Whether shipped skills may run git on your behalf, and the commit/report cadence your assistant keeps. `pa init` scaffolds `enabled: false` (run-only); an absent block auto-resolves — enabled when origin is your own repo/fork, disabled when origin is the canonical framework repo (`github.com/coderexpert123/pa-framework`); explicit `enabled: false` always wins.
+Whether shipped skills may run git on your behalf, and the commit/report cadence your assistant keeps. `pa init` scaffolds `enabled: false` (run-only); an absent block auto-resolves — enabled when origin is your own repo/fork, disabled when origin is the canonical framework repo (`github.com/<owner>/personal-agent-os`); explicit `enabled: false` always wins.
 
 | Field | Type | Required | Default | Effect |
 |---|---|---|---|---|
 | `enabled` | boolean | No | absent = auto-resolved | True for your own repo/fork; false when origin is the canonical framework repo. Explicit `false` always wins. `false` = run-only: `update-brain` skips snapshot commits, the self-improver code-fix lane skips. Probe: `pa git-guard [<dir>]` — exit 0 only when enabled AND `<dir>` is inside a git work tree. |
 | `commit` | `'end_of_day' \| 'manual' \| 'off'` | No | `'end_of_day'` when enabled | The nightly end-of-day commit — the declared `end-of-day-commit` maintenance job, due 22:30 machine-local, idle-gated. It commits only; it never pushes. |
 | `report` | `'quiet' \| 'summary' \| 'full'` | No | `'quiet'` | Failures only; `summary`/`full` post the nightly commit result to the resolved alerts surface. |
-| ~~`report_thread`~~ | — | — | — | **RETIRED 2026-11-18** (strays wave): the summary/full report thread id was a telegram-era routing artifact; the report posts to the resolved alerts surface with no thread override. A legacy `report_thread:` row is neither validated nor read, like `push:`. |
+| removed: `report_thread` | — | — | — | **RETIRED 2026-11-18** (strays wave): the summary/full report thread id was a telegram-era routing artifact; the report posts to the resolved alerts surface with no thread override. A legacy `report_thread:` row is neither validated nor read, like `push:`. |
 
 ### CostTierConfig
 
@@ -511,7 +511,7 @@ Only for lock-TTL debugging or tests needing short TTLs — see `docs/multi-sess
 | `PA_LOCK_RENEW_INTERVAL_MS` | `60000` (1 min) | How often `startLockRenewal()` refreshes a held lock's heartbeat. |
 | `PA_LOCK_RENEW_MAX_MS` | `21600000` (6 h) | Absolute cap on `startLockRenewal()`; past it the lock goes stale normally. |
 | `PA_HEARTBEAT_WRITE_RETRY_MS` | `1000,5000,15000` (1 s/5 s/15 s) | Renewal write-failure retry ladder (`renewHeartbeat()`, AI-179): one immediate attempt plus one retry per comma-separated ms delay (invalid/absent → default); on exhaustion the tick verifies the row (`peekLockRow`) before `onLost`. |
-| `PA_PUBLIC_SYNC_LOCK_WAIT_MS` | `300000` (5 min) | `public-sync` wait for the git-public lock before exit 5 (busy); test-only in practice — leave unset in production. |
+| `PA_PUBLIC_SYNC_LOCK_WAIT_MS` | `300000` (5 min) | Retired public-sync path (`docs/repo-topology.md`): wait for the git-public lock before exit 5 (busy); test-only in practice — leave unset in production. |
 | `PA_TEST_TMP_DIR` | unset | Where run-tests.mjs points `TMP`/`TEMP` so test temp files (sqlite fsyncs) land off the repo drive; set = that dir (must exist), unset = the fast-drive scratch dir if present, else the OS default. Unset on CI. |
 | `PA_CDISK_FLOOR_BYTES` | `5368709120` (5 GiB) | `c-disk-floor-watchdog` (pa host) alert floor: pages when C: free bytes cross below it. Default is a deployment convention (the push gate's free-space precondition), not a property of the job. |
 | `PA_CDISK_SCAN_ROOT` | `C:/wt` (win32) | `c-disk-floor-watchdog` scratch root whose top consumers the crossing alert names. |

@@ -253,3 +253,69 @@ def test_apply_skips_empty_request_and_preserves_existing_archive(tmp_path):
     lines = archive_lines(tmp_path)
     assert len(lines) == 3  # the pre-existing line + 2 appended
     assert lines[0]["text"] == "existing"  # never reordered or rewritten
+
+
+# ---------------------------------------------------------------------------
+# archive_lock — a refused mkdir
+# ---------------------------------------------------------------------------
+
+def _patch_lock_os(monkeypatch, name, mkdir):
+    """The script does the mkdir; the shared refusal helper reads
+    dir_lock_refusal's `os.name`, so both modules see the same stand-in."""
+    stand_in = sync._OsStandIn(name, mkdir)
+    monkeypatch.setattr(mig, "os", stand_in)
+    monkeypatch.setattr(sync.dir_lock_refusal, "os", stand_in)
+
+
+def test_archive_lock_waits_out_windows_access_denied_on_mkdir(tmp_path, monkeypatch):
+    """Windows answers mkdir with access-denied while the previous holder's
+    rmdir is still pending: that is a lock being released, so wait and retry."""
+    archive = str(tmp_path / "conversation-history.jsonl")
+    lock = tmp_path / "conversation-history.jsonl.lock"
+    calls, sleeps = [], []
+
+    def denied_once(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError(13, "Access is denied")
+        return os.mkdir(path, *args, **kwargs)
+
+    _patch_lock_os(monkeypatch, "nt", denied_once)
+    monkeypatch.setattr(mig.time, "sleep", sleeps.append)
+
+    with mig.archive_lock(archive):
+        assert lock.is_dir(), "must hold the mkdir lock inside the context"
+    assert not lock.exists(), "release must remove the lock directory"
+    assert len(calls) == 2
+    assert len(sleeps) == 1, "a denied mkdir must back off before retrying"
+
+
+def test_archive_lock_fails_loudly_when_access_denied_persists(tmp_path, monkeypatch):
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Access is denied")
+
+    _patch_lock_os(monkeypatch, "nt", always_denied)
+    monkeypatch.setattr(mig.time, "sleep", lambda s: None)
+
+    with pytest.raises(SystemExit):
+        with mig.archive_lock(str(tmp_path / "conversation-history.jsonl")):
+            pytest.fail("must never run unlocked")
+    assert len(calls) == mig.ARCHIVE_LOCK_RETRIES + 1
+
+
+def test_archive_lock_permission_error_propagates_off_windows(tmp_path, monkeypatch):
+    calls = []
+
+    def always_denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(13, "Permission denied")
+
+    _patch_lock_os(monkeypatch, "posix", always_denied)
+
+    with pytest.raises(PermissionError):
+        with mig.archive_lock(str(tmp_path / "conversation-history.jsonl")):
+            pytest.fail("must never run unlocked")
+    assert len(calls) == 1

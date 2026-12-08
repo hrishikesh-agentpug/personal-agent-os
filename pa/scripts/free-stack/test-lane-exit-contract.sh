@@ -10,6 +10,8 @@
 #   C4  empty queue file -> FATAL line, exit non-zero, no QUEUE DONE
 #   C5  queue file missing -> FATAL line, exit non-zero, no QUEUE DONE
 #   C6  every brief RESUME-SKIPped -> QUEUE DONE, exit 0 (legit relaunch; exempt from the check)
+#   C8  a .md-suffixed queue line resolves (lane.sh): brief runs, REPORT written, QUEUE DONE
+#   C9  a .md-suffixed queue line resolves (lane-v2.sh): same contract as C8
 # Runs the REAL runners with a fake `pa` first on PATH: `pa hop` answers the probe instantly
 # (PROBE_OK), writes the run log with a final VERDICT: PASS, and — when FAKE_WRITE_REPORT=1 —
 # writes the brief's declared REPORT file. Everything is hermetic: scratch PA_HOME, scratch
@@ -163,6 +165,27 @@ rc=$(run_lane "$LANE2" "$d")
 statline "$d" 'START V9' >/dev/null || fail "C7 (v2 C3): unterminated final queue line DROPPED in lane-v2"
 [ -f "$d/reports/V9-REPORT.md" ] || fail "C7 (v2 C3): report not written (lane-v2)"
 echo "C7c: ok (lane-v2 unterminated final line)"
+
+# C8 — a queue line written with the brief's .md ending still resolves (2026-12-07: every brief
+# ran and every REPORT was written, yet the run ended QUEUE FAILED brief-file-missing).
+d=$(mkcase case10 B10); printf 'B10.md\n' > "$d/queue.txt"; LCASE=laneexit-c10
+rc=$(run_lane "$LANE1" "$d")
+[ "$rc" = "0" ] || fail "C8: exit $rc (want 0); status: $(cat "$d/logs/lane.status" 2>/dev/null)"
+statline "$d" 'START B10' >/dev/null || fail "C8: no START line"
+statline "$d" 'QUEUE FAILED' >/dev/null && fail "C8: QUEUE FAILED on a .md-suffixed queue line"
+statline "$d" 'QUEUE DONE' >/dev/null || fail "C8: no QUEUE DONE line"
+[ -f "$d/reports/B10-REPORT.md" ] || fail "C8: report not written"
+echo "C8: ok (.md-suffixed queue line resolves)"
+
+# C9 — the same contract through lane-v2.sh (twin runner).
+d=$(mkcase case11 V11); printf 'V11.md\n' > "$d/queue.txt"; LCASE=laneexit-c11
+rc=$(run_lane "$LANE2" "$d")
+[ "$rc" = "0" ] || fail "C9: exit $rc (want 0); status: $(cat "$d/logs/lane.status" 2>/dev/null)"
+statline "$d" 'START V11' >/dev/null || fail "C9: no START line"
+statline "$d" 'QUEUE FAILED' >/dev/null && fail "C9: QUEUE FAILED on a .md-suffixed queue line (lane-v2)"
+statline "$d" 'QUEUE DONE' >/dev/null || fail "C9: no QUEUE DONE line (lane-v2)"
+[ -f "$d/reports/V11-REPORT.md" ] || fail "C9: report not written (lane-v2)"
+echo "C9: ok (.md-suffixed queue line resolves in lane-v2)"
 
 echo "ALL TESTS PASSED"
 exit 0

@@ -40,6 +40,8 @@ import { log } from './log.js';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
 import type { GitGuardResult } from './git-guard.js';
+import { loadConfig } from '../config.js';
+import { resolveTrunkRefs, isDegenerate } from './git-cadence.js';
 
 /** The exec function shape every rollback effect runs its git commands through. */
 export type RollbackExec = (command: string, options?: { cwd?: string }) => Promise<{ stdout: string; stderr: string }>;
@@ -67,6 +69,21 @@ export interface RollbackExecDeps {
   spawnFn?: typeof spawn;
   repoRootFn?: () => Promise<string>;
   notifyFn?: typeof notifyUser;
+  /** The trunk ref map (O2, branch-merge-flow): a degenerate map keeps today's `pa run push`
+   *  ride; a non-degenerate map rides the framework BACKUP flow instead (the revert goes to the
+   *  private remote and the nightly release carries it to the public branches). Defaults to the
+   *  configured map; an unreadable config is degenerate. */
+  refsFn?: () => Promise<{ degenerate: boolean; privateRemote: string }>;
+}
+
+async function defaultRefs(): Promise<{ degenerate: boolean; privateRemote: string }> {
+  try {
+    const refs = resolveTrunkRefs((await loadConfig()).git_workflow);
+    return { degenerate: isDegenerate(refs), privateRemote: refs.private_remote };
+  } catch {
+    const refs = resolveTrunkRefs(undefined);
+    return { degenerate: true, privateRemote: refs.private_remote };
+  }
 }
 
 export interface GitRevertResult {
@@ -234,6 +251,7 @@ async function sweepLeftoverRevert(execFn: RollbackExec): Promise<void> {
  */
 async function spawnPushSkill(
   deps: Pick<RollbackExecDeps, 'spawnFn' | 'repoRootFn' | 'notifyFn'>,
+  backup = false,
 ): Promise<void> {
   const spawnDep = deps.spawnFn ?? spawn;
   // WP-13: a git-revert flag reverts a framework code-fix commit, so the push that
@@ -257,10 +275,14 @@ async function spawnPushSkill(
     const repoRoot = await repoRootFn();
     const child = spawnDep(
       process.execPath,
-      // __dirname is pa/dist/src/lib here; TWO `..` reach pa/dist/bin/pa.js — the real
+      // Non-degenerate map (O2): never `pa run push` (it would push the merge branch); the
+      // framework BACKUP flow ships the revert to the private remote, forced past its day-check.
+      // Degenerate: __dirname is pa/dist/src/lib here; TWO `..` reach pa/dist/bin/pa.js — the real
       // entry point `pa/dist/bin/pa.js` (package.json's `bin`). Do not shorten the
       // depth: this module sits one level deeper than callers in pa/dist/src.
-      [join(__dirname, '..', '..', 'bin', 'pa.js'), 'run', 'push'],
+      backup
+        ? [join(repoRoot, 'pa', 'scripts', 'push-cadence.mjs'), '--repo', 'framework', '--flow', 'backup', '--force']
+        : [join(__dirname, '..', '..', 'bin', 'pa.js'), 'run', 'push'],
       { detached: true, windowsHide: true, stdio: 'ignore', cwd: repoRoot },
     );
     // Best-effort post-spawn recording (the same shape the cadence wrapper uses): `error` fires when the child
@@ -356,11 +378,14 @@ export async function executeRollbackFlag(
     // rejection (git exits non-zero when the remote is absent) throws here, before
     // gitRevertPreservingChurn touches the tree. An empty stdout on a successful probe
     // is accepted — real git always prints the URL.
+    const refs = pushMode === 'spawn-push-skill'
+      ? await (deps.refsFn ?? defaultRefs)()
+      : { degenerate: true, privateRemote: 'origin' };
     if (pushMode === 'spawn-push-skill') {
       try {
-        await execFn('git remote get-url origin');
+        await execFn(`git remote get-url ${refs.privateRemote}`);
       } catch (err: any) {
-        throw new Error(`origin remote is missing or unreadable — the revert of ${flag.commitHash} would be stranded local-only (the operator-path push needs a real origin); manual revert required (${err?.message ?? err})`);
+        throw new Error(`${refs.privateRemote} remote is missing or unreadable — the revert of ${flag.commitHash} would be stranded local-only (the operator-path push needs a real origin); manual revert required (${err?.message ?? err})`);
       }
     }
     const { revertCommitHash, churnRestoreError } = await gitRevertPreservingChurn(flag.commitHash, execFn);
@@ -368,7 +393,7 @@ export async function executeRollbackFlag(
       // The ONE sanctioned push outside a run — through the push skill, never raw git.
       // The branch choice is the push skill's own (it tracks whatever HEAD pushes to);
       // the old raw `git push origin <branch>` did that by hand and bypassed every gate.
-      await spawnPushSkill(deps);
+      await spawnPushSkill(deps, !refs.degenerate);
     }
     // pushMode 'defer-to-run-push' (nightly in-run): the revert commit stays local —
     // the nightly push cadence (the end-of-day-commit job's push arm) carries it, exactly as

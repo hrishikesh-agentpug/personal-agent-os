@@ -5,20 +5,46 @@
  * (answer-provenance / phone-fixes idiom: execute the REAL function source,
  * never a hand copy).
  *
- * Pins the brief's behaviour:
+ * Pins the brief's behaviour (TURN-SCOPED per the operator ruling
+ * 2026-12-07 — the pick is "just the model for the turn"; there is no
+ * conversation-default concept in the UI):
  *   - chip: Auto when no pick; the pinned prefix joined with the middle dot
  *     (cli / cli · model / cli · model · effort) as display labels; the
  *     aria label; a successful pick through the sheet repaints the chip;
+ *     a REPLY pick arms the composer's one-shot promptSelect slot (never
+ *     the conv), a creation pick arms creationSelect;
  *   - sheet: the openStopConfirmSheet scrim/sheet/sheetTrigger idiom; a
  *     cascade one level at a time (assistant → model → effort) with Auto
- *     first on every level; Auto at level N writes the envelope WITHOUT
- *     that level's key (Auto at level 1 clears to null); an option pick
+ *     first on every level; Auto at level N resolves the envelope WITHOUT
+ *     that level's key (Auto at level 1 resolves to null); an option pick
  *     advances to the next level; the roster comes from the settings cache
  *     only (a cold cache fills once — never a second roster read); status
  *     marks never exclude; the sheet is SILENT about switch latency
  *     (operator decision 3);
- *   - write path: PUT with the exact envelope per level; success updates
- *     the conv + closes; failure keeps the sheet open with a plain notice;
+ *   - write path: HELD — a pick rides the NEXT send's POST /tasks
+ *     `model_select` field and never PUTs; the ONE exception is Auto at
+ *     level 1 over a conversation that ALREADY carries a standing default
+ *     (older build / API): that PUTs manual_select:null so Auto really
+ *     means automatic again; failure keeps the sheet open with a plain
+ *     notice;
+ *   - ride: the REAL createTask puts a held envelope on the /tasks wire
+ *     for a reply (continues) send and omits the field when nothing is
+ *     armed; the send clears both hold slots after success (wired through
+ *     the sliceable composerHeldPick / clearComposerHeldPick helpers and
+ *     pinned behaviourally below — WP3c);
+ *   - race (WP3c, 2026-12-07): the Auto-over-standing-default PUT registers
+ *     a module-level in-flight marker (pendingModelSelectClear); the send
+ *     path awaits it BEFORE POSTing /tasks, proven with a deferred PUT stub
+ *     (the POST cannot leave until the PUT resolved) — a failed clear never
+ *     blocks the send, it returns the same plain notice text; a 401 returns
+ *     no notice (the session layer owns expiry); a late clear cannot
+ *     clobber a pick re-armed after the sheet closed (chip guard);
+ *   - one-shot clear, behavioural (WP3c): the REAL createTask driven twice
+ *     in a row — send 1 carries the pick, the cleared send 2 carries NO
+ *     model_select field and is byte-identical to an unarmed send; a FAILED
+ *     first send keeps the pick and the retry carries it; the voice
+ *     multipart send and a steer send carry the pick the same way (the old
+ *     source-only clear pin is retired);
  *   - provenance line: 'Your pick' row in the expanded details only, with
  *     the operator/overridden copy, own-key lookup, fail-open to the
  *     serving model name, absent word ⇒ no row;
@@ -199,8 +225,10 @@ describe('model select chip (WP-G)', () => {
     const conv = { conversation_id: 'vi-0123456789abcdef', manual_select: { cli: 'zclaude' } };
     const chip = api.composerModelChip({ conv });
     assert.equal(chip.getAttribute('aria-label'),
-      'Model for this conversation: Z-Claude — tap to change',
-      'the aria label names the CURRENT pick');
+      'Model for this message: Z-Claude — tap to change',
+      'the aria label names the CURRENT pick — turn-scoped wording (2026-12-07)');
+    assert.equal(chip.getAttribute('title'), 'Model for this message',
+      'the title says this message, never a conversation default');
     fire(chip);
     assert.equal(api.sheetCalls.length, 1, 'one tap opens one sheet');
     assert.equal(api.sheetCalls[0].conv, conv, 'the sheet gets the holder conv, never a copy');
@@ -218,7 +246,52 @@ describe('model select chip (WP-G)', () => {
     const label = findBy(chip, 'composer-model-chip-label')!;
     assert.equal(label.textContent, 'Claude · Opus 5.5 · medium');
     assert.equal(chip.getAttribute('aria-label'),
-      'Model for this conversation: Claude · Opus 5.5 · medium — tap to change');
+      'Model for this message: Claude · Opus 5.5 · medium — tap to change');
+  });
+
+  it('a REPLY pick arms the composer one-shot slot, never the conv (2026-12-07 ruling)', () => {
+    const api = chipApi();
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
+    const holder: { conv?: unknown; promptSelect?: unknown; creationSelect?: unknown } = { conv };
+    const chip = api.composerModelChip(holder);
+    fire(chip);
+    const onPicked = api.sheetCalls[0].opts?.onPicked;
+    assert.ok(onPicked, 'the chip hands the sheet its hook');
+    const env = { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' };
+    onPicked!(env);
+    assert.equal(holder.promptSelect, env,
+      'the reply pick rides the NEXT send — armed on the composer promptSelect slot');
+    assert.equal(holder.creationSelect, undefined, 'creation slot untouched on a reply');
+    assert.equal(conv.manual_select, undefined,
+      'the reply pick NEVER writes the conversation default');
+    const label = findBy(chip, 'composer-model-chip-label')!;
+    assert.equal(label.textContent, 'Claude · Opus 5.5 · medium',
+      'the armed hold is what the chip shows — the next send will use it');
+
+    // Auto resolves the hold away.
+    fire(chip);
+    api.sheetCalls[1].opts!.onPicked!(null);
+    assert.equal(holder.promptSelect, null, 'Auto clears the armed hold');
+    assert.equal(findBy(chip, 'composer-model-chip-label')!.textContent, 'Auto');
+  });
+
+  it('an unarmed reply chip shows the standing default — what the next turn will use', () => {
+    const api = chipApi();
+    const conv = { conversation_id: 'c1', manual_select: { cli: 'zclaude' } };
+    const chip = api.composerModelChip({ conv });
+    assert.equal(findBy(chip, 'composer-model-chip-label')!.textContent, 'Z-Claude',
+      'an older build/API standing default is shown honestly while nothing is armed');
+  });
+
+  it('a CREATION pick still arms the creation slot (unchanged)', () => {
+    const api = chipApi();
+    const holder: { conv?: unknown; promptSelect?: unknown; creationSelect?: unknown } = {};
+    const chip = api.composerModelChip(holder);
+    fire(chip);
+    const env = { cli: 'claude' };
+    api.sheetCalls[0].opts!.onPicked!(env);
+    assert.equal(holder.creationSelect, env, 'creation holds on creationSelect');
+    assert.equal(holder.promptSelect, undefined, 'reply slot untouched on creation');
   });
 });
 
@@ -252,6 +325,14 @@ function rosterFixture() {
     },
     {
       id: 'zclaude', enabled: true, statusKind: 'manual-only', statusText: 'Only when picked',
+      selectable: true,
+      models: [], efforts: [],
+    },
+    // catalog-less worker (qwen4 class): selectable at the cli level but
+    // exposes NO model levels — bare {cli} pick only.
+    {
+      id: 'qwen4', enabled: true, statusKind: 'ready', statusText: 'Ready',
+      selectable: true,
       models: [], efforts: [],
     },
   ];
@@ -259,28 +340,57 @@ function rosterFixture() {
 
 interface ApiCall { path: string; init: { method?: string; body?: string } }
 
+/** The module-level in-flight clear marker declaration, sliced VERBATIM so
+ *  the sheet's write path and the send path's await close over the same
+ *  `let` in the harness exactly as they do in app.js (WP3c). */
+function clearMarkerDecl(): string {
+  const m = /\nlet pendingModelSelectClear = null;/.exec(APP_SRC);
+  assert.ok(m, 'the module-level in-flight clear marker (pendingModelSelectClear) exists in public/app.js');
+  return m[0].trim();
+}
+
 interface SheetApi {
-  openModelSelectSheet: (conv: unknown, opts?: { onPicked?: (sel: unknown) => void }) => void;
+  openModelSelectSheet: (conv: unknown, opts?: {
+    onPicked?: (sel: unknown) => void; mode?: string; currentSel?: unknown;
+  }) => void;
+  /** Open with the onPicked hook collected into `picks`. */
+  open: (conv: unknown, opts?: { currentSel?: unknown }) => void;
+  /** The REAL send-path gate (WP3c): consume the in-flight clear marker. */
+  awaitClear: () => Promise<string | null>;
+  /** Resolve a deferredPut PUT (records 'put-resolved' into `order`). */
+  releasePut: () => void;
   state: { settingsModels: unknown };
   calls: ApiCall[];
   closes: number;
   sheet: () => FakeNode | null;
+  picks: unknown[];
+  order: string[];
 }
 
 function sheetApi(fixture: {
   settingsModels?: unknown;
   putImpl?: (env: unknown) => unknown;
+  deferredPut?: boolean;
 }): SheetApi {
   const state = { settingsModels: fixture.settingsModels === undefined ? rosterFixture() : fixture.settingsModels };
   const calls: ApiCall[] = [];
   const closes: { n: number } = { n: 0 };
+  const picks: unknown[] = [];
+  const order: string[] = [];
+  let releasePut: () => void = () => {};
   const apiImpl = (path: string, init: ApiCall['init'] = {}) => {
     calls.push({ path, init });
     if (path === '/settings/models') return Promise.resolve({ ok: true, workers: rosterFixture() });
     if (init.method === 'PUT') {
       const env = JSON.parse(init.body || '{}').manual_select;
-      const res = fixture.putImpl ? fixture.putImpl(env) : { ok: true, manual_select: env };
-      return Promise.resolve(res);
+      if (fixture.putImpl) return Promise.resolve(fixture.putImpl(env));
+      if (fixture.deferredPut) {
+        order.push('put-fired');
+        return new Promise((resolve) => {
+          releasePut = () => { order.push('put-resolved'); resolve({ ok: true, manual_select: env }); };
+        });
+      }
+      return Promise.resolve({ ok: true, manual_select: env });
     }
     return Promise.resolve({ ok: true });
   };
@@ -294,15 +404,27 @@ function sheetApi(fixture: {
   const factory = new Function(
     'h', 'document', 'state', 'api', 'adaptSettingsSnapshot',
     'sheetEl', 'scrimEl', 'sheetTrigger', 'closeSheet', 'armSheetKeyboard',
-    `${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n; return { openModelSelectSheet };`,
+    `${clearMarkerDecl()}\n${sliceFn(APP_SRC, 'plainWorkerLabel')}\n${sliceFn(APP_SRC, 'openModelSelectSheet')}\n${sliceFn(APP_SRC, 'awaitModelSelectClear')}\n; return { openModelSelectSheet, awaitModelSelectClear };`,
   );
   const api = factory(fakeH, doc, state, apiImpl, adaptSettingsSnapshot,
     null, null, null, closeSheet, armSheetKeyboard) as
-    { openModelSelectSheet: SheetApi['openModelSelectSheet'] };
+    { openModelSelectSheet: SheetApi['openModelSelectSheet']; awaitModelSelectClear: () => Promise<string | null> };
   return {
     ...api,
     state,
     calls,
+    picks,
+    order,
+    releasePut: () => releasePut(),
+    awaitClear: () => api.awaitModelSelectClear(),
+    /** Open with the onPicked hook collected into `picks` (the held write
+     *  path resolves through onPicked — this is how the chip receives it). */
+    open: (conv: unknown, opts: { currentSel?: unknown } = {}) => {
+      api.openModelSelectSheet(conv, {
+        ...opts,
+        onPicked: (sel: unknown) => { picks.push(sel); },
+      });
+    },
     get closes() { return closes.n; },
     sheet: () => doc.body.children[doc.body.children.length - 1] as FakeNode | null,
   };
@@ -382,51 +504,87 @@ describe('model select sheet (WP-G)', () => {
     assert.deepEqual(rows2, ['Auto'], 'tunable-none: only Auto at level 3');
   });
 
-  it('Auto at each level writes the envelope WITHOUT that level key (level 1 clears to null)', async () => {
+  it('Auto at level 1 with no standing default resolves locally to null — no PUT', async () => {
     const s = sheetApi({});
     const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
-    s.openModelSelectSheet(conv);
+    s.open(conv);
     await fireAsync(levelRows(s.sheet()!)[0]);
-    assert.deepEqual(JSON.parse(s.calls[0].init.body as string).manual_select, null, 'Auto at level 1 clears the pick');
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0,
+      'a pick (Auto included) never PUTs — the hold rides the next send');
+    assert.equal(s.picks.length, 1, 'exactly one resolution through onPicked');
+    assert.deepEqual(s.picks[0], null, 'Auto at level 1 resolves the pick to null');
     assert.equal(s.closes, 1, 'a resolved level closes the sheet');
-    assert.equal(conv.manual_select, null, 'the conv object is updated');
+    assert.equal(conv.manual_select, undefined, 'the conv object is untouched');
   });
 
-  it('Auto at levels 2 and 3 writes the cli / cli+model prefixes', async () => {
+  it('Auto at levels 2 and 3 resolves the cli / cli+model prefixes locally', async () => {
     const s = sheetApi({});
     const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
-    s.openModelSelectSheet(conv);
+    s.open(conv);
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
     await fireAsync(levelRows(s.sheet()!)[0]);
-    assert.deepEqual(JSON.parse(s.calls[0].init.body as string).manual_select, { cli: 'claude' },
-      'Auto at level 2 keeps the cli prefix only');
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT on any level');
+    assert.deepEqual(s.picks[0], { cli: 'claude' }, 'Auto at level 2 keeps the cli prefix only');
 
     const s2 = sheetApi({});
     const conv2: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c2' };
-    s2.openModelSelectSheet(conv2);
+    s2.open(conv2);
     fire(levelRows(s2.sheet()!).find((r) => rowText(r).includes('Claude'))!);
     fire(levelRows(s2.sheet()!).find((r) => rowText(r).includes('Opus 5.5'))!);
     await fireAsync(levelRows(s2.sheet()!)[0]);
-    assert.deepEqual(JSON.parse(s2.calls[0].init.body as string).manual_select, { cli: 'claude', model: 'claude-opus-5-5' },
+    assert.deepEqual(s2.picks[0], { cli: 'claude', model: 'claude-opus-5-5' },
       'Auto at level 3 keeps cli+model, no effort key');
-    assert.equal(conv2.manual_select && (conv2.manual_select as { effort?: string }).effort, undefined,
-      'no effort key rides the envelope');
+    assert.equal(conv2.manual_select, undefined, 'the conversation default is never written');
   });
 
-  it('the PUT carries the exact envelope for a full three-level pick', async () => {
+  it('a full three-level pick resolves through onPicked — the reply composer never PUTs and never writes the default (2026-12-07 ruling)', async () => {
     const s = sheetApi({});
     const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
-    s.openModelSelectSheet(conv);
+    s.open(conv);
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Opus 5.5'))!);
     await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r) === 'medium')!);
-    const put = s.calls[0];
-    assert.equal(put.path, '/conversations/c1/model-select');
-    assert.equal(put.init.method, 'PUT');
-    assert.deepEqual(JSON.parse(put.init.body as string).manual_select,
-      { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' });
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0,
+      'a pick NEVER PUTs — the sheet has no conversation-default write path left');
+    assert.ok(!s.calls.some((c) => String(c.path).includes('/model-select')),
+      'no /model-select call of any kind for a pick');
+    assert.deepEqual(s.picks[0], { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' },
+      'the held envelope reaches the composer through onPicked — it rides the next send');
     assert.equal(s.closes, 1);
-    assert.equal((conv.manual_select as { effort?: string }).effort, 'medium');
+    assert.equal(conv.manual_select, undefined, 'conversation_meta.manual_select untouched');
+  });
+
+  it('Auto over a STANDING default clears it through the PUT endpoint — manual_select:null, never a pick', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.open(conv);
+    await fireAsync(levelRows(s.sheet()!)[0]);
+    await tick(); // the clear PUT runs in the in-flight marker, never awaited inline (WP3c)
+    const put = s.calls.find((c) => c.init.method === 'PUT')!;
+    assert.ok(put, 'Auto over a standing default PUTs the clear');
+    assert.equal(put.path, '/conversations/c1/model-select');
+    assert.deepEqual(JSON.parse(put.init.body as string).manual_select, null,
+      'the PUT writes null — a clear, never a pick');
+    assert.equal(s.closes, 1);
+    assert.equal(conv.manual_select, null, 'the conv object reflects the cleared default');
+    assert.deepEqual(s.picks[0], null, 'onPicked(null) — the next send carries no pick');
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 1, 'exactly one PUT');
+  });
+
+  it('a specific pick over a standing default stays one-shot — the default survives for later turns', async () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.open(conv);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
+    await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r) === 'Auto')!);
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT for a pick');
+    assert.deepEqual(s.picks[0], { cli: 'claude' }, 'the one-shot pick reaches the composer');
+    assert.deepEqual(conv.manual_select, { cli: 'zclaude' },
+      'the standing default survives — later turns follow it once the one-shot is spent');
   });
 
   it('availability marks, never excludes — cooling shows its label, manual-only says Only when picked', () => {
@@ -446,6 +604,30 @@ describe('model select sheet (WP-G)', () => {
     assert.ok(rowText(flash).includes('limited'), 'a future limited_until marks the row');
   });
 
+  it('manual_only worker is selectable at level 1 (Only when picked)', () => {
+    const s = sheetApi({});
+    s.openModelSelectSheet({ conversation_id: 'c1' });
+    const rows = levelRows(s.sheet()!);
+    const zRow = rows.find((r) => rowText(r).includes('Z-Claude'))!;
+    assert.ok(rowText(zRow).includes('Only when picked'), 'manual_only carries its status label');
+    fire(zRow);
+    const level2 = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(level2, ['Auto'], 'catalog-less worker offers only Auto — no model levels');
+  });
+
+  it('catalog-less worker offers no model levels (bare cli pick only)', async () => {
+    const s = sheetApi({});
+    s.open({ conversation_id: 'c1' });
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen4'))!);
+    const level2 = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(level2, ['Auto'], 'qwen4 level 2 is Auto only — no model rows');
+    // Picking Auto at level 2 resolves a bare {cli} envelope (no model key).
+    const autoBtn = levelRows(s.sheet()!).find((r) => rowText(r) === 'Auto')!;
+    await fireAsync(autoBtn);
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT');
+    assert.deepEqual(s.picks[0], { cli: 'qwen4' }, 'bare {cli} pick, no model key');
+  });
+
   it('the sheet is SILENT about switch latency (operator decision 3)', () => {
     const s = sheetApi({});
     s.openModelSelectSheet({ conversation_id: 'c1' });
@@ -458,24 +640,30 @@ describe('model select sheet (WP-G)', () => {
     assert.doesNotMatch(textOf(s.sheet()!), /cache|latency|warm|bust|second|delay/i);
   });
 
-  it('a failed PUT keeps the sheet open with a plain notice', async () => {
+  it('a failed Auto-clear PUT keeps the sheet open with a plain notice', async () => {
     const s = sheetApi({ putImpl: () => Promise.reject({ status: 500, message: 'nope' }) });
-    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
-    s.openModelSelectSheet(conv);
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.open(conv);
     await fireAsync(levelRows(s.sheet()!)[0]);
+    await tick(); // the clear runs inside the in-flight marker (WP3c)
     assert.equal(s.closes, 0, 'failure keeps the sheet open');
     const sheet = s.sheet()!;
     const notice = findBy(sheet, 'model-select-notice');
     assert.ok(notice, 'the notice slot exists');
     assert.equal(notice.hidden, false, 'the notice is shown');
     assert.ok(textOf(notice).includes('nope'), 'the notice carries the plain reason');
-    assert.equal(conv.manual_select, undefined, 'a failed pick writes nothing');
+    assert.deepEqual(conv.manual_select, { cli: 'zclaude' },
+      'a failed clear writes nothing — the standing default survives');
+    assert.equal(s.picks.length, 0, 'no resolution fired through onPicked');
   });
 
-  it('a 401 shows no notice (the session layer owns expiry)', async () => {
+  it('a 401 on the Auto-clear shows no notice (the session layer owns expiry)', async () => {
     const s = sheetApi({ putImpl: () => Promise.reject({ status: 401, message: 'unauthorized' }) });
-    s.openModelSelectSheet({ conversation_id: 'c1' });
+    s.open({ conversation_id: 'c1', manual_select: { cli: 'zclaude' } });
     await fireAsync(levelRows(s.sheet()!)[0]);
+    await tick(); // the clear runs inside the in-flight marker (WP3c)
     const notice = findBy(s.sheet()!, 'model-select-notice')!;
     assert.equal(notice.hidden, true, 'no notice on session expiry');
   });
@@ -527,7 +715,7 @@ describe('the Your pick provenance line (WP-G)', () => {
     task_id: 'vi-0123456789abcdef',
   };
 
-  it('operator: You asked for <X> and it answered, from the task snapshot', () => {
+  it('operator: Served on <serving>, as you picked.', () => {
     const api = provenanceApi();
     const row = api.answerProvenanceRow({
       ...base,
@@ -537,21 +725,23 @@ describe('the Your pick provenance line (WP-G)', () => {
     assert.ok(row, 'the chip renders');
     const text = detailsText(row);
     assert.ok(text.includes('Your pick'), 'the row label');
-    assert.ok(text.includes('You asked for Z-Claude and it answered'),
-      'the cli-only pick reads through plainWorkerLabel');
+    assert.ok(text.includes('Served on Opus 5.5, as you picked.'),
+      'the honored copy names the serving worker and model');
     assert.ok(!collapsedText(row).includes('Your pick'), 'never on the collapsed chip');
   });
 
-  it('overridden: You asked for <X>; <serving> answered instead', () => {
+  it('overridden: You picked <X>; <serving> answered instead', () => {
     const api = provenanceApi();
     const row = api.answerProvenanceRow({
       ...base,
       router_operator_select: 'overridden',
-      manual_select: JSON.stringify({ cli: 'agy', model: 'gemini-3.8-flash-high', effort: 'high' }),
+      manual_select: JSON.stringify({ cli: 'zclaude' }),
     })!;
     const text = detailsText(row);
-    assert.ok(/You asked for .+ answered instead/.test(text), 'the overridden copy');
-    assert.ok(text.includes('Opus 5.5'), 'the serving model names itself');
+    assert.ok(text.includes('Your pick'), 'the row label');
+    assert.ok(text.includes('You picked Z-Claude; this turn served on Opus 5.5.'),
+      'the overridden copy');
+    assert.ok(!collapsedText(row).includes('Your pick'), 'never on the collapsed chip');
   });
 
   it('fail-open: an unreadable snapshot uses the serving model for both', () => {
@@ -561,7 +751,7 @@ describe('the Your pick provenance line (WP-G)', () => {
         ...base, router_operator_select: 'operator', manual_select: bad,
       })!;
       assert.ok(row, 'the chip still renders');
-      assert.ok(detailsText(row).includes('You asked for Opus 5.5 and it answered'),
+      assert.ok(detailsText(row).includes('Served on Opus 5.5, as you picked.'),
         `fail-open copy for unreadable snapshot ${JSON.stringify(bad)}`);
     }
   });
@@ -574,6 +764,358 @@ describe('the Your pick provenance line (WP-G)', () => {
       Object.assign(Object.create({ router_operator_select: 'operator' }), base),
     )!;
     assert.ok(!textOf(inherited).includes('Your pick'), 'an inherited key never mints the row');
+  });
+
+  it('unavailable: You picked <X>, but it is not available right now.', () => {
+    const api = provenanceApi();
+    const row = api.answerProvenanceRow({
+      ...base,
+      router_operator_select: 'unavailable',
+      manual_select: JSON.stringify({ cli: 'zclaude' }),
+    })!;
+    const text = detailsText(row);
+    assert.ok(text.includes('Your pick'), 'the row label');
+    assert.ok(text.includes('You picked Z-Claude, but it is not available right now.'),
+      'the unavailable why-not copy');
+    assert.ok(!collapsedText(row).includes('Your pick'), 'never on the collapsed chip');
+  });
+
+  it('modelSource prefs-row: appends the saved-setting note', () => {
+    const api = provenanceApi();
+    const row = api.answerProvenanceRow({
+      ...base,
+      router_operator_select: 'operator',
+      manual_select: JSON.stringify({ cli: 'claude' }),
+      router_model_source: 'prefs-row',
+    })!;
+    const text = detailsText(row);
+    assert.ok(text.includes('Served on Opus 5.5, as you picked.'), 'honored copy');
+    assert.ok(text.includes('Model from your saved setting.'), 'prefs-row note');
+  });
+
+  it('modelSource worker-default: appends the worker default note', () => {
+    const api = provenanceApi();
+    const row = api.answerProvenanceRow({
+      ...base,
+      router_operator_select: 'operator',
+      manual_select: JSON.stringify({ cli: 'claude' }),
+      router_model_source: 'worker-default',
+    })!;
+    const text = detailsText(row);
+    assert.ok(text.includes('Model: Opus 5.5 (its default).'), 'worker-default note');
+  });
+
+  it('modelSource absent: nothing appended', () => {
+    const api = provenanceApi();
+    const row = api.answerProvenanceRow({
+      ...base,
+      router_operator_select: 'operator',
+      manual_select: JSON.stringify({ cli: 'claude' }),
+    })!;
+    const text = detailsText(row);
+    assert.ok(text.includes('Served on Opus 5.5, as you picked.'), 'honored copy');
+    assert.ok(!text.includes('Model from your saved setting.'), 'no prefs-row note when absent');
+    assert.ok(!text.includes('(its default).'), 'no worker-default note when absent');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Held modes: per-prompt + creation selector (WP3, SPEC §2.3)
+// ---------------------------------------------------------------------------
+
+describe('held modes (reply / creation — one pathway, 2026-12-07 ruling)', () => {
+
+  it('the reply sheet reads exactly like the creation sheet — this message, next send, no default wording', () => {
+    const s = sheetApi({});
+    const conv = { conversation_id: 'c1' };
+    s.openModelSelectSheet(conv);
+    const sheet = s.sheet()!;
+    assert.equal(sheet.getAttribute('aria-label'), 'Model for this message',
+      'the reply path carries the turn-scoped title');
+    assert.ok(textOf(sheet).includes('applies to the next message you send'),
+      'the secondary says the pick applies to the next message');
+    assert.ok(!textOf(sheet).includes('conversation'),
+      'no conversation-default wording is reachable anywhere in the sheet');
+  });
+
+  it('the creation sheet carries the same copy and never PUTs', () => {
+    const s = sheetApi({});
+    const conv = { conversation_id: 'c1' };
+    s.openModelSelectSheet(conv, { mode: 'creation' });
+    const sheet = s.sheet()!;
+    assert.equal(sheet.getAttribute('aria-label'), 'Model for this message');
+    assert.ok(textOf(sheet).includes('applies to the next message you send'),
+      'creation secondary text');
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0,
+      'creation mode never PUTs');
+  });
+
+  it('held mode write path calls onPicked and holds the envelope — the conv default untouched', () => {
+    const s = sheetApi({});
+    const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
+    s.openModelSelectSheet(conv, { mode: 'creation' });
+    const sheet = s.sheet()!;
+    fire(levelRows(sheet).find((r) => rowText(r).includes('Claude'))!);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Opus 5.5'))!);
+    fire(levelRows(s.sheet()!).find((r) => rowText(r) === 'Auto')!);
+    const putCalls = s.calls.filter((c) => c.init.method === 'PUT');
+    assert.equal(putCalls.length, 0, 'held mode does not PUT');
+    assert.equal(s.closes, 1, 'a resolved held pick closes the sheet');
+    assert.equal(conv.manual_select, undefined,
+      'held mode leaves the conversation default untouched — the hold rides the next send only');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The ride: the REAL createTask puts a held envelope on the /tasks wire —
+// the reply (continues) send carries `model_select`; nothing armed means the
+// field is absent byte-identically. The composer's wiring to the ride/clear
+// helpers is pinned by source below; the sequencing itself is behavioural
+// (the WP3c describes further down).
+// ---------------------------------------------------------------------------
+
+interface CreateTaskApi {
+  createTask: (opts: {
+    text?: string; blob?: unknown; files?: unknown[]; audioName?: string;
+    continuesTaskId?: string; steer?: string; intent?: string;
+    feedbackAbout?: string; modelSelect?: unknown;
+  }) => Promise<{ sent: boolean }>;
+}
+
+function createTaskApi(): { api: CreateTaskApi['createTask']; posts: Array<{ path: string; init: { method?: string; body?: unknown } }> } {
+  const posts: Array<{ path: string; init: { method?: string; body?: unknown } }> = [];
+  const apiImpl = (path: string, init: { method?: string; body?: unknown } = {}) => {
+    posts.push({ path, init });
+    return Promise.resolve({ ok: true });
+  };
+  const factory = new Function(
+    'window', 'deviceMetaFields', 'newClientRequestId', 'api', 'SHELL_VERSION',
+    `${sliceFn(APP_SRC, 'createTask')}\n; return { createTask };`,
+  );
+  const { createTask } = factory(
+    { innerWidth: 1024 }, () => ({ device_os: 'test', device_install: 't', device_timezone: 'UTC', device_locale: 'en' }),
+    () => 'cr-000000000000', apiImpl, 'v313',
+  );
+  return { api: createTask, posts };
+}
+
+describe('the ride: a held pick reaches the /tasks wire (WP3 §2.3)', () => {
+  it('a reply send with an armed pick carries model_select alongside continues', async () => {
+    const { api, posts } = createTaskApi();
+    await api({ text: 'hello', continuesTaskId: 'vi-0123456789abcdef', modelSelect: { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' } });
+    const post = posts[0];
+    assert.equal(post.path, '/tasks');
+    assert.equal(post.init.method, 'POST');
+    const payload = JSON.parse(post.init.body as string);
+    assert.equal(payload.continues, 'vi-0123456789abcdef', 'it is a reply send');
+    assert.deepEqual(payload.model_select, { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' },
+      'the held envelope rides THIS send');
+  });
+
+  it('an unarmed reply send omits model_select — byte-identical payload', async () => {
+    const { api, posts } = createTaskApi();
+    await api({ text: 'hello', continuesTaskId: 'vi-0123456789abcdef' });
+    const payload = JSON.parse(posts[0].init.body as string);
+    assert.equal('model_select' in payload, false, 'no pick, no field');
+    assert.equal(payload.continues, 'vi-0123456789abcdef');
+  });
+
+  it('the composer wires arm / ride / clear through the sliceable helpers (source pin on the openComposer seam)', () => {
+    // openComposer/sendComposer themselves stay un-sliceable, but the ride,
+    // the clear and the race gate run through module-level helpers the tests
+    // drive BEHAVIOURALLY below (WP3c); these pins hold only the wiring.
+    assert.match(APP_SRC, /modelSelect: composerHeldPick\(composer\),/,
+      'the send reads BOTH hold slots through the one helper — the reply hold and the creation hold');
+    assert.match(APP_SRC, /clearComposerHeldPick\(composer\);/,
+      'both slots clear through the one helper after a successful send — the pick is one-shot');
+    assert.match(APP_SRC, /const clearNotice = await awaitModelSelectClear\(\);/,
+      'the send gates on the in-flight default clear BEFORE createTask (WP3c race)');
+    assert.match(APP_SRC, /if \(clearNotice\) showNotice\(clearNotice\);/,
+      'a failed clear surfaces its plain notice on the send path, never blocks the send');
+    const chipSlice = sliceFn(APP_SRC, 'composerModelChip');
+    assert.match(chipSlice, /holder\.promptSelect = sel;/,
+      'the reply chip arms the one-shot slot (never the conv)');
+    assert.match(chipSlice, /holder\.creationSelect = sel;/,
+      'the creation chip keeps its own slot');
+    assert.doesNotMatch(chipSlice, /conv\.manual_select\s*=/,
+      'the chip never writes the conversation default');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// WP3c (2026-12-07): the Auto-then-send race — the send path waits for the
+// in-flight default clear. Ordering is proven with a deferred PUT stub.
+// ---------------------------------------------------------------------------
+
+describe('WP3c race: the send waits for the in-flight default clear', () => {
+  it('ordering: with the clear PUT deferred, the send path cannot leave until the PUT has resolved', async () => {
+    const s = sheetApi({ deferredPut: true });
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.open(conv);
+    await fireAsync(levelRows(s.sheet()!)[0]); // Auto over the standing default
+    assert.ok(s.order.includes('put-fired'), 'the clear PUT fired');
+    assert.ok(!s.order.includes('put-resolved'), 'the PUT is still in flight (deferred stub)');
+    let postLeft = false;
+    const send = s.awaitClear().then((notice: string | null) => {
+      assert.equal(notice, null, 'a clean clear returns no notice on the send path');
+      s.order.push('post-left');
+      postLeft = true;
+    });
+    await tick();
+    assert.equal(postLeft, false, 'the send has NOT left while the PUT is in flight');
+    s.releasePut();
+    await send;
+    assert.deepEqual(s.order, ['put-fired', 'put-resolved', 'post-left'],
+      'strict ordering: the PUT completes before the POST /tasks leaves');
+    assert.equal(conv.manual_select, null, 'the default is cleared once the PUT resolves');
+    assert.deepEqual(s.picks, [null], 'onPicked(null) still resolves the hold');
+  });
+
+  it('a FAILED clear never blocks the send — the same plain notice text comes back and the marker is consumed', async () => {
+    const s = sheetApi({ putImpl: () => Promise.reject({ status: 500, message: 'nope' }) });
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.open(conv);
+    await fireAsync(levelRows(s.sheet()!)[0]);
+    await tick(); // the rejection lands inside the in-flight marker
+    const notice = await s.awaitClear();
+    assert.ok(typeof notice === 'string' && notice.startsWith('Could not save that:'),
+      'the plain failure notice text — the same words the sheet shows');
+    assert.ok((notice as string).includes('nope'), 'the notice carries the reason');
+    assert.deepEqual(conv.manual_select, { cli: 'zclaude' }, 'a failed clear leaves the standing default');
+    assert.equal(await s.awaitClear(), null, 'the marker is consumed — the NEXT send never waits');
+  });
+
+  it('a 401 clear returns no notice (the session layer owns expiry) and does not block the send', async () => {
+    const s = sheetApi({ putImpl: () => Promise.reject({ status: 401, message: 'unauthorized' }) });
+    s.open({ conversation_id: 'c1', manual_select: { cli: 'zclaude' } });
+    await fireAsync(levelRows(s.sheet()!)[0]);
+    await tick();
+    assert.equal(await s.awaitClear(), null, '401 resolves null — createTask surfaces the expiry itself');
+  });
+
+  it('with nothing in flight the send path resolves instantly (no PUT, no wait)', async () => {
+    const s = sheetApi({});
+    assert.equal(await s.awaitClear(), null, 'nothing armed ⇒ instant null');
+    assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT was sent');
+  });
+
+  it('a late clear cannot clobber a pick re-armed after the sheet closed (chip guard)', () => {
+    const api = chipApi();
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    const holder: { conv?: unknown; promptSelect?: unknown; creationSelect?: unknown } = {
+      conv, promptSelect: null, creationSelect: null,
+    };
+    const chip = api.composerModelChip(holder);
+    fire(chip); // sheet 1 opens — its snapshot of the slot is null
+    const lateClear = api.sheetCalls[0].opts!.onPicked!;
+    fire(chip); // sheet 2 — the operator re-arms while sheet 1's PUT is in flight
+    api.sheetCalls[1].opts!.onPicked!({ cli: 'devin' });
+    assert.deepEqual(holder.promptSelect, { cli: 'devin' }, 'the re-arm landed');
+    lateClear(null); // sheet 1's PUT resolves late
+    assert.deepEqual(holder.promptSelect, { cli: 'devin' },
+      'the late onPicked(null) must NOT wipe a pick armed after that sheet opened');
+    fire(chip); // sheet 3 — its snapshot IS the re-armed pick
+    api.sheetCalls[2].opts!.onPicked!(null);
+    assert.equal(holder.promptSelect, null, 'the normal one-shot Auto resolve still clears the hold');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// WP3c: the one-shot clear, behavioural — the REAL createTask driven twice
+// in a row (the retired source-only pin proved presence, not sequencing).
+// ---------------------------------------------------------------------------
+
+/** The REAL composerHeldPick + clearComposerHeldPick + createTask, evaluated
+ *  in one scope; the api stub records every POST and can fail the first. */
+function sendApi(firstPostRejects = false) {
+  const posts: Array<{ path: string; init: { method?: string; body: unknown } }> = [];
+  let first = true;
+  const apiImpl = (path: string, init: { method?: string; body?: unknown } = {}) => {
+    posts.push({ path, init: init as { method?: string; body: unknown } });
+    const reject = first && firstPostRejects;
+    first = false;
+    if (reject) return Promise.reject({ status: 500, message: 'boom' });
+    return Promise.resolve({ ok: true });
+  };
+  const factory = new Function(
+    'window', 'deviceMetaFields', 'newClientRequestId', 'api', 'SHELL_VERSION',
+    `${sliceFn(APP_SRC, 'composerHeldPick')}\n${sliceFn(APP_SRC, 'clearComposerHeldPick')}\n${sliceFn(APP_SRC, 'createTask')}\n; return { composerHeldPick, clearComposerHeldPick, createTask };`,
+  );
+  const api = factory(
+    { innerWidth: 1024 }, () => ({ device_os: 'test', device_install: 't', device_timezone: 'UTC', device_locale: 'en' }),
+    () => 'cr-000000000000', apiImpl, 'v313',
+  ) as {
+    composerHeldPick: (c: { promptSelect?: unknown; creationSelect?: unknown }) => unknown;
+    clearComposerHeldPick: (c: { promptSelect?: unknown; creationSelect?: unknown }) => void;
+    createTask: CreateTaskApi['createTask'];
+  };
+  return { ...api, posts };
+}
+
+describe('WP3c: the one-shot clear, behavioural — the REAL createTask driven twice', () => {
+  const PICK = { cli: 'claude', model: 'claude-opus-5-5', effort: 'medium' };
+  const stripVolatile = (p: Record<string, unknown>) => {
+    const { client_request_id, ...rest } = p;
+    return rest;
+  };
+
+  it('send 1 carries the pick; the cleared send 2 carries NO model_select and is byte-identical to an unarmed send', async () => {
+    const t = sendApi();
+    const composer: { promptSelect?: unknown; creationSelect?: unknown } = { promptSelect: PICK, creationSelect: null };
+    await t.createTask({ text: 'first', continuesTaskId: 'vi-0123456789abcdef', modelSelect: t.composerHeldPick(composer) });
+    t.clearComposerHeldPick(composer); // the real success-path clear
+    await t.createTask({ text: 'second', continuesTaskId: 'vi-0123456789abcdef', modelSelect: t.composerHeldPick(composer) });
+    const p1 = JSON.parse(t.posts[0].init.body as string);
+    const p2 = JSON.parse(t.posts[1].init.body as string);
+    assert.deepEqual(p1.model_select, PICK, 'the armed pick rode send 1');
+    assert.equal('model_select' in p2, false, 'send 2 carries no model_select field at all');
+    const t2 = sendApi();
+    await t2.createTask({ text: 'second', continuesTaskId: 'vi-0123456789abcdef' });
+    assert.deepEqual(stripVolatile(p2), stripVolatile(JSON.parse(t2.posts[0].init.body as string)),
+      'send 2 after the clear is byte-identical to a never-armed send (client_request_id aside)');
+  });
+
+  it('a FAILED first send keeps the armed pick — the retry carries it', async () => {
+    const t = sendApi(true);
+    const composer: { promptSelect?: unknown; creationSelect?: unknown } = { promptSelect: PICK, creationSelect: null };
+    await assert.rejects(
+      () => t.createTask({ text: 'first', continuesTaskId: 'vi-0123456789abcdef', modelSelect: t.composerHeldPick(composer) }),
+      (e: { status: number }) => e.status === 500,
+      'the first POST fails',
+    );
+    // The composer's catch leaves both slots untouched (the seam source pin);
+    // the held pick therefore survives and rides the retry:
+    await t.createTask({ text: 'first', continuesTaskId: 'vi-0123456789abcdef', modelSelect: t.composerHeldPick(composer) });
+    const p1 = JSON.parse(t.posts[0].init.body as string);
+    const p2 = JSON.parse(t.posts[1].init.body as string);
+    assert.deepEqual(p1.model_select, PICK, 'the pick rode the failed attempt');
+    assert.deepEqual(p2.model_select, PICK, 'the pick rode the retry');
+  });
+
+  it('the voice multipart send carries the pick the same way (FormData part)', async () => {
+    const t = sendApi();
+    const blob = new Blob(['abc'], { type: 'audio/webm' });
+    await t.createTask({ text: 'voice', blob, audioName: 'task.webm', continuesTaskId: 'vi-0123456789abcdef', modelSelect: PICK });
+    const body = t.posts[0].init.body as unknown as { get(name: string): unknown };
+    assert.equal(typeof body.get, 'function', 'the multipart body shape');
+    assert.equal(body.get('model_select'), JSON.stringify(PICK),
+      'the pick rides as the JSON-string form part the server gate reads');
+    assert.equal(body.get('continues'), 'vi-0123456789abcdef', 'the reply continuity rides the same send');
+    assert.equal(body.get('text'), 'voice');
+  });
+
+  it('a steer send carries the pick alongside the steer word', async () => {
+    const t = sendApi();
+    await t.createTask({ text: 'go', continuesTaskId: 'vi-0123456789abcdef', steer: 'interrupt', modelSelect: { cli: 'agy' } });
+    const payload = JSON.parse(t.posts[0].init.body as string);
+    assert.equal(payload.steer, 'interrupt', 'the steer word rides');
+    assert.deepEqual(payload.model_select, { cli: 'agy' }, 'the pick rides the same send');
   });
 });
 

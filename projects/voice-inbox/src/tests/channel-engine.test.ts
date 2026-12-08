@@ -115,9 +115,12 @@ describe('startChannelEngine gate (G4.2)', () => {
           },
           logFn: () => {},
         });
-        assert.equal(engine.enabled(), false);
-        engine.kick(); // must be a no-op
-        await engine.stop();
+        try {
+          assert.equal(engine.enabled(), false);
+          engine.kick(); // must be a no-op
+        } finally {
+          await engine.stop();
+        }
       });
       assert.equal(loadPaCalls, 0, 'the env gate must return BEFORE any pa import is resolved');
       assert.equal(
@@ -145,8 +148,11 @@ describe('startChannelEngine gate (G4.2)', () => {
           },
           logFn: () => {},
         });
-        assert.equal(engine.enabled(), false);
-        await engine.stop();
+        try {
+          assert.equal(engine.enabled(), false);
+        } finally {
+          await engine.stop();
+        }
       });
       assert.equal(loadPaCalls, 1, 'the config arm resolves the surface then gates on it');
       assert.equal(existsSync(join(fx.viDir, 'lanes')), false);
@@ -180,14 +186,17 @@ describe('startChannelEngine gate (G4.2)', () => {
           // tolerates an absent inboxTopic (no lane gets slotPriority).
           configPath: join(fx.paHomeDir, 'nonexistent-config.yaml'),
         });
-        assert.equal(engine.enabled(), true);
-        engine.kick();
-        // The scheduled kick fires after the (zero) cadence delay.
-        await new Promise((r) => setTimeout(r, 40));
-        assert.ok(drained.length >= 1, `expected ≥1 drain kick, got ${drained.length}`);
-        assert.equal(drained[0], pwaQueue, 'the drain is bound on the pwa file');
-        assert.equal(engine.runningCount(), 0);
-        await engine.stop();
+        try {
+          assert.equal(engine.enabled(), true);
+          engine.kick();
+          // The scheduled kick fires after the (zero) cadence delay.
+          await new Promise((r) => setTimeout(r, 40));
+          assert.ok(drained.length >= 1, `expected ≥1 drain kick, got ${drained.length}`);
+          assert.equal(drained[0], pwaQueue, 'the drain is bound on the pwa file');
+          assert.equal(engine.runningCount(), 0);
+        } finally {
+          await engine.stop();
+        }
       });
       assert.equal(existsSync(join(fx.viDir, 'lanes')), false, 'the engine never creates the legacy lanes dir');
     } finally {
@@ -208,8 +217,11 @@ describe('startChannelEngine gate (G4.2)', () => {
           },
           logFn: (level, msg) => warnings.push(`${level}:${msg}`),
         });
-        assert.equal(engine.enabled(), false);
-        await engine.stop();
+        try {
+          assert.equal(engine.enabled(), false);
+        } finally {
+          await engine.stop();
+        }
       });
       assert.ok(warnings.some((w) => w.startsWith('warn:') && w.includes('could not be resolved')), `expected the resolution warn, got ${warnings.join('|')}`);
     } finally {

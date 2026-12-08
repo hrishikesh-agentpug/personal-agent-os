@@ -852,6 +852,17 @@ export const TURN_GROUP_SUMMARY = 'Answered together with your other messages in
  *  that had not happened. State the truth without timing claims. */
 export const STARTED_INSTEAD_CANCEL_SUMMARY = 'Answered together with the newer message';
 
+/** Bulk redirect (operator ruling 2026-12-07, "carry the text"): the header
+ *  over a redirect carrier's ABSORBED request text — every folded prompt's
+ *  words oldest first, then the clicked prompt's own, joined by a blank line.
+ *  Byte twin of pa/src/lib/steer-compose.ts batchHeader (the ONE serial-batch
+ *  vocabulary: T1) — the twin is deliberate, routes.ts must stay pa-free at
+ *  import time (the lane-store regex precedent). Extend the pa copy in the
+ *  same commit. */
+export function redirectBatchHeader(n: number): string {
+  return `[Batched: ${n} messages, in the order they were sent]`;
+}
+
 /** True for a phase-B marker payload (a steer outcome or a landing). */
 export function isSteerMarker(payload: unknown): boolean {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false;

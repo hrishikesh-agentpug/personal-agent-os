@@ -24,6 +24,7 @@ import {
   getTask,
   mintConversationShare,
   openLedger,
+  setConversationMeta,
   upsertTenant,
 } from '../ledger.js';
 import { createRouter, type ApiRequest, type ApiResponse, type RouteDeps } from '../routes.js';
@@ -80,6 +81,12 @@ const CONFIG_YAML = `workers:
   - name: none-worker
     command: nw.cmd
     priority: 10
+    args:
+      - run
+  - name: handw
+    command: hand.cmd
+    priority: 11
+    manual_only: true
     args:
       - run
 model_router:
@@ -470,17 +477,18 @@ describe('detail and share payloads (v24 fields)', () => {
     try {
       await withHome(home, async () => {
         const id = createTask(fx.db, TENANT, { source: 'text', requestText: 'share me' }).task_id;
-        fx.db.prepare('UPDATE tasks SET manual_select = ?, router_operator_select = ? WHERE task_id = ?')
-          .run(JSON.stringify({ cli: 'agy', model: 'gemini-3.8-flash-medium', effort: 'medium' }), 'operator', id);
+        fx.db.prepare('UPDATE tasks SET manual_select = ?, router_operator_select = ?, router_model_source = ? WHERE task_id = ?')
+          .run(JSON.stringify({ cli: 'agy', model: 'gemini-3.8-flash-medium', effort: 'medium' }), 'operator', 'worker-default', id);
 
         // Authenticated detail: both v24 columns ride the task entry.
         const conv = await detail(fx, id);
         const task = (conv.tasks as Row[])[0];
         assert.equal(task.manual_select, JSON.stringify({ cli: 'agy', model: 'gemini-3.8-flash-medium', effort: 'medium' }));
         assert.equal(task.router_operator_select, 'operator');
+        assert.equal(task.router_model_source, 'worker-default', 'the v31 word rides the authenticated detail');
 
-        // Public share: neither column may leak (the explicit destructure drops
-        // only LISTED fields).
+        // Public share: none of the pick/provenance columns may leak (the
+        // explicit destructure drops only LISTED fields).
         const share = mintConversationShare(fx.db, TENANT, id);
         const res = await fx.handle(req(fx, 'GET', `/api/v1/share/${share.token}`, { auth: null }));
         assert.equal(res.status, 200);
@@ -488,8 +496,24 @@ describe('detail and share payloads (v24 fields)', () => {
         assert.equal(turns.length, 1);
         assert.equal('manual_select' in turns[0], false, 'manual_select must not reach the public share page');
         assert.equal('router_operator_select' in turns[0], false, 'router_operator_select must not reach the public share page');
+        assert.equal('router_model_source' in turns[0], false, 'router_model_source must not reach the public share page');
         const summary = (res.body as { conversation: { summary: Row } }).conversation.summary;
         assert.equal('manual_select' in summary, false, 'the share summary carries no pick');
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a fresh task reads router_model_source NULL (the v31 column is additive, no backfill)', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const id = createTask(fx.db, TENANT, { source: 'text', requestText: 'null source' }).task_id;
+        const conv = await detail(fx, id);
+        const task = (conv.tasks as Row[])[0];
+        assert.equal(task.router_model_source, null);
       });
     } finally {
       fx.cleanup();
@@ -548,6 +572,126 @@ describe('settings-models snapshot gains efforts (the picker level-3 vocabulary)
       });
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PUT /model-select accepts manual_only workers (prompt-model-steering WP2 edit 2, verify-first pin)', () => {
+  it('a manual_only roster worker is pickable cli-only and with a live catalog model; prefs-disabled still rejects', async () => {
+    const home = makeHome({ prefs: JSON.stringify({ cli: { kilocode: false }, model: { 'claude/opus': false } }) });
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        // handw carries manual_only: true in the fixture roster. Ruling 6 /
+        // WP2 edit 2: the pick is what RELEASES a manual_only worker, so the
+        // endpoint never gated it — this pins that (no code change landed).
+        const a = createTask(fx.db, TENANT, { source: 'text', requestText: 'pick handw' }).task_id;
+        const res = await fx.handle(req(fx, 'PUT', `/api/v1/conversations/${a}/model-select`, { json: { manual_select: { cli: 'handw' } } }));
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        assert.deepEqual(res.body, { ok: true, manual_select: { cli: 'handw' } });
+        // A prefs-DISABLED cli still rejects (the gate the endpoint keeps).
+        const b = createTask(fx.db, TENANT, { source: 'text', requestText: 'disabled cli' }).task_id;
+        const resB = await fx.handle(req(fx, 'PUT', `/api/v1/conversations/${b}/model-select`, { json: { manual_select: { cli: 'kilocode' } } }));
+        assert.equal(resB.status, 400, 'a prefs-disabled cli still rejects');
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe('POST /tasks model_select — the per-prompt pick (prompt-model-steering WP2 edit 1)', () => {
+  async function postTask(fx: Fixture, body: Row): Promise<{ status: number; body: Row }> {
+    const res = await fx.handle(req(fx, 'POST', '/api/v1/tasks', { json: body }));
+    return { status: res.status, body: res.body as Row };
+  }
+
+  it('a valid pick rides the new task RAW and — on a NEW conversation — writes the meta default through the ONE writer', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const pick = { cli: 'agy', model: 'gemini-3.8-flash-medium' };
+        const res = await postTask(fx, { text: 'first turn with a pick', model_select: pick });
+        assert.equal(res.status, 200);
+        const taskId = res.body.task_id as string;
+        assert.equal(getTask(fx.db, TENANT, taskId)?.manual_select, JSON.stringify(pick),
+          'the RAW pick overrides the (absent) meta snapshot on the creating turn');
+        // Creation flow: the conversation default is written through
+        // setConversationMeta (the PUT endpoint's ONE writer).
+        assert.equal(
+          getConversationMeta(fx.db, TENANT, taskId)?.manual_select,
+          JSON.stringify(pick),
+          'a new-conversation pick lands as the conversation default too',
+        );
+        // And the default governs the NEXT turn's snapshot (continues, no
+        // payload pick): the meta write is a real writer, not a dead letter.
+        const second = await postTask(fx, { text: 'second turn', continues: taskId });
+        assert.equal(second.status, 200);
+        assert.equal(
+          getTask(fx.db, TENANT, second.body.task_id as string)?.manual_select,
+          JSON.stringify(pick),
+          'the conversation default snapshots onto the next turn',
+        );
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a per-prompt pick with `continues` overrides the snapshot for THIS turn and leaves the conversation default untouched', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const parent = createTask(fx.db, TENANT, { source: 'text', requestText: 'root' }).task_id;
+        setConversationMeta(fx.db, TENANT, parent, { manualSelect: JSON.stringify({ cli: 'claude' }) }, '2026-12-06T00:00:00.000Z');
+        const res = await postTask(fx, { text: 'one-off pick', continues: parent, model_select: { cli: 'agy' } });
+        assert.equal(res.status, 200);
+        const task = getTask(fx.db, TENANT, res.body.task_id as string);
+        assert.equal(task?.manual_select, JSON.stringify({ cli: 'agy' }), 'the per-prompt pick wins for this turn');
+        assert.equal(
+          getConversationMeta(fx.db, TENANT, parent)?.manual_select,
+          JSON.stringify({ cli: 'claude' }),
+          'the conversation default is untouched (next-send-only semantics)',
+        );
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('invalid payloads degrade to today\'s behavior: 200, snapshot only, no pick stored', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        for (const bad of ['not-json', '', 'claude', 5, { cli: 'agy', bogus: 1 }, { effort: 'low' }]) {
+          const res = await postTask(fx, { text: `bad pick ${JSON.stringify(bad)}`, model_select: bad });
+          assert.equal(res.status, 200, `case ${JSON.stringify(bad)} must degrade, not 400`);
+          const taskId = res.body.task_id as string;
+          assert.equal(getTask(fx.db, TENANT, taskId)?.manual_select, null, `case ${JSON.stringify(bad)} stores no pick`);
+          assert.equal(getConversationMeta(fx.db, TENANT, taskId), undefined, `case ${JSON.stringify(bad)} writes no meta default`);
+        }
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a pick naming an unknown cli still stores (transport-only validation; dispatch stamps unavailable)', async () => {
+    const home = makeHome();
+    const fx = makeFixture(home);
+    try {
+      await withHome(home, async () => {
+        const res = await postTask(fx, { text: 'bare unknown pick', model_select: { cli: 'qwen4' } });
+        assert.equal(res.status, 200);
+        const taskId = res.body.task_id as string;
+        assert.equal(getTask(fx.db, TENANT, taskId)?.manual_select, JSON.stringify({ cli: 'qwen4' }),
+          'the per-prompt field is parse-validated only — roster/catalog checks are the dispatch resolver\'s job');
+      });
+    } finally {
+      fx.cleanup();
     }
   });
 });

@@ -72,13 +72,13 @@ machine yet. I can set up a free one during install."**
 **S1 — Get the code.**
 
 ```powershell
-git clone https://github.com/coderexpert123/pa-framework.git
+git clone https://github.com/<owner>/personal-agent-os.git pa-framework
 cd pa-framework
 git log -1 --format=%H
 ```
 
 ```bash
-git clone https://github.com/coderexpert123/pa-framework.git
+git clone https://github.com/<owner>/personal-agent-os.git pa-framework
 cd pa-framework && git log -1 --format=%H
 ```
 
@@ -311,6 +311,31 @@ text states this destination; nothing ever pushes directly.
    `--skill <name>`; it defaults to `reminders`, so copy one example pack
    first (`cp -r examples/skills/reminders ~/.pa/skills/`) when the install
    did not already place one.
+
+## New-machine bootstrap — state that never syncs
+
+Code syncs between machines (repos, public mirror); machine state does not, by
+design. Every new machine must provision its own PA_HOME or the router and
+hooks silently degrade. Pan-OS checklist (macOS, Windows, ubuntu):
+
+1. `secrets.env` — per-machine, never in any tree. Required keys are in
+   `examples/secrets.env.example`; copy the VALUES from an existing machine
+   over SSH, never through a transcript. The one that fails silently:
+   `TYPESAFE_API_KEY` — unset means every typed routing path fails open to the
+   floor worker and the routing brain never classifies (2026-12-06 Mac
+   incident: a week of turns all landed on one worker before anyone noticed).
+2. Interpreter — macOS/ubuntu ship `python3` only; Windows registers
+   `python` only. Fleet/bus hooks resolve at runtime through
+   `$PYTHON` → `python3` → `python` (`pa-hook.sh`); anything still naming a
+   bare interpreter is a stale artifact of the pre-SPEC-3.9 generator —
+   regenerate or hand-fix it.
+3. `config.yaml`, `model-prefs.json`, `model-capabilities.json` — each machine
+   owns its own; differences are expected. Check the Model Settings page
+   reflects the CLIs actually installed.
+4. Verify the typed path end-to-end: `pa typesafe check` must answer (HTTP
+   200), and after restarting the voice-inbox server the router shadow log
+   (`model-router-shadow.jsonl`) must show classified lines (`tier` present),
+   not `classify-failed`.
 
 ## Provision ladder
 

@@ -1115,3 +1115,42 @@ describe('tracebackCodeTarget (2026-08-23 alerts wave; WB-53 repo-root-relative)
     assert.equal(tracebackCodeTarget('ENOENT: no such file or directory', ROOT), undefined);
   });
 });
+
+// WP-18 (branch-merge-flow): the deferred-CI recovery probe follows the ref map and the
+// flow's public repo. A fake `gh` on PATH records its argv, so the real default exec runs.
+describe('checkForRollbacks — recovery probe follows the ref map (WP-18)', () => {
+  it('probes the merge branch with -R <flow.public_repo> when the config sets them', async () => {
+    const { chmod, readFile: rf } = await import('fs/promises');
+    const { stringify } = await import('yaml');
+    const dir = await createTempPaHome();
+    const bin = join(dir, 'fakebin');
+    const argvLog = join(dir, 'gh-argv.txt');
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, 'gh'), `#!/bin/sh\necho "$@" >> "${argvLog}"\necho '[]'\n`, 'utf8');
+    await chmod(join(bin, 'gh'), 0o755);
+    await writeFile(join(dir, 'config.yaml'), stringify({
+      workers: [{ name: 'w1', command: 'node', args: [], check: 'echo ok', priority: 1, rate_limit_patterns: [] }],
+      git_workflow: {
+        refs: { machine_branch: 'mac', private_remote: 'private', public_remote: 'public', merge_branch: 'merge', release_branch: 'main' },
+        flow: { public_repo: 'example-owner/example-public' },
+      },
+    }), 'utf8');
+    await appendAuditRecord({
+      ts: new Date().toISOString(), draft: 'refmap-fix', source_type: 'failure',
+      target_skill: 'refmap-skill', action: 'ci-verification-deferred', risk_flags: [],
+      reason: 'billing', commit_hash: 'refmap01', ci_probe: 'environmental',
+    });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath}`;
+    try {
+      await checkForRollbacks();
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    const argv = await rf(argvLog, 'utf8');
+    assert.match(argv, /run list/);
+    assert.match(argv, /-R example-owner\/example-public/);
+    assert.match(argv, /--branch merge /);
+    await cleanup(dir);
+  });
+});

@@ -22,7 +22,6 @@ import { isSameJobGoal } from './samejob-guard.js';
 import { repoRootFromModule } from './repo-root.js';
 import { resolvePythonCommand } from './python-command.js';
 import {
-  laneHeartbeatCandidates,
   markLaneTasksRunning,
   markLaneTasksParked,
   markTasksFailed,
@@ -156,6 +155,29 @@ function armChildEnv(): NodeJS.ProcessEnv {
  *  timer (child.kill() + warn) fires at this age. */
 const RESUME_SPAWN_KILL_MS = 30_000;
 
+/** Task ids named by LIVE, working-state async-work registry rows. The one
+ *  row filter of this module (settle arm + liveness sweep); throws when the
+ *  reader does. */
+async function liveRowTaskIds(now: number = Date.now(), windowMs?: number): Promise<Set<string>> {
+  const req = createRequire(import.meta.url);
+  const mod = req('../../../pa/dist/src/lib/observations.js') as {
+    readLiveAsyncWork?: (now?: number, opts?: { windowMs?: number }) => Promise<unknown>;
+  };
+  const out = new Set<string>();
+  if (typeof mod.readLiveAsyncWork !== 'function') return out;
+  const rows = await mod.readLiveAsyncWork(now, windowMs !== undefined ? { windowMs } : {});
+  if (!Array.isArray(rows)) return out;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const o = row as Record<string, unknown>;
+    if (o.live !== true) continue;
+    const state = String(o.state ?? '');
+    if (state !== 'started' && state !== 'running' && state !== 'blocked') continue;
+    if (typeof o.taskId === 'string' && o.taskId !== '') out.add(o.taskId);
+  }
+  return out;
+}
+
 /** Live task ids in the async-work registry (`readLiveAsyncWork`, lazily
  *  required from pa/dist — the system-surface.ts reader pattern, so this
  *  module stays pa-free at import time). A row that is live, in a working
@@ -169,23 +191,9 @@ async function liveTrackedTaskIds(): Promise<Set<string>> {
   try {
     const req = createRequire(import.meta.url);
     const mod = req('../../../pa/dist/src/lib/observations.js') as {
-      readLiveAsyncWork?: (now?: number, opts?: { windowMs?: number }) => Promise<unknown>;
       recentlyEndedTrackedTaskIds?: (now?: number, windowMs?: number) => Promise<Set<string>>;
     };
-    const out = new Set<string>();
-    if (typeof mod.readLiveAsyncWork === 'function') {
-      const rows = await mod.readLiveAsyncWork(Date.now());
-      if (Array.isArray(rows)) {
-        for (const row of rows) {
-          if (!row || typeof row !== 'object') continue;
-          const o = row as Record<string, unknown>;
-          if (o.live !== true) continue;
-          const state = String(o.state ?? '');
-          if (state !== 'started' && state !== 'running' && state !== 'blocked') continue;
-          if (typeof o.taskId === 'string' && o.taskId !== '') out.add(o.taskId);
-        }
-      }
-    }
+    const out = await liveRowTaskIds();
     // Also exclude recently-ended tracked runs — the completion wake owns them.
     if (typeof mod.recentlyEndedTrackedTaskIds === 'function') {
       const recentlyEnded = await mod.recentlyEndedTrackedTaskIds(Date.now());
@@ -228,7 +236,7 @@ async function spawnLedgerScript(
   taskId: string,
   resource: string,
   log: (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => void,
-): Promise<void> {
+): Promise<boolean> {
   const repo = repoRootFromModule(import.meta.url);
   try {
     const child = spawnImpl(
@@ -262,89 +270,81 @@ async function spawnLedgerScript(
           resource,
         });
       }
+      return !timedOut && code === 0;
     } finally {
       clearTimeout(timer);
     }
   } catch (err) {
     log('warn', `${what} for ${taskId} failed: ${(err as Error).message}`, { task_id: taskId, resource });
+    return false;
   }
 }
 // --- end resume-on-close helpers ---------------------------------------------
 
-// --- progress-cadence brief B (2026-11-26, vi-39e193f4c0a8) -------------------
-// The engine-side "Still working" heartbeat: while a PWA lane dispatch is in
-// flight, a task it owns that has posted no `task.progress` for >= 4 minutes
-// gets a plain progress line from the ADAPTER itself, on a bounded cadence,
-// until the dispatch settles. Prompt text cannot guarantee cadence (the agy run
-// behind the operator's report made zero telemetry calls for 12 minutes); this
-// is the deterministic net, and it deliberately lives in the voice-inbox
-// adapter — pa's executor core stays ledger-write-free.
+// --- run heartbeat (2026-12-04) -----------------------------------------------
+// While a PWA lane dispatch is in flight, the ADAPTER stamps
+// tasks.last_heartbeat_at for every task the dispatch owns. No event row is
+// written, so the "last progress" clock silence watchers read stays truthful.
 
 /** Injectable heartbeat config. Sourced from `d.laneDeps.runHeartbeat` when
  *  present; read STRUCTURALLY there because `LaneExecutorDeps` lives in
- *  lane-executor.ts, outside this brief's owned paths (the field is optional
- *  and absent in production, so nothing else changes). Absent = the shipped
- *  defaults below. */
+ *  lane-executor.ts (the field is optional and absent in production). */
 export interface RunHeartbeatConfig {
   /** Tick cadence while a dispatch is in flight (default 60_000 ms). */
   intervalMs?: number;
-  /** Silence at or above this fires one progress line (default 240_000 ms). */
-  silenceMs?: number;
-  /** Clock seam (default Date.now) — tests drive time through it. */
-  now?: () => number;
 }
 
 const RUN_HEARTBEAT_INTERVAL_MS = 60_000;
-const RUN_HEARTBEAT_SILENCE_MS = 240_000;
 /** Consecutive failing ticks after which the timer stops (circuit breaker:
- *  a broken ledger read must not warn forever). */
+ *  a broken ledger write must not warn forever). */
 const RUN_HEARTBEAT_MAX_FAILURES = 5;
 
-/** Test seam for the heartbeat's ledger read: a throwing function is how the
- *  circuit breaker is exercised (the real reader never throws by contract).
- *  undefined restores the production reader. */
-let heartbeatCandidatesImpl: typeof laneHeartbeatCandidates = laneHeartbeatCandidates;
-
-export function _setPwaThreadAdapterHeartbeatCandidatesForTest(
-  fn: typeof laneHeartbeatCandidates | undefined,
-): void {
-  heartbeatCandidatesImpl = fn ?? laneHeartbeatCandidates;
-}
-
-/** The helper label the heartbeat's step text names: the RunOptions' worker
- *  (plus its model when the options carry one), else the dispatch resource. */
-function heartbeatLabel(key: string, rec: ThreadRecord, opts?: RunOptions): string {
-  const o = opts as { worker?: unknown; model?: unknown } | undefined;
-  const worker = typeof o?.worker === 'string' && o.worker !== '' ? o.worker : undefined;
-  if (worker === undefined) return laneResource(key, rec.n);
-  const model = typeof o?.model === 'string' && o.model !== '' ? o.model : undefined;
-  return model !== undefined ? `${worker} (${model})` : worker;
-}
-
 /** Start the run heartbeat for one in-flight dispatch; returns `undefined` (no
- *  timer at all) for a record carrying no voice task ids. `stop()` is
- *  idempotent and is called from a `finally` around the dispatch await.
- *
- *  Every tick is fire-and-forget: a post goes through `spawnLedgerScript` (the
- *  sanctioned engine→ledger progress write) and a failing tick only warns. The
- *  interval handle is `unref`'d — it must never keep the process alive (the
- *  WP-H lesson, same as the executor's activity pump). Step text carries LIVE
- *  minute counts on purpose: `task_telemetry.py`'s B8 dedup drops an identical
- *  consecutive step, and a heartbeat that is deduped writes nothing. */
-function startRunHeartbeat(
-  key: string,
-  rec: ThreadRecord,
-  d: PwaThreadDeps,
-  label: string,
-): { stop: () => void } | undefined {
+ *  timer at all) for a record carrying no voice task ids. Beats once at once,
+ *  then every interval, re-reading the record's ids each time. `stop()` is
+ *  idempotent and is called from a `finally` around the dispatch await. The
+ *  writer itself ignores unknown and terminal tasks. The interval is
+ *  `unref`'d — it must never keep the process alive. */
+function startRunHeartbeat(key: string, rec: ThreadRecord, d: PwaThreadDeps): { stop: () => void } | undefined {
   const taskIds = (rec.voiceTaskIds ?? []).filter((id) => typeof id === 'string' && id !== '');
   if (taskIds.length === 0) return undefined;
   const cfg = (d.laneDeps as LaneExecutorDeps & { runHeartbeat?: RunHeartbeatConfig }).runHeartbeat;
   const intervalMs = cfg?.intervalMs ?? RUN_HEARTBEAT_INTERVAL_MS;
-  const silenceMs = cfg?.silenceMs ?? RUN_HEARTBEAT_SILENCE_MS;
-  const now = cfg?.now ?? Date.now;
-  const startedAt = now();
   const resource = laneResource(key, rec.n);
+
+  // The ids at start plus any a mid-run steer appended to the stored record
+  // since (appendVoiceTaskIds). A failed read falls back to the start set.
+  const ownedIds = async (): Promise<string[]> => {
+    try {
+      const cur = await d.store.getThread(key, rec.id);
+      return [...new Set([...taskIds, ...(cur?.voiceTaskIds ?? []).filter((id) => typeof id === 'string' && id !== '')])];
+    } catch {
+      return taskIds;
+    }
+  };
+
+  return startBeatLoop({
+    name: 'run heartbeat',
+    scope: resource,
+    ctx: { resource, key },
+    intervalMs,
+    log: d.log,
+    targets: async () => (await ownedIds()).map((id) => ({ id, resource })),
+  });
+}
+
+/** The one heartbeat timer: beats once at once, then every interval, through
+ *  `task_telemetry.py heartbeat`; stops after RUN_HEARTBEAT_MAX_FAILURES
+ *  consecutive failed ticks or when `isActive` turns false. */
+function startBeatLoop(o: {
+  name: string;
+  scope: string;
+  ctx: Record<string, unknown>;
+  intervalMs: number;
+  log: LaneLog;
+  targets: () => Promise<Array<{ id: string; resource: string }>>;
+  isActive?: () => boolean;
+}): { stop: () => void } {
   let settled = false;
   let failures = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -355,48 +355,101 @@ function startRunHeartbeat(
     if (timer !== undefined) clearInterval(timer);
   };
 
-  const tick = (): void => {
-    if (settled) return;
-    try {
-      for (const cand of heartbeatCandidatesImpl(taskIds)) {
-        const parsed = cand.lastProgressTs !== null ? Date.parse(cand.lastProgressTs) : Number.NaN;
-        // Unparseable/absent progress → the run's own start is the origin.
-        const since = Number.isFinite(parsed) ? parsed : startedAt;
-        const silentMs = now() - since;
-        if (!(silentMs >= silenceMs)) continue;
-        const minutes = Math.max(1, Math.round((now() - startedAt) / 60000));
-        const silentMinutes = Math.round(silentMs / 60000);
-        const step =
-          `Still working — ${label} has been on this turn for about ${minutes} minutes; ` +
-          `no update from the helper in ${silentMinutes} minutes, but the run is alive.`;
-        void spawnLedgerScript(
-          'task_telemetry.py',
-          ['--event', 'task.progress', '--task', cand.taskId, '--step', step],
-          'run heartbeat progress',
-          cand.taskId,
-          resource,
-          d.log,
-        ).catch(() => {});
-      }
-      failures = 0;
-    } catch (err) {
-      // A tick NEVER throws into the dispatch lifecycle.
-      failures += 1;
-      d.log(
-        'warn',
-        `run heartbeat tick failed (${resource}, ${failures}/${RUN_HEARTBEAT_MAX_FAILURES}): ${(err as Error).message}`,
-        { resource, key },
-      );
-      if (failures >= RUN_HEARTBEAT_MAX_FAILURES) {
-        d.log('warn', `run heartbeat stopped after ${failures} consecutive failed ticks (${resource})`, { resource, key });
-        stop();
-      }
+  const fail = (): void => {
+    failures += 1;
+    o.log('warn', `${o.name} tick failed (${o.scope}, ${failures}/${RUN_HEARTBEAT_MAX_FAILURES})`, o.ctx);
+    if (failures >= RUN_HEARTBEAT_MAX_FAILURES) {
+      o.log('warn', `${o.name} stopped after ${failures} consecutive failed ticks (${o.scope})`, o.ctx);
+      stop();
     }
   };
 
-  timer = setInterval(tick, intervalMs);
+  const tick = (): void => {
+    if (o.isActive !== undefined && !o.isActive()) stop();
+    if (settled) return;
+    void o
+      .targets()
+      .then(async (targets) => {
+        if (settled) return;
+        const results = await Promise.all(
+          targets.map(({ id, resource }) =>
+            spawnLedgerScript('task_telemetry.py', ['heartbeat', '--task', id], o.name, id, resource, o.log),
+          ),
+        );
+        if (settled) return;
+        if (results.every(Boolean)) failures = 0;
+        else fail();
+      })
+      .catch(() => {
+        if (!settled) fail();
+      });
+  };
+
+  timer = setInterval(tick, o.intervalMs);
   timer.unref?.();
+  tick();
   return { stop };
+}
+
+/** Seams of the server-wide liveness sweep (all absent in production). */
+export interface LivenessSweepConfig {
+  intervalMs?: number;
+  now?: () => number;
+  /** The live tracked-run task ids (default: the async-work registry). */
+  trackedIds?: (now: number) => Promise<Set<string>>;
+}
+
+/** Registry window of the sweep: a tracked run writes no row between start and
+ *  exit, so the reader's default window would drop a long run. The reader's own
+ *  pid + file-freshness liveness rule still decides. */
+const SWEEP_REGISTRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** The server-side liveness sweep: beats the work no in-process dispatch await
+ *  covers — records restart adoption is watching, and tasks named by live
+ *  tracked background runs. One per server; the writer skips terminal tasks. */
+export function startLivenessSweep(
+  d: Pick<PwaThreadDeps, 'store' | 'log'> & {
+    watched: () => Array<{ key: string; recId: string }>;
+    isActive?: () => boolean;
+  },
+  cfg: LivenessSweepConfig = {},
+): { stop: () => void } {
+  const now = cfg.now ?? Date.now;
+  const trackedIds = cfg.trackedIds ?? ((at: number) => liveRowTaskIds(at, SWEEP_REGISTRY_WINDOW_MS));
+  let registryDown = false; // warn once per outage, not every tick
+  return startBeatLoop({
+    name: 'liveness sweep',
+    scope: 'server',
+    ctx: {},
+    intervalMs: cfg.intervalMs ?? RUN_HEARTBEAT_INTERVAL_MS,
+    log: d.log,
+    isActive: d.isActive,
+    targets: async () => {
+      const byId = new Map<string, string>();
+      for (const { key, recId } of d.watched()) {
+        const rec = await d.store.getThread(key, recId).catch(() => undefined);
+        if (rec === undefined || rec.status !== 'running') continue;
+        for (const id of rec.voiceTaskIds ?? []) {
+          if (typeof id === 'string' && id !== '') byId.set(id, laneResource(key, rec.n));
+        }
+      }
+      // An unreadable registry must not stop the adopted records' beats.
+      let tracked = new Set<string>();
+      try {
+        tracked = await trackedIds(now());
+        registryDown = false;
+      } catch (err) {
+        if (!registryDown) {
+          d.log('warn', `liveness sweep: async-work registry unreadable, tracked runs are not beaten: ${(err as Error).message}`);
+        }
+        registryDown = true;
+      }
+      for (const id of tracked) {
+        if (!byId.has(id)) byId.set(id, 'tracked-run');
+      }
+      return [...byId].map(([id, resource]) => ({ id, resource }));
+    },
+  });
 }
 // --- end run heartbeat --------------------------------------------------------
 
@@ -685,7 +738,7 @@ export function pwaDispatchFn(key: string, rec: ThreadRecord, d: PwaThreadDeps):
   if (runTurnFn !== undefined) {
     return async () => {
       const cur = (await d.store.getThread(key, rec.id).catch(() => undefined)) ?? rec;
-      const heartbeat = startRunHeartbeat(key, cur, d, heartbeatLabel(key, cur));
+      const heartbeat = startRunHeartbeat(key, cur, d);
       try {
         const out = await runTurnFn(jobFromRecord(key, cur));
         return { worker: out.worker, result: { success: true, output: out.output, exitCode: 0 } as CommandResult };
@@ -695,7 +748,7 @@ export function pwaDispatchFn(key: string, rec: ThreadRecord, d: PwaThreadDeps):
     };
   }
   return async (prompt: string, opts: RunOptions) => {
-    const heartbeat = startRunHeartbeat(key, rec, d, heartbeatLabel(key, rec, opts));
+    const heartbeat = startRunHeartbeat(key, rec, d);
     try {
       const run = await laneDeps.pa.runWithFailover(prompt, opts as unknown as Record<string, unknown>);
       const r = run.result as Partial<CommandResult> & { output: string };

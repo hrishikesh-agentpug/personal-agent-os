@@ -24,6 +24,7 @@ import type { RouteTurnInput, RouteTurnResult } from '../src/lib/model-router/ro
 import type { TypeSafeRequest, TypeSafeResult } from '../src/lib/typesafe-client.js';
 import type { VoiceInboxTaskRequest } from '../src/lib/voice-inbox-ledger.js';
 import type { ModelRouterConfig, PaConfig } from '../src/types.js';
+import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
 import { createTempPaHome, cleanup } from './helpers.js';
 
 // Synthetic ids only (SPEC §1): a vi-<12 hex> row id, a 0_<seq> PWA lane key.
@@ -718,16 +719,39 @@ const PICK_WC_MODEL = JSON.stringify({ cli: 'wc', model: 'mx' });
  *  third slot to fight over (the pick-vs-pin ordering case needs it). */
 const FLOOR_PICKS_3: FloorPick[] = [{ worker: 'wa' }, { worker: 'wb' }, { worker: 'wc', model: 'mc' }];
 
-describe('operator model select — firstManualSelect (the carrier rule, SPEC §1.5)', () => {
-  it('MS-FS1: first task id in taskIds order carrying a parseable envelope wins; NULL = Auto is skipped', () => {
+describe('operator model select — firstManualSelect (the carrier rule, SPEC §1.5; newest-task-wins amended 2026-12-06 §3.1 edit 2)', () => {
+  it('MS-FS1: in a MIXED fold the NEWEST task pick governs — the scan runs in reverse taskIds order', () => {
+    // ANOMALY A REPRO (suspect i): a folded group whose sibling tasks carry
+    // DIFFERENT picks used to let the OLDEST pick govern the whole fold's
+    // stamp — a row whose own pick differed read `overridden` on an
+    // identically served turn. The newest ledger task's pick is the operator's
+    // latest word; it wins.
     const pick = firstManualSelect(
-      { 'vi-000000000001': null, 'vi-000000000002': PICK_CODEX, 'vi-000000000003': PICK_AGY },
+      { 'vi-000000000001': PICK_CODEX, 'vi-000000000002': null, 'vi-000000000003': PICK_AGY },
       ['vi-000000000001', 'vi-000000000002', 'vi-000000000003'],
     );
-    assert.deepEqual(pick, { cli: 'codex' }, 'the NULL carrier is Auto; the first parseable envelope governs');
+    assert.deepEqual(pick, { cli: 'agy' }, 'newest-task-wins: the last parseable envelope governs a mixed fold');
   });
 
-  it('MS-FS2: the folded-group case — the SECOND task carries the pick and it governs', () => {
+  it('MS-FS1b: the newest pick wins wherever it sits, including the first slot when it is alone at the tail', () => {
+    assert.deepEqual(
+      firstManualSelect(
+        { 'vi-000000000001': PICK_AGY, 'vi-000000000002': PICK_CODEX },
+        ['vi-000000000001', 'vi-000000000002'],
+      ),
+      { cli: 'codex' },
+    );
+    assert.deepEqual(
+      firstManualSelect(
+        { 'vi-000000000001': PICK_AGY, 'vi-000000000002': null },
+        ['vi-000000000001', 'vi-000000000002'],
+      ),
+      { cli: 'agy' },
+      'a NULL tail does not erase the only pick — single-pick folds are unchanged',
+    );
+  });
+
+  it('MS-FS2: the folded-group case — the SECOND task carries the pick and it governs (single-pick fold unchanged)', () => {
     const pick = firstManualSelect(
       { 'vi-000000000001': null, 'vi-000000000002': PICK_AGY },
       ['vi-000000000001', 'vi-000000000002'],
@@ -744,10 +768,121 @@ describe('operator model select — firstManualSelect (the carrier rule, SPEC §
     assert.equal(firstManualSelect({ 'vi-000000000001': 'not json' }, ['vi-000000000001']), undefined);
   });
 
-  it('MS-FS4: no map, empty map, or ids absent from the map => undefined', () => {
+  // VERIFIER F1 RED PROOF (2026-12-06): the steer-join path files task ids
+  // NEWEST-FIRST (pwa-thread-steer.ts appendVoiceTaskIds newFirst:true;
+  // thread-store.ts newFirst prepends), while conversation joins file
+  // oldest-first — list order is provably NON-CANONICAL across producers.
+  // The newest task is derived from the LEDGER created_at clock, never from
+  // position. These tests hand the clock; against an implementation that
+  // derives newest from list position they run RED (the [new, old] order
+  // feeds the OLD pick and the assertion fails).
+  describe('firstManualSelect — ledger-clock governance (verifier F1: list order is not canonical)', () => {
+    /** Pre-edit compile shim: the third argument does not exist on the
+     *  pre-fix signature — cast so the proof is BEHAVIORAL (a red run), not
+     *  a tsc error. */
+    const withClock = firstManualSelect as unknown as (
+      m: Readonly<Record<string, string | null>> | undefined,
+      t: readonly string[],
+      c: Readonly<Record<string, string | number>> | undefined,
+    ) => ManualSelectEnvelope | undefined;
+
+    const NEW_ID = 'vi-00000000000a';
+    const OLD_ID = 'vi-00000000000b';
+    /** A steer fold: the LIST carries the newest task FIRST. */
+    const STEER_ORDER = [NEW_ID, OLD_ID];
+
+    it('MS-FS5: a steer fold ([newest, oldest] list) governs by created_at — the NEWEST pick wins', () => {
+      const pick = withClock(
+        { [NEW_ID]: PICK_CODEX, [OLD_ID]: PICK_AGY },
+        STEER_ORDER,
+        { [NEW_ID]: '2026-12-06T17:00:00.000Z', [OLD_ID]: '2026-12-06T16:00:00.000Z' },
+      );
+      assert.deepEqual(pick, { cli: 'codex' },
+        'list position says OLD first-wins; the ledger clock says NEW — the clock is the truth');
+    });
+
+    it('MS-FS6: the SAME fold reversed ([oldest, newest]) picks the SAME task — order-independence', () => {
+      const pick = withClock(
+        { [NEW_ID]: PICK_CODEX, [OLD_ID]: PICK_AGY },
+        [OLD_ID, NEW_ID],
+        { [NEW_ID]: '2026-12-06T17:00:00.000Z', [OLD_ID]: '2026-12-06T16:00:00.000Z' },
+      );
+      assert.deepEqual(pick, { cli: 'codex' },
+        'the governing pick must not depend on the producer list order at all');
+    });
+
+    it('MS-FS7: epoch-ms numbers and ISO strings both work as the clock', () => {
+      assert.deepEqual(
+        withClock({ [NEW_ID]: PICK_CODEX, [OLD_ID]: PICK_AGY }, STEER_ORDER, {
+          [NEW_ID]: 1796576400000, [OLD_ID]: 1796572800000,
+        }),
+        { cli: 'codex' },
+      );
+    });
+
+    it('MS-FS8: a fold with NO clock entries keeps the landed reverse position heuristic (fail-open, documented)', () => {
+      // Without the clock there is no ledger-time signal; the position
+      // heuristic stays exactly what landed in this wave (reverse scan —
+      // correct for conversation joins, which file oldest-first). A steer
+      // fold without a clock is the WP2 wiring gap, not a pa-side guess.
+      assert.deepEqual(
+        withClock({ [NEW_ID]: PICK_CODEX, [OLD_ID]: PICK_AGY }, STEER_ORDER, {}),
+        { cli: 'agy' },
+        'no timestamps anywhere: reverse position scan (landed WP1 behavior) is the fail-open floor',
+      );
+      // The clock-supplied shape is decisive even when ONLY the newest task
+      // carries one: a timestamp on ONE picked task beats every unclocked one.
+      assert.deepEqual(
+        withClock({ [NEW_ID]: PICK_CODEX, [OLD_ID]: PICK_AGY }, STEER_ORDER, { [NEW_ID]: '2026-12-06T09:00:00.000Z' }),
+        { cli: 'codex' },
+        'any real timestamp outranks an unclocked task — partial clocks still decide',
+      );
+    });
+
+    it('MS-FS9: a clock on a NULL-pick task is ignored — only PICKED tasks compete', () => {
+      assert.deepEqual(
+        withClock(
+          { [NEW_ID]: null, [OLD_ID]: PICK_AGY, 'vi-00000000000c': PICK_CODEX },
+          [NEW_ID, OLD_ID, 'vi-00000000000c'],
+          { [NEW_ID]: '2026-12-07T00:00:00.000Z', [OLD_ID]: '2026-12-06T16:00:00.000Z', 'vi-00000000000c': '2026-12-06T17:00:00.000Z' },
+        ),
+        { cli: 'codex' },
+        'Auto (NULL) never governs regardless of its clock; newest PICKED task wins',
+      );
+    });
+  });
+
+  it('MS-FS10: decideLaneDispatch governs a steer fold by the taskCreatedAt input — the decision rides the clock, never position', async () => {
+    const newId = 'vi-00000000000a';
+    const oldId = 'vi-00000000000b';
+    const { decision } = await run(
+      {
+        taskIds: [newId, oldId],
+        manualSelects: { [newId]: PICK_CODEX, [oldId]: PICK_AGY },
+        taskCreatedAt: { [newId]: '2026-12-06T17:00:00.000Z', [oldId]: '2026-12-06T16:00:00.000Z' },
+      },
+      ROUTED,
+      undefined,
+    );
+    assert.equal(
+      decision.preferredWorker,
+      'codex',
+      'the reverse position heuristic would answer agy on a [newest, oldest] list — the ledger clock answers codex',
+    );
+  });
+
+  it('MS-FS4: no map, empty map, all-NULL fold, or ids absent from the map => undefined', () => {
     assert.equal(firstManualSelect(undefined, ['vi-000000000001']), undefined);
     assert.equal(firstManualSelect({}, ['vi-000000000001']), undefined);
     assert.equal(firstManualSelect({ 'vi-000000000002': PICK_CODEX }, ['vi-000000000001']), undefined);
+    assert.equal(
+      firstManualSelect(
+        { 'vi-000000000001': null, 'vi-000000000002': null },
+        ['vi-000000000001', 'vi-000000000002'],
+      ),
+      undefined,
+      'an all-NULL fold is Auto, exactly as before',
+    );
   });
 });
 
@@ -762,13 +897,17 @@ describe('operator model select — pin rows and the operator override (SPEC §1
     assert.equal(decision.decision, 'rule', 'a pick is a pin: pinned => rule');
     assert.equal(decision.reason, 'no-block');
     assert.equal(decision.preferredWorker, 'codex');
-    assert.deepEqual(decision.manualSelect, { cli: 'codex' });
+    assert.deepEqual(
+      decision.manualSelect,
+      { cli: 'codex', modelSource: 'worker-default' },
+      'a bare pick fills nothing on a catalog-less home but stamps the source word (§2.6)',
+    );
   });
 
   it('MS-R1b: manual_only workers ARE reachable through an explicit pick (Ruling 6)', async () => {
     const { decision } = await run({ manualSelects: { [TASK]: PICK_AGY } }, ROUTED, undefined);
     assert.equal(decision.preferredWorker, 'agy', 'agy is manual_only in the fixture — the pick releases it');
-    assert.deepEqual(decision.manualSelect, { cli: 'agy' });
+    assert.deepEqual(decision.manualSelect, { cli: 'agy', modelSource: 'worker-default' });
   });
 
   it('MS-R1c: no pick on row 1 stays byte-identical — no preferredWorker, no manualSelect key', async () => {
@@ -778,6 +917,25 @@ describe('operator model select — pin rows and the operator override (SPEC §1
     assert.ok(!('manualSelect' in decision), 'a NULL pick is Auto: the key is absent, never null');
   });
 });
+
+/** One lane-shaped registry row, exactly the way launcher-pin's suite seeds
+ *  it (provider 'lane', a `started:<taskId>` note, the live pid). Module scope
+ *  so BOTH the row-3 floor block and the 2026-12-06 G1 block seed the same
+ *  shape. */
+async function seedLauncherRow(taskId: string, launchedBy: string): Promise<void> {
+  const dispatchId = `lane-ms-${taskId}`;
+  const record: Record<string, unknown> = {
+    source: 'window',
+    provider: 'lane',
+    session: `lane:${dispatchId}`,
+    dispatchId,
+    pid: process.pid,
+    note: `started:${taskId}`,
+    paths: [`@dispatch:${dispatchId}`],
+    launchedBy,
+  };
+  await appendObservation(`dispatch-${dispatchId}`, record as Parameters<typeof appendObservation>[1]);
+}
 
 describe('operator model select — row 3 fail-open floor (SPEC §1.9, Ruling 8)', () => {
   /** A catalog fixture so a MODEL pick resolves: wc's live pool is {mx} —
@@ -790,23 +948,6 @@ describe('operator model select — row 3 fail-open floor (SPEC §1.9, Ruling 8)
       JSON.stringify({ version: 1, generatedAt: '2026-11-13T00:00:00.000Z', workers: { wc: { live: ['mx'], default: 'mx' } } }),
       'utf8',
     );
-  }
-
-  /** One lane-shaped registry row, exactly the way launcher-pin's suite seeds
-   *  it (provider 'lane', a `started:<taskId>` note, the live pid). */
-  async function seedLauncherRow(taskId: string, launchedBy: string): Promise<void> {
-    const dispatchId = `lane-ms-${taskId}`;
-    const record: Record<string, unknown> = {
-      source: 'window',
-      provider: 'lane',
-      session: `lane:${dispatchId}`,
-      dispatchId,
-      pid: process.pid,
-      note: `started:${taskId}`,
-      paths: [`@dispatch:${dispatchId}`],
-      launchedBy,
-    };
-    await appendObservation(`dispatch-${dispatchId}`, record as Parameters<typeof appendObservation>[1]);
   }
 
   it('MS-R5a: the floor-live arm applies the pick AFTER the launcher pin — head + hop override', async () => {
@@ -848,7 +989,11 @@ describe('operator model select — row 3 fail-open floor (SPEC §1.9, Ruling 8)
       candidateOrder: ['wc', 'wb'],
       hops: [{ worker: 'wc', model: 'mc' }, { worker: 'wb' }],
       }, 'no pinned tunables => the floor hop rides through untouched');
-    assert.deepEqual(decision.manualSelect, { cli: 'wc' }, 'Ruling 1: carried on the cli-only floor-live pick too');
+    assert.deepEqual(
+      decision.manualSelect,
+      { cli: 'wc', modelSource: 'worker-default' },
+      'Ruling 1: carried on the cli-only floor-live pick too (catalog-less home: no fill, word only)',
+    );
   });
 
   it("MS-R5c: the not-floorLive arm stamps preferredWorker + manualSelect and the word becomes 'rule' (Ruling 8)", async () => {
@@ -860,7 +1005,7 @@ describe('operator model select — row 3 fail-open floor (SPEC §1.9, Ruling 8)
     assert.equal(decision.decision, 'rule', 'a resolvable pick on an empty floor is a pin decided');
     assert.equal(decision.reason, 'classify-failed');
     assert.equal(decision.preferredWorker, 'wb');
-    assert.deepEqual(decision.manualSelect, { cli: 'wb' });
+    assert.deepEqual(decision.manualSelect, { cli: 'wb', modelSource: 'worker-default' });
     assert.equal(decision.bag, undefined, 'an empty floor still hands over no bag');
   });
 
@@ -879,7 +1024,7 @@ describe('operator model select — row 3 fail-open floor (SPEC §1.9, Ruling 8)
   });
 });
 
-describe('operator model select — live chain path (SPEC §1.9)', () => {
+describe('operator model select — live chain path (SPEC §1.9; G1 re-apply amended 2026-12-06 §3.1 edit 1)', () => {
   it('MS-R7: the routeTurn input carries the pick envelope and the decision carries the resolved pick', async () => {
     const { decision } = await run({ manualSelects: { [TASK]: PICK_AGY } }, ROUTED, LIVE);
     assert.equal(decision.decision, 'router', 'the word is unchanged on the chain path');
@@ -889,8 +1034,16 @@ describe('operator model select — live chain path (SPEC §1.9)', () => {
       { cli: 'agy' },
       'routeTurn receives the ENVELOPE — the router (WP-B) applies it to its chain',
     );
-    assert.deepEqual(decision.manualSelect, { cli: 'agy' }, 'the decision carries the RESOLVED pick for the executor stamp');
-    assert.deepEqual(decision.bag!.candidateOrder, ['codex', 'agy'], 'decideLaneDispatch does NOT reorder the chain bag on row 4');
+    assert.deepEqual(
+      decision.manualSelect,
+      { cli: 'agy', modelSource: 'worker-default' },
+      'the decision carries the RESOLVED pick for the executor stamp',
+    );
+    assert.deepEqual(
+      decision.bag!.candidateOrder,
+      ['agy', 'codex'],
+      'the G1 re-apply re-orders the pick LAST-to-head after the launcher pin — on the ask path this is a no-op reorder of what routeTurn already applied',
+    );
     assert.equal(decision.effortProj, 'applied', 'effortProj/confidence/tier unchanged');
   });
 
@@ -899,6 +1052,149 @@ describe('operator model select — live chain path (SPEC §1.9)', () => {
     assert.equal(decision.decision, 'router');
     assert.ok(!('manualSelect' in decision));
     assert.ok(!('manualSelect' in (seen as object)), 'the routeTurn input is byte-identical without a pick');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Operator model select — G1: the carried row-4 re-apply (2026-12-06
+// prompt-model-steering SPEC §3.1 edit 1, Amendment A3: NO staging gate —
+// the re-apply lands live and the flip gates nothing).
+// ---------------------------------------------------------------------------
+
+/** Hand-built resolution deps (the manual-select suite's fixture pattern) so
+ *  the wc model pick resolves without touching the temp PA_HOME catalog. */
+const G1_DEPS = {
+  catalog: {
+    version: 1,
+    generatedAt: '2026-12-06T00:00:00.000Z',
+    workers: {
+      wc: { live: ['mx'], source: 'test fixture', probed: false },
+      codex: { live: ['gpt-fast'], source: 'test fixture', probed: false },
+    },
+    deprecated: {},
+  },
+  prefs: { cli: {}, model: {} },
+  runtime: null,
+} as import('../src/lib/model-router/model-resolution.js').ModelResolutionDeps;
+
+/** The G1 fixture workers: wc joins the roster so its pick resolves via
+ *  G1_DEPS; agy stays manual_only (the Ruling-6 release case). */
+const G1_WORKERS = [
+  { name: 'agy', manual_only: true },
+  { name: 'codex' },
+  { name: 'wc' },
+] as PaConfig['workers'];
+
+describe('operator model select — G1: the carried row-4 turn re-applies the pick (2026-12-06 SPEC §3.1 edit 1)', () => {
+  /** A rung-2 carry shaped like the live 16:07 evidence: the chain the backup
+   *  judge answered, NEVER re-asked at dispatch (routeTurn does not run). */
+  const G1_CARRY: BrainCarry = {
+    v: 1,
+    tier: 'standard',
+    score: 3,
+    chain: ['agy', 'codex'],
+    hops: [{ worker: 'agy', model: 'm-agy' }],
+    rung: 2,
+  };
+
+  const withG1 = (over: Partial<LaneDispatchInput>): Partial<LaneDispatchInput> =>
+    Object.assign(
+      { laneText: 'lane fallback text', carry: G1_CARRY, depsFn: () => G1_DEPS },
+      over,
+    );
+
+  it('MS-G1a: a carry + resolvable pick -> the bag heads the pick with its model on the hop; the pick is applied at DISPATCH, never by routeTurn', async () => {
+    const { decision, asked } = await run(
+      withG1({
+        config: {
+          workers: G1_WORKERS,
+          model_router: LIVE,
+        },
+        manualSelects: { [TASK]: JSON.stringify({ cli: 'wc', model: 'mx' }) },
+      }),
+      ROUTED,
+    );
+    assert.equal(asked, 0, 'a carry never re-asks');
+    assert.equal(seen, undefined, 'routeTurn NEVER runs on the carry path — the apply below is dispatch-time');
+    assert.equal(decision.decision, 'rung2', 'the word is unchanged');
+    assert.equal(decision.reason, 'dispatch-live');
+    assert.deepEqual(
+      decision.bag!.candidateOrder,
+      ['wc', 'agy', 'codex'],
+      'the pick re-orders LAST-to-head — the old carry bag (agy, codex) is the structural hole this fixes',
+    );
+    assert.deepEqual(
+      decision.bag!.hops,
+      [{ worker: 'wc', model: 'mx' }, { worker: 'agy', model: 'm-agy' }, { worker: 'codex' }],
+      'the picked hop carries the pick model; the carried hop rides along; the added worker gets a bare hop',
+    );
+    assert.deepEqual(
+      decision.manualSelect,
+      { cli: 'wc', model: 'mx' },
+      'manualSelect is STILL carried — the executor stamp reads this carrier',
+    );
+    assert.ok(!('confidence' in decision), 'the fixture carry carries no label, so none is stamped');
+  });
+
+  it('MS-G1b: the re-apply runs AFTER the launcher pin — a pinned head cannot survive an explicit pick', async () => {
+    await seedLauncherRow(TASK, 'codex');
+    const { decision } = await run(
+      withG1({
+        config: {
+          workers: G1_WORKERS,
+          model_router: LIVE,
+        },
+        manualSelects: { [TASK]: JSON.stringify({ cli: 'wc', model: 'mx' }) },
+      }),
+      ROUTED,
+    );
+    assert.deepEqual(
+      decision.bag!.candidateOrder,
+      ['wc', 'codex', 'agy'],
+      'the launcher pin moved codex to head FIRST, then the pick re-ordered wc — pick after pin, the floor-arm pattern verbatim',
+    );
+  });
+
+  it('MS-G1c: an UNRESOLVABLE pick leaves the carry bag byte-identical — no re-apply, no stamp carrier', async () => {
+    const { decision } = await run(
+      withG1({
+        config: {
+          workers: G1_WORKERS,
+          model_router: LIVE,
+        },
+        manualSelects: { [TASK]: JSON.stringify({ cli: 'wc', model: 'retired-model' }) },
+      }),
+      ROUTED,
+    );
+    assert.deepEqual(
+      decision.bag!.candidateOrder,
+      ['agy', 'codex'],
+      'a pick that resolves to nothing is a no-pick turn at the bag',
+    );
+    assert.ok(!('manualSelect' in decision), 'no resolved carrier when nothing resolved');
+  });
+
+  it('MS-G1d: the re-apply is UNCONDITIONAL — no steering config gates it (Amendment A3)', async () => {
+    // The spec §2.1 shadow gate is retired for this fix: whatever the
+    // model_router block carries (here a bare table, no steering key — the
+    // key does not even exist in pa config parsing), the carried pick applies.
+    const { decision } = await run(
+      withG1({
+        config: {
+          workers: G1_WORKERS,
+          model_router: { table: [] } as unknown as ModelRouterConfig,
+        },
+        manualSelects: { [TASK]: JSON.stringify({ cli: 'wc', model: 'mx' }) },
+      }),
+      ROUTED,
+      { table: [] } as unknown as ModelRouterConfig,
+      { workers: G1_WORKERS },
+    );
+    assert.deepEqual(
+      decision.bag!.candidateOrder,
+      ['wc', 'agy', 'codex'],
+      'the pick applies with no prompt_steering key present — the fix is live by default',
+    );
   });
 });
 
@@ -949,7 +1245,7 @@ describe('operator model select — never throws on a faulting deps read', () =>
     assert.equal(withPick.decision, 'rule', 'a resolved pick is a pin even on the error arm');
     assert.equal(withPick.reason, 'error');
     assert.equal(withPick.preferredWorker, 'codex');
-    assert.deepEqual(withPick.manualSelect, { cli: 'codex' });
+    assert.deepEqual(withPick.manualSelect, { cli: 'codex', modelSource: 'worker-default' });
 
     const noPick = await decideLaneDispatch({
       laneKey: LANE,

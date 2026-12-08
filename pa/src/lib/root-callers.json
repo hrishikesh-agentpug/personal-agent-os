@@ -319,6 +319,15 @@
         }
       ]
     },
+    "pa/src/lib/maintenance/jobs/flow-pullback.ts": {
+      "sites": [
+        {
+          "fn": "runFlowPullback",
+          "class": "F",
+          "why": "builds the path to pa/dist/bin/pa.js, a framework asset, for the detached `pa update --from release`"
+        }
+      ]
+    },
     "pa/src/lib/maintenance/jobs/rate-limit-interpreter.ts": {
       "sites": [
         {

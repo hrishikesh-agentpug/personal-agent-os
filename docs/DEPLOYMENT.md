@@ -2,7 +2,7 @@
 
 > Audience: anyone setting up their own pa-framework deployment — most users (Pattern A), or contributors who maintain substrate (Pattern B).
 
-The framework is published as `coderexpert123/pa-framework`. To use it for your own assistant, you'll want a deployment that:
+The framework is published as `<owner>/personal-agent-os`. To use it for your own assistant, you'll want a deployment that:
 
 - Lets you add personal projects, skills, and data without leaking them to the public framework.
 - Stays in sync with substrate updates from the canonical repo.
@@ -28,27 +28,27 @@ This doc covers two patterns. Pick one based on how you'll work.
 
 ## §2 Pattern A: Simple fork (recommended for most)
 
-A single private repo seeded with the framework. You commit everything (substrate + personal) to it. To pull upstream substrate updates, add `coderexpert123/pa-framework` as a remote and merge.
+A single private repo seeded with the framework. You commit everything (substrate + personal) to it. To pull upstream substrate updates, add `<owner>/personal-agent-os` as a remote and merge.
 
-### Option A1 — Fork-then-private (when pa-framework is PUBLIC visibility)
+### Option A1 — Fork-then-private (fork the public repository)
 
-1. Visit https://github.com/coderexpert123/pa-framework and click **Fork**.
+1. Visit `https://github.com/<owner>/personal-agent-os` and click **Fork**.
 2. The fork is created as PUBLIC (GitHub's default for forks of public repos).
 3. Go to your fork's **Settings → Danger Zone → Change repository visibility → Make private** and confirm.
 4. Clone locally:
    ```powershell
-   git clone https://github.com/<you>/pa-framework.git
+   git clone https://github.com/<you>/personal-agent-os.git pa-framework
    cd pa-framework
    ```
 
 ### Option A2 — Import to a fresh private repo (always works)
 
-Use this if pa-framework is still PRIVATE visibility, or you want a clean independent repo:
+Use this if you want a clean independent repo rather than a fork:
 
 1. Create a new empty PRIVATE repo on GitHub (e.g., `<you>/my-pa`). Don't initialize with a README.
-2. Clone pa-framework locally as a starting point:
+2. Clone the framework locally as a starting point:
    ```powershell
-   git clone https://github.com/coderexpert123/pa-framework.git my-pa
+   git clone https://github.com/<owner>/personal-agent-os.git my-pa
    cd my-pa
    ```
 3. Repoint origin to your new private repo:
@@ -72,7 +72,7 @@ Now you have an independent private repo seeded with the framework's current sta
 Add the canonical pa-framework as an `upstream` remote, then merge updates:
 
 ```powershell
-git remote add upstream https://github.com/coderexpert123/pa-framework.git
+git remote add upstream https://github.com/<owner>/personal-agent-os.git
 git fetch upstream
 git merge upstream/main
 ```
@@ -92,11 +92,9 @@ If you've modified files that the upstream also changed (e.g., you customized `p
 
 Auto-enable: when `git_workflow.enabled` is unset in `config.yaml`, the nightly end-of-day commit enables itself on your own repo/fork and stays off when origin is the canonical framework repo; an explicit `enabled: false` always wins.
 
-The `git_workflow.push` knob (default false) opts the same nightly job into also pushing `origin/main` once a day — commits stay automatic either way. When enabled, the job dispatches `pa/scripts/push-cadence.mjs` (state in `<PA_HOME>/push-cadence-state.json`), which first compares `git ls-remote origin main` with local HEAD and skips the night when they match, so quiet nights never spend a run. Divergent nights go through `pa run push`; the push skill's build, test and drift gates are the only gate — the cadence never runs tests itself. A failed night pages once, keyed `push-cadence-failed`; a second consecutive night escalates the subject with the count.
+The `git_workflow.push` knob (default false) opts the same nightly job into also pushing `origin/main` once a day — commits stay automatic either way. When enabled, the job dispatches `pa/scripts/push-cadence.mjs` (state in `<PA_HOME>/push-cadence-state.framework.release.json`), which first compares `git ls-remote origin main` with local HEAD and skips the night when they match, so quiet nights never spend a run. Divergent nights run the deterministic child `pa/scripts/push-flow-run.mjs`, and the LLM push skill wakes only when a gate comes back red. A failed night pages once, keyed `push-cadence-failed:framework:release`; a second consecutive night escalates the subject with the count.
 
-A failed night whose gate failure is owned by a live session may instead ask that session over the agent bus and retry the gate once; the `asked-deferred` outcome still pages, and the page names the asked session. The cadence state's schema v2 adds a `lastAsk` record of the most recent ask.
-
-Since the pdur wave (2026-11-23), the wrapper's nightly child is the deterministic runner `pa/scripts/push-flow-run.mjs` — no LLM on the happy path; the LLM wakes only for genuine gate-red judgment, in the push skill's resume mode. Every step is journaled (`<PA_HOME>/push-flow-journal/<runId>.json`, sha-pinned), so a killed or rebooted night resumes from the first incomplete step via the `push-flow-resume` maintenance job, which re-spawns the wrapper with `--resume <journalPath>`. Because detached spawns inherit the SYSTEM environment only, write the one-time env pin `<PA_HOME>/push-flow-env.json` from an interactive session (capture `PATH` + `APPDATA`) so the runner's child spawns are tool-complete.
+Every night is journaled at `<PA_HOME>/push-flow-journal/framework.release/<runId>.json`, and each step records its own sha. A killed or rebooted night resumes from the first incomplete step through the `push-flow-resume` maintenance job, which re-spawns the wrapper with `--resume <journalPath>`. Because detached spawns inherit the SYSTEM environment only, write the one-time env pin `<PA_HOME>/push-flow-env.json` from an interactive session (capture `PATH` + `APPDATA`) so the runner's child spawns are tool-complete. [`release-flow.md`](release-flow.md) is the single description of the flow itself: the branches, the records, the nightly steps, the jobs and the supervision around them.
 
 ---
 
@@ -104,34 +102,21 @@ Since the pdur wave (2026-11-23), the wrapper's nightly child is the determinist
 
 Two `.git` directories in the same working tree. Substrate files tracked by BOTH (so you can push fixes back upstream). Personal additions tracked only by the private repo.
 
-> **⚠️ REAL RISK, READ BEFORE YOU BUILD THIS**: the maintainer's own deployment used
-> exactly this pattern — two `git --git-dir=X --work-tree=.` repos pointed at the same
-> physical files — from initial release until 2026-08-06, and it caused **two separate
-> data-loss incidents** (2026-07-21, 2026-08-05): a branch checkout on one repo silently
-> reverted or deleted files the other repo needed, because git has no concept of "this
-> path is also tracked by a different repo I don't know about." The second incident
-> destroyed dozens of files, recovered only because the other repo's `HEAD` still had
-> them. The maintainer migrated OFF this exact topology after that — the internal
-> incident record (2026-08-05) carries the full account and the structural fix (a
-> genuinely separate, independently-cloned directory instead of a second git-dir on
-> the same files). **If you build Pattern B as described below, you
-> are adopting the retired, incident-prone version of this pattern** — the instructions
-> are kept here because some contributors may still want the interleaved-whitelist
-> workflow it enables, but the same safety discipline applies: never run a checkout/reset
-> on EITHER side without first confirming the OTHER side's working tree is completely
-> clean (`git status --porcelain` empty), and never leave either repo checked out on a
-> branch other than its intended default between operations. If you don't need
-> substrate files interleaved with personal files in the same directory tree, prefer
-> keeping your private companion at its own separate, independently-cloned directory
-> (sync files between them explicitly, e.g. via `git archive | tar -x` the way
-> `pa public-sync` does) — it cannot suffer this failure mode at all, structurally,
-> because a checkout in one directory can never reach files in another.
+> **⚠️ REAL RISK, READ BEFORE YOU BUILD THIS**: the maintainer's own deployment ran exactly this pattern for years. Two `git --git-dir=X --work-tree=.` repositories pointed at the same physical files. It caused two separate data-loss incidents, on 2026-07-21 and 2026-08-05.
+
+> A branch checkout on one repository silently reverted or deleted files the other one needed. Git has no concept of a path being tracked by a second repository. The second incident destroyed dozens of files, and they came back only because the other repository's `HEAD` still held them.
+
+> The maintainer moved off this topology after that. The internal incident record of 2026-08-05 carries the full account and the structural fix: a separate, independently-cloned directory instead of a second git-dir on the same files.
+
+> **If you build Pattern B as described below, you adopt the retired, incident-prone version of this pattern.** The instructions stay because some contributors still want the interleaved-whitelist workflow it enables. The safety discipline applies either way: never run a checkout or reset on one side before confirming the other side's working tree is clean (`git status --porcelain` empty). Never leave either repository on a branch other than its intended default between operations.
+
+> If you do not need substrate files interleaved with personal files, keep your private companion in its own separate directory. Sync the two explicitly, for example with `git archive | tar -x`. A checkout in one directory can never reach files in another, so that layout cannot suffer this failure mode at all.
 
 ### Step-by-step
 
-1. **Clone pa-framework as your `.git/`** (your working tree's primary remote = public substrate):
+1. **Clone the framework as your `.git/`** (your working tree's primary remote = public substrate):
    ```powershell
-   git clone https://github.com/coderexpert123/pa-framework.git
+   git clone https://github.com/<owner>/personal-agent-os.git pa-framework
    cd pa-framework
    ```
 
@@ -222,10 +207,7 @@ For the full file-placement decision tree, see [`CONVENTIONS.md`](CONVENTIONS.md
 | Framework docs (you author for community) | `docs/` — substrate, shared |
 | Personal plans / brain / backlog | `plans/`, `CLAUDE.md`, `MEMORY.md`, `BACKLOG.md` — private only |
 
-If you use the Telegram/mobile Google auth flow, deploy
-`projects/google-oauth-redirect/` to any static HTTPS host and keep the actual
-OAuth client JSON, token file, pending-auth state, and resume hook under
-`~/.pa/` rather than inside either repo.
+If you use the Telegram/mobile Google auth flow, deploy `projects/google-oauth-redirect/` to any static HTTPS host. Keep the OAuth client JSON, the token file, the pending-auth state and the resume hook under `~/.pa/`, never inside either repository.
 
 ---
 
@@ -272,7 +254,7 @@ Need CI / GitHub Actions on the substrate?
     `.git` to test against)
 ```
 
-**Most users**: Pattern A, Option A1 (after pa-framework flips to public) or Option A2 (right now while it's private).
+**Most users**: Pattern A, Option A1 (fork the public repository) or Option A2 (import it into a fresh private repository).
 
 **Power users / substrate contributors**: Pattern B.
 

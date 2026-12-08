@@ -7,9 +7,10 @@ on:
   # on `master`, which is why this trigger silently never ran there at all
   # despite Actions being enabled and the workflow file present).
   push:
-    branches: [main]
+    branches: [merge, main]
   pull_request:
-    branches: [main]
+    branches: [merge]
+    types: [opened, synchronize, reopened, edited]
 
 jobs:
   # Computes which parts of the tree changed so the heavy jobs below can

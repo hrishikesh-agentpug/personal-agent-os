@@ -722,11 +722,29 @@ def served_model(task_id: str, model: str) -> None:
     emit({"task_id": task_id, "kind": "served-model", "updated": updated})
 
 
+def heartbeat(task_id: str) -> None:
+    """Stamp tasks.last_heartbeat_at on a live task and nothing else: no event,
+    no updated_at bump, no state change. Silent no-op on a pre-v30 ledger and
+    on an unknown or terminal task."""
+    conn = open_ledger()
+    try:
+        columns = [col[1] for col in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "last_heartbeat_at" not in columns:
+            return
+        marks = ", ".join("?" for _ in TERMINAL_TASK_STATES)
+        with conn:
+            conn.execute(
+                f"UPDATE tasks SET last_heartbeat_at = ? WHERE task_id = ? AND state NOT IN ({marks})",
+                (now_iso(), task_id, *TERMINAL_TASK_STATES))
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Emit voice-inbox task telemetry")
-    parser.add_argument("command", nargs="?", choices=["start", "progress", "served-model"],
-                        help="shorthand for the two progress forms (served-model stamps the run's reported model)")
+    parser.add_argument("command", nargs="?", choices=["start", "progress", "served-model", "heartbeat"],
+                        help="shorthand for the two progress forms (served-model stamps the run's reported model; heartbeat stamps liveness only)")
     parser.add_argument("--task", help="task id (vi-...)")
     parser.add_argument("--event", choices=TELEMETRY_EVENT_KINDS,
                         help="explicit event kind (alternative to the command form)")
@@ -763,6 +781,9 @@ def main(argv: list[str] | None = None) -> None:
     if not args.task:
         parser.error("--task is required")
     _member_tenant_guard.guard_task(args.task)
+    if args.command == "heartbeat":
+        heartbeat(args.task)
+        return
     # D13: the presence of --sub-worker-run (any value) makes this a sub-worker
     # call — a background run's progress step, never a hop's.
     sub_call = args.sub_worker_run is not None
@@ -834,13 +855,26 @@ def main(argv: list[str] | None = None) -> None:
             "router-resume", "router-fresh", "floor-resume",
             "floor-fresh", "premise-failed") else "")
     # PA_ROUTING_OPERATOR_SELECT (schema v24, operator model select
-    # 2026-11-13): whether the serving turn HONORED the conversation's
-    # operator pick — 'operator' (answered as asked) | 'overridden'
-    # (something else answered); anything outside the closed two-word
-    # vocabulary stamps NULL (the router_resume pattern).
+    # 2026-11-13; 'unavailable' added by prompt-model-steering 2026-12-06):
+    # whether the serving turn HONORED the conversation's operator pick —
+    # 'operator' (answered as asked) | 'overridden' (something else answered)
+    # | 'unavailable' (a parseable pick existed but did not resolve — ban,
+    # bench, prefs-disabled, catalog-less model); anything outside the closed
+    # three-word vocabulary stamps NULL (the router_resume pattern).
     router_operator_select = (os.environ.get("PA_ROUTING_OPERATOR_SELECT") or "").strip()
     router_operator_select = (
-        router_operator_select if router_operator_select in ("operator", "overridden") else "")
+        router_operator_select
+        if router_operator_select in ("operator", "overridden", "unavailable")
+        else "")
+    # PA_ROUTING_MODEL_SOURCE (schema v31, prompt-model-steering 2026-12-06):
+    # why a BARE pick's model serves — 'prefs-row' (an explicit non-false
+    # prefs row exists for the resolved id) | 'worker-default' (the worker's
+    # own default filled it). Rides ONLY bare picks — a pick that names a
+    # model is its own source — and anything outside the closed two-word
+    # vocabulary stamps NULL (the same fail-open pattern).
+    router_model_source = (os.environ.get("PA_ROUTING_MODEL_SOURCE") or "").strip()
+    router_model_source = (
+        router_model_source if router_model_source in ("prefs-row", "worker-default") else "")
     hop_from = (os.environ.get("PA_ROUTING_HOP_FROM") or "").strip()
     hop_reason = (os.environ.get("PA_ROUTING_HOP_REASON") or "").strip()
     hop_reason = hop_reason if hop_reason in HOP_REASON_STEPS else ""
@@ -1003,6 +1037,7 @@ def main(argv: list[str] | None = None) -> None:
             has_confidence_col = "router_confidence" in task_columns
             has_resume_col = "router_resume" in task_columns
             has_operator_select_col = "router_operator_select" in task_columns
+            has_model_source_col = "router_model_source" in task_columns
             if kind in ("task.progress", "task.failed") and resource:
                 confidence_sql = " router_confidence = ?," if has_confidence_col else ""
                 confidence_params = (
@@ -1014,6 +1049,12 @@ def main(argv: list[str] | None = None) -> None:
                 operator_select_sql = " router_operator_select = ?," if has_operator_select_col else ""
                 operator_select_params = (
                     (router_operator_select or None,) if has_operator_select_col else ())
+                # Schema v31: the model-source word rides the SAME UPDATE
+                # (tolerant probe — the column may be absent pre-v31), the
+                # router_operator_select pattern.
+                model_source_sql = " router_model_source = ?," if has_model_source_col else ""
+                model_source_params = (
+                    (router_model_source or None,) if has_model_source_col else ())
                 # D9/D12: within one hop the row keeps a non-NULL model — a
                 # served model (task_telemetry.py served-model) must never be
                 # overwritten by the same hop's pin-or-NULL env.
@@ -1024,7 +1065,7 @@ def main(argv: list[str] | None = None) -> None:
                     " worker_cli = ?, worker_model = ?, worker_effort = ?,"
                     " router_decision = ?, router_placement = ?, router_target = ?,"
                     " router_steer = ?, router_steer_by = ?, router_effort_proj = ?,"
-                    " router_failovers = ?," + confidence_sql + resume_sql + operator_select_sql +
+                    " router_failovers = ?," + confidence_sql + resume_sql + operator_select_sql + model_source_sql +
                     " updated_at = ? WHERE task_id = ?",
                     (resource, dispatch_id or None, cli or None,
                      stored_model_now if (same_hop and stored_model_now) else (model or None),
@@ -1036,8 +1077,14 @@ def main(argv: list[str] | None = None) -> None:
                      *confidence_params,
                      *resume_params,
                      *operator_select_params,
+                     *model_source_params,
                      ts, args.task),
                 )
+
+            if kind == "task.progress" and "last_heartbeat_at" in task_columns:
+                # Progress is proof of life too (same write transaction).
+                conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE task_id = ?",
+                             (ts, args.task))
 
             if ref_id is None:
                 ref_id = write_event(conn, task, kind, payload, args.summary, ts)

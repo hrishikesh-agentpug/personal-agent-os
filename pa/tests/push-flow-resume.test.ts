@@ -77,6 +77,7 @@ interface Harness {
   home: string;
   repoRoot: string;
   journalDir: string;
+  pairDir: string;
   fake: SpawnFake;
   run(overrides?: Partial<PushFlowResumeDeps>): Promise<Record<string, unknown>>;
 }
@@ -88,10 +89,12 @@ async function makeHarness(
   const home = await mkdtemp(join(tmpdir(), 'pf-resume-'));
   const repoRoot = join(home, 'repo');
   const journalDir = join(home, 'push-flow-journal');
-  mkdirSync(journalDir, { recursive: true });
+  // The pair dir decides the --repo/--flow of the resume (spec 2.9).
+  const pairDir = join(journalDir, 'framework.release');
+  mkdirSync(pairDir, { recursive: true });
   mkdirSync(repoRoot, { recursive: true });
   for (const [name, doc] of Object.entries(journals)) {
-    writeFileSync(join(journalDir, name), typeof doc === 'string' ? doc : JSON.stringify(doc), 'utf8');
+    writeFileSync(join(pairDir, name), typeof doc === 'string' ? doc : JSON.stringify(doc), 'utf8');
   }
   const fake = makeSpawnFake(fakeOpts?.failMode);
   const deps: PushFlowResumeDeps = {
@@ -104,6 +107,7 @@ async function makeHarness(
     home,
     repoRoot,
     journalDir,
+    pairDir,
     fake,
     run(overrides: Partial<PushFlowResumeDeps> = {}) {
       return runPushFlowResume(
@@ -125,18 +129,24 @@ describe('push-flow-resume job (pdur WP-C, spec §4.7)', () => {
     assert.equal(c.file, process.execPath, 'spawns node itself');
     assert.deepEqual(c.args, [
       join(h.repoRoot, 'pa', 'scripts', 'push-cadence.mjs'),
+      '--repo',
+      'framework',
+      '--flow',
+      'release',
       '--resume',
-      join(h.journalDir, 'pf-20261123-223001-a1b2.json'),
-    ]);
+      join(h.pairDir, 'pf-20261123-223001-a1b2.json'),
+      '--repo-root',
+      h.repoRoot,
+    ], 'spec 2.9: the pair names the repo/flow, --repo-root the work tree');
     const opts = (c.opts ?? {}) as Record<string, unknown>;
     assert.equal(opts.detached, true, 'detached');
     assert.equal(opts.windowsHide, true, 'windowsHide');
     assert.deepEqual(opts.stdio, 'ignore', 'stdio ignore');
     const env = (opts.env ?? {}) as Record<string, string | undefined>;
-    assert.equal(env.PA_PUSH_CADENCE_STATE, join(h.home, 'push-cadence-state.json'),
-      'state pinned into the detached child (spec §4.7)');
-    assert.equal(env.PA_PUSH_CADENCE_LOG, join(h.home, 'push-cadence-last-run.log'),
-      'log pinned into the detached child (spec §4.7)');
+    // The wrapper derives the PAIR state/log names from --repo/--flow; pinning
+    // the old flat names through these env seams would read the pre-2.8 files.
+    assert.equal(env.PA_PUSH_CADENCE_STATE, undefined, 'the pair state path is derived, never pinned flat');
+    assert.equal(env.PA_PUSH_CADENCE_LOG, undefined, 'the pair log path is derived, never pinned flat');
     // Verifier pass 1: `env` replaces the child's environment — the loop's own
     // env (PA_HOME of a non-default install, tool PATH) must be inherited.
     assert.equal(env.PATH ?? env.Path, process.env.PATH ?? process.env.Path,
@@ -238,8 +248,8 @@ describe('push-flow-resume job (pdur WP-C, spec §4.7)', () => {
     const h = await makeHarness({});
     // the runner tees gate/judge logs INTO the journal dir (spec §4.4) — a .log
     // sibling must never be parsed as a journal
-    writeFileSync(join(h.journalDir, 'pf-20261123-223001-a1b2-gate.log'), 'GATE_EXIT=0\n', 'utf8');
-    writeFileSync(join(h.journalDir, 'pf-20261123-223001-a1b2.json.tmp'), 'partial', 'utf8');
+    writeFileSync(join(h.pairDir, 'pf-20261123-223001-a1b2-gate.log'), 'GATE_EXIT=0\n', 'utf8');
+    writeFileSync(join(h.pairDir, 'pf-20261123-223001-a1b2.json.tmp'), 'partial', 'utf8');
     const r = await h.run();
     assert.equal(h.fake.calls.length, 0);
     assert.equal(r.touched, 0);

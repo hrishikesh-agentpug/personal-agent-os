@@ -364,6 +364,12 @@ function loadSigninApp(): SigninApp {
     // called like wireAnswerAnnotations (wiring, not render output); the
     // faithful empty answer is a no-op.
     'wireFeedbackGestures',
+    // Turn timing (2026-12-06): renderTurnContent consults the timing readout
+    // at the answer seam. The fixtures carry no parsable stamps, so null is
+    // the faithful empty answer for both (the turn under test stays the
+    // input_requests loop).
+    'turnTiming',
+    'turnTimingLineNode',
     parts.join('\n') +
       '\n; return { renderWidgetCard, renderTurnContent };'
   );
@@ -415,6 +421,8 @@ function loadSigninApp(): SigninApp {
     (_task: unknown, _conv: unknown, _variant: string) => makeEl('button'), // messageFeedbackButton
     (_size: number, _tone: string) => makeEl('svg'),  // flagIcon — LIVE stub: the sliced messageFeedbackButton calls this
     () => {},               // wireFeedbackGestures (long-press wiring — no-op)
+    () => null,             // turnTiming (fixtures have no parsable stamps)
+    () => null,             // turnTimingLineNode -> no timing line
   ) as {
     renderWidgetCard: (taskId: string, req: unknown) => MockEl;
     renderTurnContent: (task: unknown, conv: unknown, newestAnswered: unknown, opts: unknown) => MockEl[];

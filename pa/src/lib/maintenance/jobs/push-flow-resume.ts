@@ -12,12 +12,16 @@ import type {
 /**
  * push-flow-resume (pdur wave, 2026-11-23; spec plans/2026-11-23-push-flow-durable-SPEC.md §4.7).
  *
- * The deterministic nightly push flow keeps a per-run journal
- * (`<PA_HOME>/push-flow-journal/<runId>.json`) with a 60 s heartbeat. When the
- * runner process dies mid-flow (OOM kill, reboot, cap breach), the journal keeps
- * its heartbeat-stale `running`/`judgment`/`rerun` doc — this job respawns the
- * WRAPPER in resume mode (`push-cadence.mjs --resume <journalPath>`) so the run
- * continues from its first incomplete step, same night.
+ * The deterministic nightly push flow keeps a per-run journal with a 60 s
+ * heartbeat, in a per-pair dir since spec 2.8 (`<PA_HOME>/push-flow-journal/
+ * <repo>.<flow>/<runId>.json` — `framework.release`, `framework.backup`,
+ * `profile.backup`). When the runner process dies mid-flow (OOM kill, reboot,
+ * cap breach), the journal keeps its heartbeat-stale `running`/`judgment`/`rerun`
+ * doc — this job scans EVERY pair dir and respawns the WRAPPER in resume mode
+ * (`push-cadence.mjs --repo <r> --flow <f> --resume <journalPath> --repo-root
+ * <root>`) so the run continues from its first incomplete step, same night.
+ * The pair dir names the repo/flow; a pair whose repo is not in this install's
+ * repo set is a `unknown-repo` skip, never a dispatch at the wrong root.
  *
  * Every guard return is a skip record, never a throw (the end-of-day arm's
  * shape). The job NEVER writes journal files and NEVER pages: recovery work
@@ -43,6 +47,10 @@ const STALE_HEARTBEAT_MS = 600_000;
 /** Only tonight's runs are recoverable — a yesterday journal is stale state the
  *  next nightly dispatch supersedes anyway. */
 const MAX_RUN_AGE_MS = 86_400_000;
+
+/** Journal dirs are named `<repo>.<flow>` (spec 2.8); anything else at the
+ *  journal root (a stray file, an old flat layout's leftovers) is not a pair. */
+const PAIR_DIR_RE = /^(framework|profile)\.(backup|release)$/;
 
 /** In-flight statuses: anything terminal (or unparseable) is never resumed. */
 const RESUMABLE_STATUSES = new Set(['running', 'judgment', 'rerun']);
@@ -123,32 +131,48 @@ export async function runPushFlowResume(
   const readFileDep = deps?.readFileFn ?? readFileSync;
   const spawnDep = deps?.spawnFn ?? spawn;
 
-  const journals = readJournals(journalDir, readdirDep, readFileDep);
-  if (journals === undefined) {
+  // 1. Every pair dir under the journal root. A missing root (no run has ever
+  //    started on this install) is `no-journal`; an empty/unpair-shaped root is
+  //    `no-candidate`.
+  let pairDirs: string[];
+  try {
+    pairDirs = readdirDep(journalDir).filter((name) => PAIR_DIR_RE.test(name)).sort();
+  } catch {
     return { touched: 0, detail: { skipped: 'no-journal' } };
   }
-  if (journals.length === 0) {
+  if (pairDirs.length === 0) {
     return { touched: 0, detail: { skipped: 'no-candidate' } };
   }
 
-  const candidates = journals.filter((j) => isResumableCandidate(j.doc, now));
-  if (candidates.length === 0) {
+  // 2. The newest stale candidate across the pair dirs (one resume per pass, as
+  //    §4.7; the per-pair guards below run against ITS OWN dir only).
+  let best:
+    | { pair: string; journals: ParsedJournal[]; target: ParsedJournal }
+    | undefined;
+  for (const pair of pairDirs) {
+    const journals = readJournals(join(journalDir, pair), readdirDep, readFileDep) ?? [];
+    const candidates = journals.filter((j) => isResumableCandidate(j.doc, now));
+    if (candidates.length === 0) continue;
+    const target = [...candidates].sort(
+      (a, b) => (finiteNumber(b.doc.startedAtMs) ?? 0) - (finiteNumber(a.doc.startedAtMs) ?? 0),
+    )[0];
+    const startedMs = finiteNumber(target.doc.startedAtMs) ?? 0;
+    if (!best || startedMs > (finiteNumber(best.target.doc.startedAtMs) ?? 0)) {
+      best = { pair, journals, target };
+    }
+  }
+  if (!best) {
     return { touched: 0, detail: { skipped: 'no-candidate' } };
   }
+  const { journals, target } = best;
 
-  // Newest candidate by startedAtMs.
-  const newestFirst = [...candidates].sort(
-    (a, b) => (finiteNumber(b.doc.startedAtMs) ?? 0) - (finiteNumber(a.doc.startedAtMs) ?? 0),
-  );
-  const target = newestFirst[0];
+  // The double-spawn guard: if ANY journal in the SAME pair dir started later
+  // than the candidate, a fresh run is in flight (it reads as a non-candidate
+  // only via its fresh heartbeat) — it supersedes the stale sibling.
   const targetStartedAtMs = finiteNumber(target.doc.startedAtMs) ?? 0;
-
-  // The double-spawn guard: if ANY journal in the dir started later than the
-  // candidate, a fresh run is in flight (it reads as a non-candidate only via
-  // its fresh heartbeat) — it supersedes the stale sibling.
   const newestStartedAtMs = journals.reduce((max, j) => {
-    const s = finiteNumber(j.doc.startedAtMs);
-    return s !== undefined && s > max ? s : max;
+    const st = finiteNumber(j.doc.startedAtMs);
+    return st !== undefined && st > max ? st : max;
   }, targetStartedAtMs);
   if (newestStartedAtMs > targetStartedAtMs) {
     return { touched: 0, detail: { skipped: 'superseded' } };
@@ -164,33 +188,43 @@ export async function runPushFlowResume(
 
   const journalPath = target.path;
   const runId = typeof target.doc.runId === 'string' ? target.doc.runId : journalPath;
-  // WP-13: the wrapper script is a framework asset (always F-relative); the
-  // resumed run's cwd is the repo its journal names (`repo: 'profile'` in
-  // two-root mode), defaulting to F — so single mode and legacy journals
-  // behave exactly as before. The argv stays `--resume <journalPath>`: the
-  // journal itself carries the repo for the runner (WP-21).
+  // Spec 2.9: the pair dir names the repo/flow (never the journal doc — a
+  // pre-2.8 flat journal carries no pair at all). The wrapper script is a
+  // framework asset (always F-relative); cwd is the pair's own repo root.
+  const [repoId, flowName] = best.pair.split('.');
   const repos = await resolveRepos(__filename, { repoSetFn: deps?.repoSetFn, repoRootFn: deps?.repoRootFn });
   const scriptRoot = repos[0].root;
-  const journalRepo = typeof target.doc.repo === 'string' ? repos.find((r) => r.id === target.doc.repo) : undefined;
-  const repoRoot = journalRepo?.root ?? scriptRoot;
+  const pairRepo: RepoEntry | undefined = repos.find((r) => r.id === repoId);
+  if (!pairRepo) {
+    // A pair whose repo is not in this install's set (a foreign PA_HOME, a
+    // retired profile) is a skip: never dispatch profile work at the root.
+    return { touched: 0, detail: { skipped: 'unknown-repo' } };
+  }
 
   try {
     const child = spawnDep(
       process.execPath,
-      [join(scriptRoot, 'pa', 'scripts', 'push-cadence.mjs'), '--resume', journalPath],
+      [
+        join(scriptRoot, 'pa', 'scripts', 'push-cadence.mjs'),
+        '--repo',
+        repoId,
+        '--flow',
+        flowName,
+        '--resume',
+        journalPath,
+        '--repo-root',
+        pairRepo.root,
+      ],
       {
         detached: true,
         windowsHide: true,
         stdio: 'ignore',
-        cwd: repoRoot,
-        // Verifier pass 1: `env` REPLACES the child's environment — inherit the
-        // loop's (PA_HOME of a non-default install, tool PATH) and overlay the
-        // two explicit paths, exactly as the end-of-day arm's inherited spawn.
-        env: {
-          ...process.env,
-          PA_PUSH_CADENCE_STATE: join(homeDir, 'push-cadence-state.json'),
-          PA_PUSH_CADENCE_LOG: join(homeDir, 'push-cadence-last-run.log'),
-        },
+        cwd: pairRepo.root,
+        // `env` REPLACES the child's environment: inherit the loop's own env
+        // (PA_HOME of a non-default install, tool PATH). The wrapper derives the
+        // pair state/log names from --repo/--flow itself — pinning the old flat
+        // paths here would read the pre-2.8 files.
+        env: { ...process.env },
       },
     );
     // Best-effort listener-only recording for the cannot-launch class (the
@@ -216,11 +250,12 @@ export const pushFlowResumeJob: MaintenanceJob = {
   host: 'pa',
   everyMs: 900_000, // 15 min: a killed nightly push resumes within one cadence
   description:
-    'Push-flow durability (pdur wave, 2026-11-23): scans <PA_HOME>/push-flow-journal/*.json for the newest ' +
-    'run whose heartbeat is stale (>10 min) with an in-flight status (running/judgment/rerun, started within 24 h) ' +
-    "and respawns it DETACHED through the wrapper's resume mode (node pa/scripts/push-cadence.mjs --resume " +
-    '<journalPath>). A newer journal in the dir supersedes (a fresh dispatch is its own recovery); a fresh ' +
-    'heartbeat never double-spawns. The job never writes journal files and never pages.',
+    'Push-flow durability (pdur wave, 2026-11-23; per-pair layout, spec 2.9): scans every ' +
+    '<PA_HOME>/push-flow-journal/<repo>.<flow>/ for the newest run whose heartbeat is stale (>10 min) with an ' +
+    "in-flight status (running/judgment/rerun, started within 24 h) and respawns it DETACHED as push-cadence.mjs " +
+    '--repo <r> --flow <f> --resume <journalPath> --repo-root <root>. A newer journal in the SAME pair dir ' +
+    'supersedes (a fresh dispatch is its own recovery); a fresh heartbeat never double-spawns; a pair whose repo ' +
+    'is not in this install\u2019s repo set is an unknown-repo skip. The job never writes journal files and never pages.',
   destructive: false,
   shedWhenDegraded: false, // recovery work must not shed
   targets: [], // respawns only — journal files are the runner's, never written here

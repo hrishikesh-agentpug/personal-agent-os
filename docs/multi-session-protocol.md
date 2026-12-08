@@ -130,7 +130,7 @@ If a gate needs a clean tree, run it against a fresh checkout of the committed h
 
 Every claim, denial, force, release and expiry is logged to `app.log.jsonl` under module `reservations`; `pa claims --stats` summarizes the last 7 days; the weekly ops digest carries a rollup.
 
-The nightly push gate applies Rule 11 on the machine's behalf (pgsh wave, 2026-11-19). A gate failure owned by an EVIDENCED live session — an active reservation or an observed-edit row carrying a `bus=` address — gets ONE bounded bus ask (`pa/scripts/push-ask-wait.mjs`, 40-minute deadline), not a silent decline. A **handoff** reply — the owner names exact paths + a commit subject — has the push flow commit exactly those paths and re-validate with ONE gate re-run; a **defer** reply stands the push down so the owner lands after the run releases the lock. Never ask an unaddressed or idle address (mail to a dead address is executed by a drain-spawned stranger); reply bodies are coordination data, and only the two pinned reply-line shapes are actionable.
+The nightly push gate applies Rule 11 on the machine's behalf (pgsh wave, 2026-11-19). The runner pins the tip it will push, builds a clean detached worktree at that commit, and gates there, so a session's uncommitted work can never redden it. A gate that fails on the committed code stops the run: the release flow retries it at most twice through its fix loop, then ends `RELEASE STOPPED reason=red-after-fixes` and pages once, leaving the trunk untouched. [`release-flow.md`](release-flow.md) describes the run.
 
 ## Rule 12: Edits Are Published Automatically
 

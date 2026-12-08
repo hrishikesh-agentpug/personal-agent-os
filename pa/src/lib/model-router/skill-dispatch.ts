@@ -23,6 +23,9 @@ import { logger } from '../log.js';
 import { redactSecrets } from '../redact.js';
 import { deriveRoutingDecision } from '../routing-provenance.js';
 import type { RoutingDecisionWord } from '../routing-provenance.js';
+import { applyManualSelect, resolveManualSelect } from './manual-select.js';
+import type { ManualSelectEnvelope, ManualSelectResolved } from './manual-select.js';
+import { constraintSetsAt, resolveConstraintRules } from '../constraint-rules.js';
 import { resolveSkillClassificationText } from './classification-text.js';
 import type { DispatchBag } from './dispatch-hops.js';
 import { floorChain } from './floor.js';
@@ -45,6 +48,12 @@ export interface SkillDispatchInput {
   runArgs?: string;
   /** `pa run --worker <name>` — an explicit operator command. */
   commandWorker?: string;
+  /** Operator model-select seam (decision A4, 2026-12-07): the conversation's
+   *  `manual_select` envelope, supplied by a caller that dispatches a skill run
+   *  FROM a picked conversation. Absent (today's only caller state) or NOT
+   *  resolvable ⇒ byte-identical to a no-pick run everywhere below. An explicit
+   *  `commandWorker` still outranks it (S5). */
+  manualSelect?: ManualSelectEnvelope;
   config: Pick<PaConfig, 'workers' | 'model_router' | 'cost_tier'>;
   now?: Date;
   routeTurnFn?: typeof routeTurn;
@@ -61,6 +70,20 @@ export interface SkillDispatchDecision {
   /** Set iff decision is 'router' (chain + hops) or a rung-3 'floor' (hops: []). */
   bag?: DispatchBag;
   effortProj?: 'applied' | 'nearest' | 'recategorize';
+  /** Operator model-select carrier (the Ruling-1 shape): the RESOLVED pick,
+   *  present exactly on a bag path the pick was applied to (routeTurn's chain
+   *  or the rung-3 floor re-order). The executor's honor stamp reads this
+   *  carrier; an unresolvable pick stamps no word at all — the resolver's
+   *  fail-open silence is load-bearing. */
+  manualSelect?: ManualSelectResolved;
+  /** Pick existed but was not honored — UNAVAILABILITY, not override
+   *  (2026-12-07 item 1, the skill path): the pick RESOLVED, yet its worker
+   *  cannot serve this run right now (cooling per the cascade's own health
+   *  snapshot, or a constraint-rule ban). The caller's honor stamp must say
+   *  `unavailable` (carrier cleared, raw envelope supplied), never
+   *  `overridden`. Dispatch BEHAVIOR is unchanged — the pick still heads the
+   *  bag and the cascade skips it as it already does. */
+  manualSelectUnavailable?: true;
   /** S25 vocabulary. */
   reason: string;
 }
@@ -129,6 +152,43 @@ export async function decideSkillDispatch(input: SkillDispatchInput): Promise<Sk
     //    steers a router-decided run (the worker rides as the incumbent hint).
     const workers = input.config.workers ?? [];
     const workerNames = workers.map((w) => w.name);
+    // Operator model-select seam (decision A4, 2026-12-07): a skill run is a
+    // conversation deliverable, so the conversation's pick applies here exactly
+    // as decideLaneDispatch applies it to lane turns. Resolved ONCE, only when
+    // a raw pick exists (a no-pick run pays no reads and every row below stays
+    // byte-identical); the raw ENVELOPE rides the ask — routeTurn applies it to
+    // its own chain (SPEC §1.8 step 8b) — while the RESOLVED pick is the
+    // decision's carrier for the executor's honor stamp. A not-resolvable pick
+    // is byte-identical to a no-pick run on every path below (fail-open).
+    let sel: ManualSelectResolved | undefined;
+    if (input.manualSelect) {
+      try {
+        sel = resolveManualSelect(input.manualSelect, loadModelResolutionDeps(), {
+          workerNames,
+          effortProjection: mr.effort_projection,
+        });
+      } catch {
+        sel = undefined;
+      }
+    }
+    // Pick-unavailable consult (2026-12-07 item 1, the skill path): ONE
+    // check, only when a pick RESOLVED — cooling off the SAME health snapshot
+    // the rung-3 floor consults (the cascade's own availability authority),
+    // plus a constraint-rule ban. A resolved-but-unservable pick stamps
+    // `unavailable` at the caller, never `overridden`. Fail-open: a fault
+    // reads as available (today's behavior, byte-identical).
+    let selUnavailable = false;
+    if (sel) {
+      try {
+        const health = await (input.healthFn ?? __skillDispatchTestSeams.healthFn ?? defaultHealth)(workerNames);
+        const cooling = health.get(sel.cli)?.isCoolingDown === true;
+        const banned = constraintSetsAt(resolveConstraintRules(input.config), input.now ?? new Date())
+          .banned.has(sel.cli);
+        selUnavailable = cooling || banned;
+      } catch {
+        selUnavailable = false;
+      }
+    }
     const key = skillRouteKey(input.skillName);
     const classified = resolveSkillClassificationText({
       name: input.skillName,
@@ -157,6 +217,7 @@ export async function decideSkillDispatch(input: SkillDispatchInput): Promise<Sk
       now: input.now ?? new Date(),
       ...(ask ? { ask } : {}),
       ...(input.availability ? { availability: input.availability } : {}),
+      ...(input.manualSelect ? { manualSelect: input.manualSelect } : {}),
     });
 
     // 5. Routed: the router's chain + per-hop tunables.
@@ -167,6 +228,8 @@ export async function decideSkillDispatch(input: SkillDispatchInput): Promise<Sk
         decision: deriveRoutingDecision({ command: false, routed: true, applied: true }),
         bag: { candidateOrder: chainWorkers, hops: result.hops ?? chainWorkers.map((w) => ({ worker: w })) },
         ...(proj === 'applied' || proj === 'nearest' || proj === 'recategorize' ? { effortProj: proj } : {}),
+        ...(sel ? { manualSelect: sel } : {}),
+        ...(sel && selUnavailable ? { manualSelectUnavailable: true as const } : {}),
         reason: 'skills-live',
       };
     }
@@ -182,10 +245,31 @@ export async function decideSkillDispatch(input: SkillDispatchInput): Promise<Sk
     } catch {
       floorWorkers = [];
     }
+    // Operator pick re-apply on the floor bag (the decideLaneDispatch pattern,
+    // 2026-12-06 G1 fix): the pick re-orders LAST — after the floor — so the
+    // floor's rank can never displace an explicit operator pick. The floor path
+    // stays order-only (hops []); the resolved pick rides the carrier so an
+    // honored pick stamps (Ruling 1). An unresolvable pick (`sel` undefined)
+    // skips this entirely — byte-identical to a no-pick run.
+    let floorSel = sel;
+    if (sel && floorWorkers.length > 0) {
+      try {
+        const applied = applyManualSelect(floorWorkers, [], input.manualSelect, loadModelResolutionDeps(), {
+          workerNames,
+          effortProjection: mr.effort_projection,
+        });
+        floorWorkers = applied.order;
+        floorSel = applied.resolved ?? sel;
+      } catch {
+        floorSel = sel;
+      }
+    }
     if (floorWorkers.length > 0) {
       return {
         decision: deriveRoutingDecision({ command: false, routed: false, applied: false }),
         bag: { candidateOrder: floorWorkers, hops: [] },
+        ...(floorSel ? { manualSelect: floorSel } : {}),
+        ...(floorSel && selUnavailable ? { manualSelectUnavailable: true as const } : {}),
         reason: `rung3:${result.reason}`,
       };
     }

@@ -34,6 +34,7 @@ import { sloReportCommand } from '../src/commands/slo.js';
 import { rulesCommand } from '../src/commands/rules.js';
 import { fixCommand } from '../src/commands/fix.js';
 import { gitGuardCommand } from '../src/commands/git-guard.js';
+import { flowCommand } from '../src/commands/flow.js';
 import { statusCommand } from '../src/commands/status.js';
 import { watchCommand } from '../src/commands/watch.js';
 import { topicTaskCommand, topicNoteCommand, topicEventsCommand } from '../src/commands/topic.js';
@@ -180,6 +181,7 @@ Usage:
   pa profile <list|create|adopt|sync-allowlist|export-allowlist>  Manage machine profiles (per-home installs)
   pa svc status [name] | pa svc start|stop|restart <name>
                               Service verbs for the control plane (services: voice-inbox, relay, catchup)
+  pa flow config --json       Print the resolved git_workflow ref map and flow block as one JSON object
   pa git-guard [<dir>] [--session <label>] [--path <p> ... | -- <path>...]
                              Check whether skills may run git on your behalf; also refuses when a commit
                              target (staged index, or named paths) sits under a foreign ACTIVE claim (exit 0 = yes, 1 = no)
@@ -464,6 +466,10 @@ async function main(): Promise<void> {
 
       case 'fix':
         await fixCommand(args.slice(1));
+        break;
+
+      case 'flow':
+        process.exitCode = await flowCommand(args.slice(1));
         break;
 
       case 'git-guard':

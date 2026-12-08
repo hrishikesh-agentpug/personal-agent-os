@@ -130,6 +130,38 @@ describe('model-prefs — only a literal false disables', () => {
   });
 });
 
+// Block-list amendment (2026-12-06 prompt-model-steering SPEC §2.6): the
+// three semantics pinned exactly — literal-false disables (MP6-MP9 above),
+// absent enables, and the alias inheritance: an alias has no row of its own,
+// so it is off ONLY when ALL its targets are explicitly off.
+describe('model-prefs — block-list alias inheritance (§2.6, isModelEnabled aliasTargets)', () => {
+  const TARGETS = { fable: ['claude-fable-5-2', 'claude-fable-5-1'] };
+
+  it('MP-AL1: absent rows enable the alias and every target (fail-open)', () => {
+    assert.equal(isModelEnabled('claude', 'fable', undefined, TARGETS), true);
+    assert.equal(isModelEnabled('claude', 'claude-fable-5-2', undefined, TARGETS), true);
+  });
+
+  it('MP-AL2: ALL targets explicitly false disable the alias — fail-closed', async () => {
+    await writePrefs({ model: { 'claude/claude-fable-5-2': false, 'claude/claude-fable-5-1': false } });
+    const prefs = loadModelPrefs();
+    assert.equal(isModelEnabled('claude', 'fable', prefs, TARGETS), false);
+    assert.equal(isModelEnabled('claude', 'claude-fable-5-2', prefs, TARGETS), false);
+  });
+
+  it('MP-AL3: ONE enabled target keeps the alias on', async () => {
+    await writePrefs({ model: { 'claude/claude-fable-5-2': false, 'claude/claude-fable-5-1': true } });
+    assert.equal(isModelEnabled('claude', 'fable', loadModelPrefs(), TARGETS), true);
+  });
+
+  it('MP-AL4: an alias with NO targets map obeys its own row alone', async () => {
+    await writePrefs({ model: { 'claude/fable': false } });
+    assert.equal(isModelEnabled('claude', 'fable', loadModelPrefs(), TARGETS), false);
+    assert.equal(isModelEnabled('claude', 'ghost', loadModelPrefs(), undefined), true,
+      'no map and no row = absent enables');
+  });
+});
+
 describe('model-prefs — failover chain entry (contract 1)', () => {
   it('MP10: a disabled CLI is absent from the chain; order of the rest is preserved', async () => {
     await writePrefs({ cli: { claude: false } });

@@ -214,11 +214,13 @@ describe('PWA_WORKER_RULES_MEMBER command set', () => {
   });
 
   it('names no PA_META action a member lane refuses, and teaches no screenshot step', () => {
-    for (const banned of ['watch_job', 'kb_note', 'run_skill', '--screenshot', 'screenshot it']) {
+    for (const banned of ['watch_job', 'run_skill', '--screenshot', 'screenshot it']) {
       assert.ok(!PWA_WORKER_RULES_MEMBER.includes(banned), `member rules must not mention ${banned}`);
     }
     const meta = PWA_WORKER_RULES_MEMBER.split('\n').find((l) => l.startsWith('- Machine actions ride the PA_META envelope:'));
-    assert.ok(meta && meta.includes('accepts only the question action'), 'member PA_META bullet must name question as the only action');
+    assert.ok(meta && meta.includes('accepts only the question and kb_note actions'), 'member PA_META bullet must name exactly the two accepted actions');
+    assert.ok(meta.includes('{"type":"kb_note","domain":"...","note":"..."}'), 'member PA_META bullet must give the kb_note shape');
+    assert.ok(meta.includes('saved to this account\u2019s own notes, never another account\u2019s'), 'member PA_META bullet must say where the note lands');
     // The blocker escalation is a browser step and its script REQUIRES
     // --screenshot: members have no browser, so the bullet is gone entirely.
     assert.ok(!PWA_WORKER_RULES_MEMBER.includes('task_blocker_ask.py'), 'member rules must not teach the browser blocker escalation');

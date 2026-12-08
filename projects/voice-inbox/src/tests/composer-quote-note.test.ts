@@ -115,6 +115,7 @@ function makeSandbox(notesResponse?: any): Sandbox {
     const followupBusy = () => false;
     const conversationLines = (c) => ({ title: 'Conversation ' + c.conversation_id });
     const composerModelChip = () => h('button', { class: 'composer-model-chip' }, 'Auto');
+    const composerPromptChip = () => null;
     const composerSteerChip = () => h('button', {}, 'Auto');
     const openIntentMenu = () => {};
     const recordingStopLabels = () => ({ stop: 'Stop' });

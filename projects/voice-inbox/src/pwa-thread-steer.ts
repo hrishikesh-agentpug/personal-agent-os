@@ -106,10 +106,11 @@ export interface PwaThreadSteerDeps {
 /** The verified-durable worker set for the steer-resume arm (2026-10-08
  *  steer-resume spec §WPC): a captured session of these CLIs is assumed
  *  mid-flight-durable (operator decision — no runtime feature-detect; WP-E's
- *  DURABILITY.md owns the evidence). kilo/opencode can never qualify:
- *  `captureLaneSession` never captures them and `sessionFileExists` has no
- *  branch — do NOT add them. The escape hatch if a CLI is disproven: remove
- *  it from this literal. */
+ *  DURABILITY.md owns the evidence). kilo/opencode sessions (including a
+ *  renamed `stream_dialect: kilo` worker's) ARE captured and store-checked by
+ *  pa's session-resume, but their mid-flight durability is not verified, so
+ *  they are not in this set - do NOT add them without that evidence. The
+ *  escape hatch if a CLI is disproven: remove it from this literal. */
 const STEER_RESUME_DURABLE_WORKERS: ReadonlySet<string> = new Set(['claude', 'zclaude', 'codex', 'agy']);
 
 export type SteerResumeDecision = 'stop-and-resume' | 'cancel-today' | 'queue-downgrade';

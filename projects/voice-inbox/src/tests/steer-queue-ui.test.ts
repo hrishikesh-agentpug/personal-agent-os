@@ -484,6 +484,11 @@ describe('WP-B19 - conversation steer/queue screens (phase B spec §5)', () => {
       // stays harmlessly). Harness rule 2 lists every free identifier the
       // slice touches.
       'ORCHESTRATION_TURN_LABEL',
+      // Turn timing (2026-12-06): renderTurnContent consults the timing
+      // readout at the answer seam. Not what UQ12 pins, so a null readout is
+      // the faithful stub here (the cancelled fixture has no parsable stamps
+      // anyway — the real helpers would also yield no line).
+      'turnTiming', 'turnTimingLineNode',
     ];
     const values: unknown[] = [
       makeH(),
@@ -528,6 +533,8 @@ describe('WP-B19 - conversation steer/queue screens (phase B spec §5)', () => {
       () => {},                               // wireAnswerAnnotations (no answer parts)
       () => {},                               // applyAnswerMarks (no answer parts)
       'Working in the background',            // ORCHESTRATION_TURN_LABEL (no orchestration fixture)
+      () => null,                             // turnTiming (no parsable stamps in this fixture)
+      () => null,                             // turnTimingLineNode -> no timing line
     ];
     assert.equal(names.length, values.length, 'factory names and values must pair');
     const api = new Function(...names, parts.join('\n') + '\n; return { renderTurnContent };')(
@@ -955,7 +962,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
 
   // ---------------------------------------------------------------- S3-6
   it('S3-6: waitingActions — one compact line: Delayed (stale, no blocker) / Queued (blocker live) / Starting soon (fresh, no blocker)', () => {
-    const { waitingActions } = helpers(['workingOnText', 'waitingActions']);
+    const { waitingActions } = helpers(['workingOnText', 'bulkRedirectCount', 'waitingActions']);
     const act = waitingActions as (t: unknown, c: unknown) => FakeEl;
     const waitingTask = (ageMs: number) => ({
       task_id: 'W', state: 'routed', request_text: 'the queued one',
@@ -968,7 +975,19 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
     assert.equal(pillOf(delayed), 'Delayed');
     assert.equal(textOf(withClass(delayed, 'waiting-label')[0]), 'It hasn\u2019t started.', 'the delayed hint is one short sentence');
     assert.equal(withClass(delayed, 'waiting-acts').length, 1, 'the delayed card keeps the two actions');
-    assert.ok(textOf(delayed).includes('Redirect now'), 'the start action names that it interrupts the running work');
+    assert.ok(textOf(delayed).includes('Redirect now'), 'with nothing above, the N=0 label keeps the single-prompt verb');
+    assert.ok(!textOf(delayed).includes('Answer together now'), 'no together-answer claim with an empty queue above');
+    // …and with messages waiting above, it names the together-answer.
+    const queuedAbove = act(waitingTask(20 * MIN), {
+      state: 'done',
+      tasks: [
+        { task_id: 'W0', state: 'routed', events: [prog({ steer_outcome: 'queued' })] },
+        waitingTask(20 * MIN),
+        { task_id: 'D', state: 'done' },
+      ],
+    });
+    assert.ok(textOf(queuedAbove).includes('Answer together now'), 'N>=1 names the together-answer');
+    assert.ok(!textOf(queuedAbove).includes('Start now'), 'never the ambiguous "Start now"');
     assert.ok(!textOf(delayed).includes('Start now'), 'never the ambiguous "Start now"');
     assert.ok(textOf(delayed).includes('Cancel'));
     // Busy (stale or fresh) → Queued: pill only, and the running task's title is NOT repeated.
@@ -983,7 +1002,7 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
       assert.equal(withClass(busy, 'waiting-label').length, 0, 'no sentence beside a Queued pill');
       assert.ok(!textOf(busy).includes('fix the login gate'), 'the running task title is not repeated');
       assert.ok(!textOf(busy).includes('behind'), 'no "behind:" label');
-      assert.equal(withClass(busy, 'waiting-acts').length, 1, 'Redirect now / Cancel stay one tap away');
+      assert.equal(withClass(busy, 'waiting-acts').length, 1, 'the two actions stay one tap away');
     }
     // Fresh + no blocker → Starting soon, pill only.
     const fresh = act(waitingTask(2 * MIN), { state: 'done', tasks: [waitingTask(2 * MIN)] });

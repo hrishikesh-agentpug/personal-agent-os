@@ -222,6 +222,65 @@ describe('inbox idle-restart stands down while @build is reserved', () => {
   });
 });
 
+// The AI-429 watchdog-pause marker (2026-12-07 cross-OS fix): vi builds
+// create <PA_HOME>/voice-inbox/watchdog-pause before compiling; the job must
+// read a FRESH marker (mtime within 30 min) as busy on every OS, not only
+// where the .vbs launcher reads it.
+describe('inbox idle-restart honours the watchdog-pause marker', () => {
+  let home: string;
+  let previousHome: string | undefined;
+
+  beforeEach(async () => {
+    resetInboxIdleRestartStateForTest();
+    previousHome = process.env.PA_HOME;
+    home = await mkdtemp(join(tmpdir(), 'pa-idle-restart-'));
+    process.env.PA_HOME = home;
+  });
+
+  afterEach(async () => {
+    if (previousHome === undefined) delete process.env.PA_HOME;
+    else process.env.PA_HOME = previousHome;
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  /** Restarts over two idle ticks with a marker of the given age on disk
+   *  (the REAL statSync path — the file, not a dep seam). */
+  async function restartsWithMarker(markerAgeMs: number): Promise<number> {
+    const marker = join(home, 'voice-inbox', 'watchdog-pause');
+    await mkdir(dirname(marker), { recursive: true });
+    await writeFile(marker, String(NOW0), 'utf8');
+    const at = new Date(NOW0 - markerAgeMs);
+    await utimes(marker, at, at);
+    let restarts = 0;
+    setInboxIdleRestartDepsForTest(baseDeps({
+      restart: async () => { restarts += 1; return 0; },
+    }));
+    await tick(NOW0);
+    await tick(NOW0 + MINUTE);
+    return restarts;
+  }
+
+  it('a fresh marker (mtime now) blocks the restart', async () => {
+    assert.equal(await restartsWithMarker(0), 0, 'a build-heavy wave must not restart the server per rebuild');
+  });
+
+  it('a 29-min-old marker still blocks (mtime self-expiry horizon)', async () => {
+    assert.equal(await restartsWithMarker(29 * MINUTE), 0);
+  });
+
+  it('an expired marker (31 min) does not block', async () => {
+    assert.equal(await restartsWithMarker(31 * MINUTE), 1, 'the marker must self-expire, not wedge the restart forever');
+  });
+
+  it('a missing marker does not block', async () => {
+    let restarts = 0;
+    setInboxIdleRestartDepsForTest(baseDeps({ restart: async () => { restarts += 1; return 0; } }));
+    await tick(NOW0);
+    await tick(NOW0 + MINUTE);
+    assert.equal(restarts, 1);
+  });
+});
+
 /** Register a live conversation dispatch in the REAL worker-pid registry. */
 async function registerConversation(skill: string): Promise<void> {
   await addWorkerPid({

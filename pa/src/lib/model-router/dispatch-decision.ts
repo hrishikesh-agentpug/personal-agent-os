@@ -30,6 +30,8 @@ import type { DispatchHop } from './dispatch-hops.js';
 import { readLiveAsyncWork } from '../observations.js';
 import { floorHops, recordFloorMetering, resolveFloorChain } from './ladder.js';
 import { voiceConversationKeyForTasks } from './context-reader.js';
+import { constraintSetsAt, resolveConstraintRules } from '../constraint-rules.js';
+import { isWorkerCoolingDown } from '../../rate-limits.js';
 import { applyManualSelect, parseManualSelect, resolveManualSelect } from './manual-select.js';
 import type { ManualSelectEnvelope, ManualSelectResolved } from './manual-select.js';
 import { loadModelResolutionDeps } from './model-resolution.js';
@@ -61,13 +63,29 @@ export interface LaneDispatchInput {
   readContext?: RouteTurnInput['readContext'];
   readRequests?: (ids: readonly string[]) => Map<string, VoiceInboxTaskRequest>;
   /** Operator model select (2026-11-13 wave, SPEC §1.9): raw JSON-TEXT pick
-   *  per task id (tasks.manual_select; the lane executor supplies it). A
-   *  FIRST parseable envelope in taskIds order governs the whole folded
-   *  group; NULL/absent = Auto. */
+   *  per task id (tasks.manual_select; the lane executor supplies it). The
+   *  NEWEST task's parseable envelope governs the folded group — by
+   *  `taskCreatedAt`'s ledger clock when present, else by position; NULL =
+   *  Auto. */
   manualSelects?: Readonly<Record<string, string | null>>;
+  /** Ledger `created_at` per task id (ISO string or epoch ms) — the clock
+   *  that answers "which pick is newest?" in a mixed fold (verifier F1,
+   *  2026-12-06: list order is NOT canonical — steer folds file ids
+   *  newest-first, joins oldest-first — so position never decides when the
+   *  clock is available). Absent/missing ids = fail-open to the position
+   *  heuristic. */
+  taskCreatedAt?: Readonly<Record<string, string | number>>;
   /** Test seam (the floorChainFn pattern): the resolution-deps loader behind
    *  the pick's resolvability. Production default loadModelResolutionDeps. */
   depsFn?: typeof loadModelResolutionDeps;
+  /** Pick-unavailable consult (2026-12-07 item 1): the cascade-level
+   *  availability gate for a RESOLVED pick's worker — TRUE when the worker
+   *  can serve (the `input.availability` polarity). Production default
+   *  inverts `isWorkerCoolingDown`, the exact arm of runWithFailover's
+   *  autoDispatchEligibility that skips a hop. Consulted ONLY when a pick
+   *  resolved, so a no-pick turn pays no reads; a fault reads as available
+   *  (today's behavior). */
+  pickAvailabilityFn?: (worker: string) => Promise<boolean>;
 }
 
 export interface LaneDispatchDecision {
@@ -90,14 +108,26 @@ export interface LaneDispatchDecision {
    *  pin-path tunables AND the carrier for the serving-hop operatorSelect
    *  word (SPEC §1.9; the envelope itself rides the routeTurn input). */
   manualSelect?: ManualSelectResolved;
+  /** Pick existed but was not honored — UNAVAILABILITY, not override
+   *  (2026-12-07 item 1): the pick RESOLVED, yet its worker cannot serve this
+   *  dispatch right now (cooling per the cascade's own gate, or a
+   *  constraint-rule ban). The realizer's honor stamp must say `unavailable`
+   *  (the honest why-not), never `overridden` — the brain made no choice
+   *  here. Dispatch BEHAVIOR is deliberately unchanged: the pick still heads
+   *  the order and the cascade skips it exactly as it already does; only the
+   *  provenance word is corrected. Absent when no pick exists or the pick is
+   *  servable — byte-identical then. */
+  manualSelectUnavailable?: true;
   /** 'no-block' | 'error' | 'dispatch-live' | routeTurn's own fail-open reason. */
   reason: string;
 }
 
 /** A floor/rule decision: the lane's pin when there is one, else nothing.
  *  Operator model select (SPEC §1.9): a resolved pick counts as a pin for the
- *  word AND overrides the lanePin as the preferred worker. */
-function floorOrPin(lanePin: string | undefined, reason: string, routed: boolean, applied: boolean, tier?: CapabilityTier, sel?: ManualSelectResolved): LaneDispatchDecision {
+ *  word AND overrides the lanePin as the preferred worker. `selUnavailable`
+ *  rides the marker through (2026-12-07 item 1) — an unavailable pick is
+ *  still a pin for the WORD, but the stamp must say `unavailable`. */
+function floorOrPin(lanePin: string | undefined, reason: string, routed: boolean, applied: boolean, tier?: CapabilityTier, sel?: ManualSelectResolved, selUnavailable?: boolean): LaneDispatchDecision {
   const decision = deriveRoutingDecision({ command: false, routed, applied, pinned: Boolean(lanePin) || Boolean(sel) });
   const preferredWorker = sel?.cli ?? lanePin;
   return {
@@ -105,28 +135,70 @@ function floorOrPin(lanePin: string | undefined, reason: string, routed: boolean
     ...(preferredWorker ? { preferredWorker } : {}),
     ...(tier ? { tier } : {}),
     ...(sel ? { manualSelect: sel } : {}),
+    ...(selUnavailable ? { manualSelectUnavailable: true as const } : {}),
     reason,
   };
 }
 
 /**
- * Operator model select — the dispatch-time carrier rule (SPEC §1.5): the
- * FIRST task id in `taskIds` order carrying a PARSEABLE envelope governs the
- * folded group. NULL/absent = Auto (skipped); unparseable = skipped like an
- * absence. Exported because WP-F's verify drives it directly.
+ * Operator model select — the dispatch-time carrier rule (SPEC §1.5, fold
+ * governance amended 2026-12-06 prompt-model-steering §3.1 edit 2; verifier
+ * fix F1 same day): the NEWEST task's parseable envelope governs the folded
+ * group, and "newest" comes from the LEDGER created_at clock whenever the
+ * caller supplies one (`createdAtById`) — list order is provably
+ * NON-CANONICAL across producers (the steer-join path files ids NEWEST-first,
+ * conversation joins oldest-first), so position alone cannot answer "newest".
+ * Clock comparison accepts ISO strings or epoch-ms numbers homogeneously; a
+ * REAL timestamp on any picked task outranks an unclocked one; ties keep the
+ * later list position. With NO clock the scan falls back to the landed
+ * position heuristic (reverse — correct for the oldest-first join producer).
+ * NULL/absent = Auto (skipped); unparseable = skipped like an absence. A
+ * single-pick fold and an all-NULL fold are byte-identical under every rule.
+ * Exported because the verify seam drives it directly.
  */
+function isLaterLedgerTime(a: string | number, b: string | number): boolean {
+  if (typeof a === 'number' && typeof b === 'number') return a > b;
+  if (typeof a === 'string' && typeof b === 'string') return a > b;
+  const na = typeof a === 'number' ? a : Date.parse(a);
+  const nb = typeof b === 'number' ? b : Date.parse(b);
+  if (Number.isNaN(na) || Number.isNaN(nb)) return false;
+  return na > nb;
+}
+
 export function firstManualSelect(
   manualSelects: Readonly<Record<string, string | null>> | undefined,
   taskIds: readonly string[],
+  createdAtById?: Readonly<Record<string, string | number>>,
 ): ManualSelectEnvelope | undefined {
   if (!manualSelects) return undefined;
+  // The PICKED candidates in list order (NULL/absent/unparseable skipped —
+  // an Auto task never competes no matter how new its clock says it is).
+  const picked: Array<{ id: string; pick: ManualSelectEnvelope }> = [];
   for (const id of taskIds) {
     const raw = manualSelects[id];
     if (typeof raw !== 'string' || raw.length === 0) continue;
     const pick = parseManualSelect(raw);
-    if (pick) return pick;
+    if (pick) picked.push({ id, pick });
   }
-  return undefined;
+  if (picked.length === 0) return undefined;
+  if (createdAtById) {
+    // Clock governance: seed with the LAST picked (the position heuristic's
+    // own answer) and replace only on a STRICTLY later ledger time, so ties
+    // and unclocked tasks keep the landed fallback.
+    let best = picked[picked.length - 1];
+    let bestTime: string | number | undefined = createdAtById[best.id];
+    for (let i = picked.length - 2; i >= 0; i--) {
+      const t = createdAtById[picked[i].id];
+      if (t === undefined) continue;
+      if (bestTime === undefined || isLaterLedgerTime(t, bestTime)) {
+        best = picked[i];
+        bestTime = t;
+      }
+    }
+    return best.pick;
+  }
+  // Fail-open: no clock, no ledger-time answer — the landed reverse heuristic.
+  return picked[picked.length - 1].pick;
 }
 
 /** The thread segment of a '<chatId>_<threadId>' lane key. Chat ids are
@@ -181,6 +253,13 @@ async function pinLaunchedByHead(
   }
 }
 
+/** The pick-availability consult's production default: runWithFailover's own
+ *  cooling arm (isWorkerCoolingDown — workerVerdict's cooldown/fault verdict),
+ *  inverted to the seam's availability polarity. */
+async function defaultPickAvailable(worker: string): Promise<boolean> {
+  return !(await isWorkerCoolingDown(worker));
+}
+
 export async function decideLaneDispatch(input: LaneDispatchInput): Promise<LaneDispatchDecision> {
   const mr: ModelRouterConfig | undefined = input.config.model_router;
   const lanePin = input.lanePin;
@@ -191,7 +270,7 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
   // reads and every row below is byte-identical. A fault in the deps load is
   // a no-pick turn (the resolver itself never throws; this guards the read),
   // so the lane degrades to its unpicked row, never to a dead lane.
-  const manualPick = firstManualSelect(input.manualSelects, input.taskIds);
+  const manualPick = firstManualSelect(input.manualSelects, input.taskIds, input.taskCreatedAt);
   let sel: ManualSelectResolved | undefined;
   let selDeps: ModelResolutionDeps | undefined;
   if (manualPick) {
@@ -206,11 +285,29 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
       selDeps = undefined;
     }
   }
+  // Pick-unavailable consult (2026-12-07 item 1): ONE check, at the decision,
+  // only when a pick RESOLVED (an unresolved pick already stamps `unavailable`
+  // via the governing raw envelope). A resolved pick whose worker the
+  // cascade/router cannot serve right now — cooling per the cascade's own
+  // gate, or a constraint-rule ban — must stamp `unavailable`, never
+  // `overridden`: the brain made no choice. Fail-open: any fault reads as
+  // available, byte-identical to today.
+  let selUnavailable = false;
+  if (sel) {
+    try {
+      const available = await (input.pickAvailabilityFn ?? defaultPickAvailable)(sel.cli);
+      const banned = constraintSetsAt(resolveConstraintRules(input.config), input.now ?? new Date())
+        .banned.has(sel.cli);
+      selUnavailable = available === false || banned;
+    } catch {
+      selUnavailable = false;
+    }
+  }
 
   // 1. No model_router block -> there is no brain to ask. Today's behavior
   //    exactly: a lane pin serves, otherwise the static floor. An operator
   //    pick counts as a pin (it needs no brain either).
-  if (!mr) return floorOrPin(lanePin, 'no-block', false, false, undefined, sel);
+  if (!mr) return floorOrPin(lanePin, 'no-block', false, false, undefined, sel, selUnavailable);
 
   // Pins never steer a router-decided turn: the block being present means the
   // router decides, so the lane pin reaches only the no-block and error rows.
@@ -259,7 +356,9 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
       workerNames,
       now: input.now ?? new Date(),
       // Operator pick rides the ask: routeTurn (WP-B) applies it to its own
-      // chain — decideLaneDispatch never reorders the row-4 bag itself.
+      // chain — and decideLaneDispatch RE-APPLIES the same pick after the
+      // launcher pin on row 4 below (the 2026-12-06 G1 fix), so the re-apply
+      // is a no-op reorder here and the ONLY application on a carried turn.
       ...(sel ? { manualSelect: manualPick } : {}),
       ...(input.ask ? { ask: input.ask } : {}),
       ...(input.availability ? { availability: input.availability } : {}),
@@ -274,7 +373,7 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
     } catch {
       // a logging fault must never undo the fail-open
     }
-    return floorOrPin(lanePin, 'error', false, false, undefined, sel);
+    return floorOrPin(lanePin, 'error', false, false, undefined, sel, selUnavailable);
   }
 
   // 3. Fail-open. Phase C rung 3 takes the floor: the deterministic chain, not
@@ -338,6 +437,7 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
         decision: deriveRoutingDecision({ command: false, routed: false, applied: false, pinned: true }),
         preferredWorker: sel.cli,
         manualSelect: sel,
+        ...(selUnavailable ? { manualSelectUnavailable: true as const } : {}),
         ...(result.tier ? { tier: result.tier } : {}),
         reason: result.reason,
       };
@@ -349,6 +449,7 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
       // too — an honored pick whose turn stamps no word would be a
       // provenance lie by omission (WP-F's stamp reads this carrier).
       ...(sel && floorLive ? { manualSelect: sel } : {}),
+      ...(sel && floorLive && selUnavailable ? { manualSelectUnavailable: true as const } : {}),
       ...(result.tier ? { tier: result.tier } : {}),
       reason: result.reason,
     };
@@ -365,15 +466,37 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
   // WP-3 launcher pin (2026-11-03): the recorded launching worker moves to the
   // HEAD when it is among the candidates; fail-open keeps this byte-identical.
   const pinned = await pinLaunchedByHead(input.taskIds, chainWorkers, hops);
+  // Operator pick — the G1 re-apply (2026-12-06 prompt-model-steering §3.1
+  // edit 1): the floor-arm pattern verbatim, run AFTER `pinLaunchedByHead` so
+  // the launcher pin can never displace an explicit operator pick. This is
+  // the structural fix for the carried row-4 turn: routeTurn NEVER runs on a
+  // carry, so without this the pick rode along unapplied and only stamped.
+  // On the ask path routeTurn already applied the same pick to its own chain,
+  // making the re-apply a byte-identical no-op reorder. No staging gate: the
+  // re-apply lands live (Amendment A3 — the flip gates nothing here). The
+  // pick is read from `tasks.manual_select` at dispatch time via `manualPick`,
+  // which is always at least as fresh as the carry; the BrainCarry shape is
+  // untouched.
+  let order = pinned.order;
+  let row4Hops = pinned.hops ?? hops;
+  if (sel && manualPick && selDeps) {
+    const applied = applyManualSelect(order, row4Hops, manualPick, selDeps, {
+      workerNames,
+      effortProjection: mr.effort_projection,
+    });
+    order = applied.order;
+    row4Hops = applied.hops;
+  }
   const effortProj = result.chosen?.outcome;
   return {
     decision: deriveRoutingDecision({ command: false, routed: true, applied: true, rung: input.carry?.rung === 2 ? 2 : 1 }),
-    bag: { candidateOrder: pinned.order, hops: pinned.hops ?? hops },
+    bag: { candidateOrder: order, hops: row4Hops },
     ...(effortProj ? { effortProj: effortProj as 'applied' | 'nearest' | 'recategorize' } : {}),
     ...(input.carry?.confidence ? { confidence: input.carry.confidence } : {}),
     // Operator pick: the chain path's resolved values for the executor's
     // stamp (the envelope went to routeTurn above; WP-B applies it there).
     ...(sel ? { manualSelect: sel } : {}),
+    ...(sel && selUnavailable ? { manualSelectUnavailable: true as const } : {}),
     ...(result.tier ? { tier: result.tier } : {}),
     reason: 'dispatch-live',
   };

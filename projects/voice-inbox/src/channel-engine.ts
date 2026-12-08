@@ -30,6 +30,8 @@ import { loadConfig as loadVoiceInboxConfig, paHome, voiceInboxDir } from './con
 import { laneConcurrency } from './channel-engine-lanes.js';
 import type { LaneExecutorDeps } from './lane-executor.js';
 import {
+  startLivenessSweep,
+  type LivenessSweepConfig,
   claimConversationKeyFor,
   enqueueRouteRecord,
   firePwaRecords,
@@ -43,7 +45,7 @@ import { handlePwaThreadCancel, steerIntoPwaThreads, type PwaThreadSteerDeps } f
 import { manualSelectsForTasks, openLedger, tenantRoleCached, type TenantRole } from './ledger.js';
 import { briefingForReleasedSteer } from './conversation-briefing.js';
 import { buildTargetInjectionText, type DeviceMetaInput } from './bridge-writer.js';
-import { dropRunningPwaThreads, isAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
+import { dropRunningPwaThreads, isAdoptionWatched, listAdoptionWatched, scanRunningPwaThreads, type RestartAdoptionDeps } from './restart-adoption.js';
 import { reconcilePwaLanes, type LaneReconcileDeps } from './lane-reconcile.js';
 import { createFollowupEngine, type FollowupEngine } from './followup-engine.js';
 import { createThreadNotesEngine, type ThreadNotesEngine } from './thread-notes-engine.js';
@@ -101,6 +103,7 @@ export interface PaSurface {
    *  it); loadEnginePa always fills it. */
   logAmbiguousDeferral?: typeof import('../../../pa/dist/src/lib/watch-jobs.js').logAmbiguousDeferral;
   appendKbNote: typeof import('../../../pa/dist/src/lib/kb-note.js').appendKbNote;
+  kbSourcesPath?: typeof import('../../../pa/dist/src/lib/kb-note.js').kbSourcesPath;
   readTopicRegistry: typeof import('../../../pa/dist/src/lib/topic-registry.js').readTopicRegistry;
   /** Secrets bag for the dispatch env + the TYPESAFE_API_KEY merge
    *  (§0 D-typeface — the spec table's `env: secrets?` arm). */
@@ -161,6 +164,11 @@ export interface PaSurface {
    *  hop, else 'overridden'. OPTIONAL like the seams above; loadEnginePa
    *  always fills it. DEAD IN PRODUCTION until whitelisted there. */
   operatorSelectEnv?: typeof import('../../../pa/dist/src/lib/routing-provenance.js').operatorSelectEnv;
+  /** prompt-model-steering WP2 (2026-12-06): the bare-pick model-source word
+   *  producer + pa's governing-pick rule — the whitelist lines that arm the
+   *  executor's raw-envelope and PA_ROUTING_MODEL_SOURCE seams. */
+  modelSourceEnv?: typeof import('../../../pa/dist/src/lib/routing-provenance.js').modelSourceEnv;
+  firstManualSelect?: typeof import('../../../pa/dist/src/lib/model-router/dispatch-decision.js').firstManualSelect;
   /** Phase B (WP-B9): the brain-carry validator. Optional like the phase-A
    *  seams — absent, the lane asks as it did before phase B. */
   parseBrainCarry?: typeof import('../../../pa/dist/src/lib/model-router/brain.js').parseBrainCarry;
@@ -210,6 +218,13 @@ export interface PaSurface {
   captureLaneSession?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').captureLaneSession;
   isLaneSessionValid?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').isLaneSessionValid;
   laneResumeArgsFor?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').resumeArgsForWorker;
+  /** WP2c (2026-12-07): the resume-attach gate's availability seam — pa's ONE
+   *  worker-cooldown reader (identical type `LaneExecutorPa` declares).
+   *  loadEnginePa always fills it (workers.js re-export); channel-engine-pa-
+   *  surface.test.ts asserts it — a whitelist miss leaves captured-session
+   *  resumes availability-blind in production while stubbed tests stay green
+   *  (the AI-431 dead-seam trap's exact shape). */
+  workerCoolingDown?: typeof import('../../../pa/dist/src/rate-limits.js').isWorkerCoolingDown;
   /** AI-431 SR-WP-D: the advisory transcript-pointer seam (the fork branch's
    *  `## Previous session log` line). Optional like its siblings — the
    *  identical type `LaneExecutorPa` declares. */
@@ -280,6 +295,8 @@ export interface ChannelEngineDeps {
   /** Follow-ups v2: the server's ledger handle (absent = the engine opens its
    *  own connection to `<voiceInboxDir>/ledger.sqlite`). */
   ledgerDb?: Database.Database;
+  /** Test seam: the server liveness sweep's interval, clock and registry read. */
+  livenessSweep?: LivenessSweepConfig;
   /** Test seam: builds the follow-up engine (default `createFollowupEngine`). */
   createFollowupEngineFn?: typeof createFollowupEngine;
 }
@@ -438,6 +455,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     addWatchJob: watchJobs.addWatchJob,
     logAmbiguousDeferral: watchJobs.logAmbiguousDeferral,
     appendKbNote: kbNote.appendKbNote,
+    kbSourcesPath: kbNote.kbSourcesPath,
     readTopicRegistry: registry.readTopicRegistry,
     loadSecrets: secrets.loadSecrets,
     extractVoiceInboxTaskIds: entries.extractVoiceInboxTaskIds,
@@ -496,6 +514,12 @@ export async function loadEnginePa(): Promise<PaSurface> {
           laneSessionTranscriptPath: sessionResumeMod.laneSessionTranscriptPath,
         }
       : {}),
+    // WP2c (2026-12-07): the resume-attach gate's availability seam — pa's ONE
+    // worker-cooldown reader, off the ALREADY-IMPORTED workers module (its
+    // re-export of rate-limits.isWorkerCoolingDown; the same function the
+    // failover cascade's autoDispatchEligibility consults). Whitelist line
+    // asserted by channel-engine-pa-surface.test.ts.
+    workerCoolingDown: workers.isWorkerCoolingDown,
     ...(continuationMod !== undefined
       ? {
           continueLaneConversation: continuationMod.continueLaneConversation,
@@ -521,6 +545,12 @@ export async function loadEnginePa(): Promise<PaSurface> {
     // module) — the whitelist line that arms the lane executor's optional
     // operatorSelectEnv seam (channel-engine-pa-surface.test.ts asserts it).
     operatorSelectEnv: routingProvenance.operatorSelectEnv,
+    // prompt-model-steering WP2 (2026-12-06): the bare-pick model-source word
+    // producer (same module) + pa's governing-pick rule (the dispatch-decision
+    // module already imported for decideLaneDispatch) — the whitelist lines
+    // that arm the executor's raw-envelope and PA_ROUTING_MODEL_SOURCE seams.
+    modelSourceEnv: routingProvenance.modelSourceEnv,
+    firstManualSelect: dispatchDecision.firstManualSelect,
     ...(voiceRunningStampMod !== undefined
       ? { makeVoiceRunningStampHook: voiceRunningStampMod.makeVoiceRunningStampHook }
       : {}),
@@ -636,6 +666,47 @@ export async function readManualSelectsFromLedger(
     }
     for (const [tenant, ids] of byTenant) {
       for (const [k, v] of manualSelectsForTasks(db, tenant, ids)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
+}
+
+/**
+ * prompt-model-steering WP2 (2026-12-06): the ledger `created_at` per task id
+ * (ISO-8601 Z strings — the vi ledger's uniform created_at shape), the
+ * production body of `LaneExecutorDeps.readTaskCreatedAt` and the SAME
+ * open/read/close fail-open pattern as readManualSelectsFromLedger above.
+ * decideLaneDispatch consumes this as the fold's newest-task clock; without a
+ * caller that supplies it WP1's clock-driven fold governance stays on the
+ * position fallback (dead code on steer-folded paths). Fail-open: a missing
+ * row contributes nothing, and ANY fault returns {} — a clock-less ask is
+ * exactly the documented position fallback, never a dead lane. Exported for
+ * the pa-surface guard's functional assertion.
+ */
+export async function readTaskCreatedAtFromLedger(
+  viDir: string,
+  taskIds: readonly string[],
+): Promise<Record<string, string | number>> {
+  if (taskIds.length === 0) return {};
+  let db: ReturnType<typeof openLedger> | undefined;
+  try {
+    db = openLedger(join(viDir, 'ledger.sqlite'));
+    const out: Record<string, string | number> = {};
+    const seen = new Set<string>();
+    for (const id of taskIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      // created_at is a plain ledger column, so one id-keyed probe per id is
+      // the whole read — no per-tenant grouping like the pick map above needs.
+      const row = db
+        .prepare('SELECT created_at FROM tasks WHERE task_id = ?')
+        .get(id) as { created_at: string } | undefined;
+      if (!row) continue;
+      out[id] = row.created_at;
     }
     return out;
   } catch {
@@ -775,6 +846,11 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
     // Operator model select (2026-11-13, SPEC §1.10): the raw per-task pick
     // map, read from vi's own ledger right before each dispatch's brain ask.
     readManualSelects: (taskIds) => readManualSelectsFromLedger(viDir, taskIds),
+    // prompt-model-steering WP2 (2026-12-06): the fold's newest-task clock —
+    // the same ledger, the same ids, wired beside the pick map so
+    // decideLaneDispatch's clock-driven fold governance is LIVE (without
+    // this line the WP1 fix is dead code on steer-folded paths).
+    readTaskCreatedAt: (taskIds) => readTaskCreatedAtFromLedger(viDir, taskIds),
   };
   const threadDeps: PwaThreadDeps = {
     laneDeps: execDeps,
@@ -1205,6 +1281,12 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
   }, sweepMs);
   sweep.unref?.();
 
+  // Heartbeats for adopted workers and live tracked runs (no dispatch await).
+  const liveness = startLivenessSweep(
+    { store: pa.threadStore, log, watched: listAdoptionWatched, isActive: () => active },
+    deps.livenessSweep,
+  );
+
   void pumpAllPwaThreads(threadDeps).catch(() => {});
 
   return {
@@ -1216,6 +1298,7 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
         tickScheduled = null;
       }
       clearInterval(sweep);
+      liveness.stop();
       notesEngine?.stop();
       if (tickInFlight !== null) await tickInFlight.catch(() => {});
       for (const owned of ownedLedgerDbs.splice(0)) { try { owned.close(); } catch { /* already closed */ } }

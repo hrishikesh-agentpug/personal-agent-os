@@ -320,3 +320,151 @@ describe('verifyPushLanding (direct, real git fixtures)', () => {
     assert.equal(verifyPushLanding(nowhere), 'unverifiable', 'no git repo = unverifiable');
   });
 });
+
+// WP-18 (branch-merge-flow 2.2 / 2.6.1): with a NON-degenerate ref map the push
+// skill no longer pushes to origin/main. It hands the candidate over (`APPROVAL:
+// <tag>` line) and the Mac publisher answers later with an outcome tag on the
+// private remote. The landing check reads that outcome; real git fixtures.
+describe('runCommand — push landing with a ref map (WP-18)', () => {
+  const STAMP = '20261205T010203Z';
+  const APPROVAL = `approval/mac/${STAMP}`;
+  const OUTCOME_REF = `refs/tags/outcome/mac/${STAMP}`;
+  const REFMAP_CONFIG = {
+    refs: { machine: 'mac', machine_branch: 'mac', private_remote: 'private', public_remote: 'public', merge_branch: 'merge', release_branch: 'main' },
+    flow: { role: 'publisher', public_repo: 'example-owner/example-public' },
+  };
+
+  interface FlowFixture { repo: string; privateBare: string; publicBare: string; published: string; candidate: string }
+
+  /** Public bare holds `merge` at P (the publication commit). Local repo has the
+   *  machine branch `mac` one commit past P (the candidate) and remotes private + public. */
+  function makeFlowFixture(): FlowFixture {
+    const repo = join(scriptDir, 'flow-repo');
+    const privateBare = `${repo}.private.git`;
+    const publicBare = `${repo}.public.git`;
+    git(['init', '-b', 'mac', repo]);
+    git(['config', 'user.email', 'pa-test@example.com'], repo);
+    git(['config', 'user.name', 'pa-test'], repo);
+    writeFileSync(join(repo, 'a.txt'), 'a\n', 'utf8');
+    git(['add', '-A'], repo);
+    git(['commit', '-m', 'p'], repo);
+    const published = git(['rev-parse', 'HEAD'], repo).out;
+    git(['init', '--bare', '-b', 'merge', publicBare]);
+    git(['init', '--bare', '-b', 'mac', privateBare]);
+    git(['remote', 'add', 'public', publicBare], repo);
+    git(['remote', 'add', 'private', privateBare], repo);
+    git(['push', 'public', 'mac:merge'], repo);
+    writeFileSync(join(repo, 'b.txt'), 'b\n', 'utf8');
+    git(['add', '-A'], repo);
+    git(['commit', '-m', 'candidate'], repo);
+    const candidate = git(['rev-parse', 'HEAD'], repo).out;
+    git(['push', 'private', 'mac'], repo);
+    return { repo, privateBare, publicBare, published, candidate };
+  }
+
+  function writeOutcome(f: FlowFixture, fields: { result: string; published: string; reason?: string }): void {
+    const msg = [
+      'pa-flow-outcome v1',
+      `approval: ${APPROVAL}`,
+      `result: ${fields.result}`,
+      `published: ${fields.published}`,
+      `merge-before: ${f.published}`,
+      `merge-after: ${fields.published === 'none' ? f.published : fields.published}`,
+      `reason: ${fields.reason ?? 'none'}`,
+      'at: 2026-12-05T01:05:00Z',
+      '',
+    ].join('\n');
+    const msgFile = join(scriptDir, 'outcome-msg.txt');
+    writeFileSync(msgFile, msg, 'utf8');
+    git(['tag', '-a', '--cleanup=verbatim', '-F', msgFile, `outcome/mac/${STAMP}`, fields.published === 'none' ? f.candidate : fields.published], f.repo);
+    git(['push', 'private', OUTCOME_REF], f.repo);
+  }
+
+  async function runPush(f: FlowFixture, lines: string[], flowConfig: Record<string, unknown> | null) {
+    process.env.PA_RUN_PUSH_LANDING_REPO = f.repo;
+    await createTempSecrets(tempDir, '');
+    const script = await writeScript('push-flow.js', `process.stdout.write(${JSON.stringify(lines.join('\n'))});`);
+    await createTempConfig(tempDir, [
+      { name: 'w1', command: 'node', args: [script], check: 'echo ok', priority: 1, rate_limit_patterns: [] },
+    ], {
+      channels: { default_mint_channel: 'pwa', pwa: { enabled: true, default_conversation: '0_1' } },
+      ...(flowConfig ? { git_workflow: flowConfig } : {}),
+    });
+    await createPushSkill('push');
+    const card = cardSpy();
+    __runDeliveryTestOpts.opts = { cardFn: card.fn, readSecretsFn: async () => ({}), paHomeDir: tempDir };
+    const result = await withDeliveryEnabled(() => runCommand('push'));
+    return { result, card };
+  }
+
+  const HANDOVER = (extra: string[] = []) =>
+    ['FLOW HANDOVER running', `APPROVAL: approval/mac/19990101T000000Z`, `APPROVAL: ${APPROVAL}`, 'FLOW HANDOVER OK approval=x candidate=y base=z uncommitted=0', ...extra];
+
+  it('landed: outcome published and the public merge tip descends from published - success stands', async () => {
+    const f = makeFlowFixture();
+    writeOutcome(f, { result: 'published', published: f.published });
+    // the public merge tip moved past the published commit: still landed
+    git(['push', 'public', `${f.candidate}:refs/heads/merge`], f.repo);
+    const { result, card } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
+    assert.equal(result.success, true, result.error);
+    assert.equal(card.calls.length, 1);
+    assert.ok(!(result.output ?? '').includes('queued for publication'));
+  });
+
+  it('queued: no outcome tag yet - success with the note "queued for publication"', async () => {
+    const f = makeFlowFixture();
+    const { result } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
+    assert.equal(result.success, true, result.error);
+    assert.ok((result.output ?? '').includes('queued for publication'), 'the queued note is added to the output');
+  });
+
+  it('refused: outcome refused - NOT-LANDED, error carries the reason, no card', async () => {
+    const f = makeFlowFixture();
+    writeOutcome(f, { result: 'refused', published: 'none', reason: 'scan-dirty' });
+    const { result, card } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
+    assert.equal(result.success, false);
+    assert.ok((result.error ?? '').includes('push not-landed'), result.error);
+    assert.ok((result.error ?? '').includes('scan-dirty'), 'the refusal reason is named');
+    assert.equal(card.calls.length, 0);
+  });
+
+  it('published but the public merge tip does not contain published - NOT-LANDED', async () => {
+    const f = makeFlowFixture();
+    writeOutcome(f, { result: 'published', published: f.candidate }); // public merge is still at P, behind
+    const { result } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
+    assert.equal(result.success, false);
+    assert.ok((result.error ?? '').includes('push not-landed'), result.error);
+  });
+
+  it('no APPROVAL line: NOT-LANDED, except FLOW HANDOVER NOTHING-NEW which is LANDED (O28)', async () => {
+    const f = makeFlowFixture();
+    const nothing = await runPush(f, ['FLOW HANDOVER NOTHING-NEW merge=abcdef123456'], REFMAP_CONFIG);
+    assert.equal(nothing.result.success, true, nothing.result.error);
+    const none = await runPush(f, ['FLOW HANDOVER running'], REFMAP_CONFIG);
+    assert.equal(none.result.success, false);
+    assert.ok((none.result.error ?? '').includes('push not-landed'), none.result.error);
+  });
+
+  it('private remote unreadable: never reported as LANDED', async () => {
+    const f = makeFlowFixture();
+    writeOutcome(f, { result: 'published', published: f.published });
+    git(['remote', 'set-url', 'private', join(scriptDir, 'no-such-remote.git')], f.repo);
+    const { result } = await runPush(f, HANDOVER(), REFMAP_CONFIG);
+    assert.equal(result.success, false);
+    assert.ok((result.error ?? '').includes('push landing unverifiable'), result.error);
+  });
+
+  it('degenerate unchanged: a degenerate map with its own remote/branch keeps the tip-equality check', async () => {
+    const fixture = makeLandingFixture(); // remote `origin`, branch main
+    git(['remote', 'rename', 'origin', 'upstream'], fixture.repo);
+    advanceLocal(fixture); // upstream/main behind local
+    const f = { repo: fixture.repo } as FlowFixture;
+    const degenerate = { refs: { private_remote: 'upstream', public_remote: 'upstream', machine_branch: 'main', merge_branch: 'main', release_branch: 'main' } };
+    const behind = await runPush(f, [PUSH_OK_OUTPUT], degenerate);
+    assert.equal(behind.result.success, false, 'behind the map remote = not-landed, exactly as before');
+    assert.ok((behind.result.error ?? '').includes('push not-landed'));
+    git(['push', 'upstream', 'main'], fixture.repo);
+    const level = await runPush(f, [PUSH_OK_OUTPUT], degenerate);
+    assert.equal(level.result.success, true, level.result.error);
+  });
+});

@@ -15,9 +15,16 @@ import type { ChildProcess, SpawnOptions } from 'child_process';
 import { join } from 'path';
 import { repoRootFromModule } from '../lib/git-root.js';
 import { runVerifyInstall } from './verify-install.js';
+import { blackboard } from '../blackboard.js';
+import { loadConfig } from '../config.js';
+import { resolveTrunkRefs, isDegenerate } from '../lib/git-cadence.js';
+import type { GitWorkflowConfig } from '../types.js';
+import { exclusiveLockKey } from './run.js';
 
 const UPDATE_USAGE =
-  'Usage: pa update [--dry-run]\n' +
+  'Usage: pa update [--dry-run] [--from <merge|release> [--continue <worktree> | --abort <worktree>]]\n' +
+  '  --from takes the public branch through sync-in (build-spec 2.6.1); a single-remote\n' +
+  '  install (degenerate ref map) keeps the plain merge of origin/main.\n' +
   '  Fetch framework updates, merge (aborting on conflict), rebuild, verify the install.\n' +
   '  Exit 0 = updated (or dry-run report). Exit 1 = aborted (conflict, dirty\n' +
   '  overlap, git failure). Exit 2 = usage. --dry-run runs the fetch and the\n' +
@@ -46,7 +53,21 @@ export interface UpdateDeps {
   /** Low-level spawn seam the default buildFn/syncFn route through (tests
    *  assert spawn options through it). Default: child_process.spawn. */
   spawnFn?: (file: string, args: string[], opts: SpawnOptions) => ChildProcess;
+  /** `--from`: the git_workflow config block (default: loadConfig().git_workflow). */
+  gitWorkflowFn?: () => Promise<GitWorkflowConfig | undefined>;
+  /** `--from`: run sync-in with these argv (after the script path); returns its exit code and
+   *  stdout lines. Default: node pa/scripts/sync-in.mjs, stdout streamed. */
+  syncInFn?: (args: string[]) => Promise<{ code: number; lines: string[] }>;
+  /** `--from`: the trunk directory sync-in operates on (default: PA_FRAMEWORK_ROOT, else the
+   *  cwd's git toplevel, else the module's repo root). */
+  trunkFn?: () => Promise<string>;
+  /** `--from`: git-workflow lock seams (default: blackboard on exclusiveLockKey('git-workflow')). */
+  acquireLockFn?: (key: string, agent: string, pid: number, waitMs: number) => Promise<boolean>;
+  releaseLockFn?: (key: string, agent: string) => Promise<unknown>;
 }
+
+const FROM_LOCK_AGENT = 'pa-update-from';
+const FROM_LOCK_WAIT_MS = 10 * 60 * 1000;
 
 function defaultSpawnFn(file: string, args: string[], opts: SpawnOptions): ChildProcess {
   return spawn(file, args, opts);
@@ -140,25 +161,188 @@ async function defaultVerifyFn(): Promise<{ verdict: 'PASS' | 'DEGRADED' | 'FAIL
   return { verdict: result.verdict };
 }
 
+async function defaultTrunk(repoRoot: string): Promise<string> {
+  const env = process.env.PA_FRAMEWORK_ROOT;
+  if (env && env.length > 0) return env;
+  const top = await makeDefaultGitFn(process.cwd())(['rev-parse', '--show-toplevel']);
+  if (top.code === 0 && top.stdout.trim().length > 0) return top.stdout.trim();
+  return repoRoot;
+}
+
+function makeDefaultSyncInFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>): NonNullable<UpdateDeps['syncInFn']> {
+  return (args: string[]) =>
+    new Promise((resolve) => {
+      const script = join(repoRoot, 'pa', 'scripts', 'sync-in.mjs');
+      let child: ChildProcess;
+      try {
+        child = doSpawn(process.execPath, [script, ...args], { cwd: repoRoot, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (err) {
+        console.error(`pa update: sync-in could not start: ${String(err)}`);
+        resolve({ code: 1, lines: [] });
+        return;
+      }
+      let buf = '';
+      const out: string[] = [];
+      const flush = (final: boolean): void => {
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, nl); buf = buf.slice(nl + 1); console.log(l); out.push(l); }
+        if (final && buf.length > 0) { console.log(buf); out.push(buf); buf = ''; }
+      };
+      child.stdout?.on('data', (d: Buffer) => { buf += d.toString('utf8'); flush(false); });
+      child.stderr?.on('data', (d: Buffer) => { process.stderr.write(d); });
+      child.on('error', (e: Error) => { console.error(`pa update: sync-in could not start: ${e.message}`); resolve({ code: 1, lines: out }); });
+      child.on('close', (code) => { flush(true); resolve({ code: code ?? 1, lines: out }); });
+    });
+}
+
+const FROM_WORD: Record<number, string> = { 3: 'CONFLICT', 5: 'REFUSED-OVERLAP', 6: 'NO-RECORDS', 7: 'MOVED' };
+
+interface FromArgs {
+  from: 'merge' | 'release';
+  refs: ReturnType<typeof resolveTrunkRefs>;
+  dryRun: boolean;
+  continueWt?: string;
+  abortWt?: string;
+  repoRoot: string;
+  doSpawn: NonNullable<UpdateDeps['spawnFn']>;
+  deps: UpdateDeps;
+}
+
+/** `pa update --from <merge|release>` on a non-degenerate ref map (2.6.1): lock, sync-in, then the
+ *  rebuild + verify-install + integrations of today's path only when commits were merged. */
+async function updateFromSyncIn(a: FromArgs): Promise<number> {
+  const { from, refs, deps } = a;
+  const acquire = deps.acquireLockFn ?? ((key, agent, pid, waitMs) => blackboard.acquireLock(key, agent, pid, waitMs));
+  const release = deps.releaseLockFn ?? ((key, agent) => blackboard.releaseLock(key, agent, undefined, { pid: process.pid }));
+  const lockKey = exclusiveLockKey('git-workflow');
+  const held = process.env.PA_GIT_WORKFLOW_LOCK_HELD === '1';
+  if (!held) {
+    const got = await acquire(lockKey, FROM_LOCK_AGENT, process.pid, FROM_LOCK_WAIT_MS);
+    if (!got) {
+      console.log(`UPDATE FROM ${from} LOCK-BUSY`);
+      return 9;
+    }
+  }
+  try {
+    const trunk = await (deps.trunkFn ?? (() => defaultTrunk(a.repoRoot)))();
+    const syncIn = deps.syncInFn ?? makeDefaultSyncInFn(a.repoRoot, a.doSpawn);
+    const branch = from === 'merge' ? refs.merge_branch : refs.release_branch;
+    let argv: string[];
+    if (a.abortWt !== undefined) argv = ['--abort', a.abortWt, '--trunk', trunk];
+    else {
+      argv = [
+        '--trunk', trunk, '--branch', refs.machine_branch, '--public-remote', refs.public_remote,
+        '--public-branch', branch, '--private-remote', refs.private_remote, '--machine', refs.machine,
+      ];
+      if (a.continueWt !== undefined) argv.unshift('--continue', a.continueWt);
+      if (a.dryRun) argv.push('--dry-run');
+    }
+    const res = await syncIn(argv);
+    const terminal = [...res.lines].reverse().find((l) => l.startsWith('SYNC-IN ')) ?? '';
+    let word = FROM_WORD[res.code];
+    let merged = 0;
+    if (res.code === 0) {
+      word = terminal.startsWith('SYNC-IN UP-TO-DATE') ? 'UP-TO-DATE' : 'DONE';
+      const m = /^SYNC-IN DONE .* merged=(\d+)$/.exec(terminal);
+      merged = m ? Number(m[1]) : 0;
+    }
+    if (word !== undefined) console.log(`UPDATE FROM ${from} ${word}`);
+    if (res.code !== 0 || merged === 0 || a.dryRun) return res.code;
+
+    const buildCode = await (deps.buildFn ?? makeDefaultBuildFn(a.repoRoot, a.doSpawn))();
+    if (buildCode !== 0) {
+      console.error('pa update: the merge landed but the build failed — fix or revert');
+      return 1;
+    }
+    const v = await (deps.verifyFn ?? defaultVerifyFn)();
+    if (v.verdict === 'DEGRADED' || v.verdict === 'FAIL') {
+      console.error('pa update: verify-install reported problems above');
+      return 1;
+    }
+    try {
+      const syncCode = await (deps.syncFn ?? makeDefaultSyncFn(a.repoRoot, a.doSpawn))();
+      if (syncCode !== 0) console.error('pa update: integration sync failed — run it manually');
+    } catch (err) {
+      console.error(`pa update: integration sync failed — run it manually (${String(err)})`);
+    }
+    return 0;
+  } finally {
+    if (!held) await release(lockKey, FROM_LOCK_AGENT).catch(() => {});
+  }
+}
+
 function lines(stdout: string): string[] {
   return stdout.split('\n').map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
 export async function updateCommand(args: string[] = [], deps: UpdateDeps = {}): Promise<number> {
-  // Arg parse — usage exit 2 for anything that is not --dry-run/--help.
+  // Arg parse — usage exit 2 for anything that is not a known option.
   let dryRun = false;
-  for (const arg of args) {
+  let from: 'merge' | 'release' | undefined;
+  let continueWt: string | undefined;
+  let abortWt: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (arg === '--dry-run') { dryRun = true; continue; }
     if (arg === '--help' || arg === '-h') { console.log(UPDATE_USAGE); return 0; }
+    if (arg === '--from' || arg === '--continue' || arg === '--abort') {
+      const v = args[i + 1];
+      if (v === undefined || v.startsWith('-')) {
+        console.error(UPDATE_USAGE);
+        console.error(`Missing value for ${arg}`);
+        return 2;
+      }
+      i++;
+      if (arg === '--from') {
+        if (v !== 'merge' && v !== 'release') {
+          console.error(UPDATE_USAGE);
+          console.error(`--from takes merge or release (got ${v})`);
+          return 2;
+        }
+        from = v;
+      } else if (arg === '--continue') continueWt = v;
+      else abortWt = v;
+      continue;
+    }
     console.error(UPDATE_USAGE);
     if (arg.startsWith('-')) console.error(`Unrecognized option: ${arg}`);
     else console.error(`Unexpected argument: ${arg}`);
+    return 2;
+  }
+  if ((continueWt !== undefined || abortWt !== undefined) && from === undefined) {
+    console.error(UPDATE_USAGE);
+    console.error('--continue and --abort need --from');
+    return 2;
+  }
+  if (continueWt !== undefined && abortWt !== undefined) {
+    console.error(UPDATE_USAGE);
+    console.error('--continue and --abort cannot be combined');
+    return 2;
+  }
+  if (dryRun && (continueWt !== undefined || abortWt !== undefined)) {
+    // A dry run must change nothing; --continue and --abort always do.
+    console.error(UPDATE_USAGE);
+    console.error('--dry-run cannot be combined with --continue or --abort');
     return 2;
   }
 
   const repoRoot = await repoRootFromModule(__filename);
   const doSpawn = deps.spawnFn ?? defaultSpawnFn;
   const git = deps.gitFn ?? makeDefaultGitFn(repoRoot);
+
+  // `--from` (build-spec 2.6.1): a non-degenerate ref map goes through sync-in; a degenerate one
+  // (single remote, one branch) falls through to today's engine below, `ref` = <remote>/main.
+  if (from !== undefined) {
+    const gw = await (deps.gitWorkflowFn ?? (async () => (await loadConfig()).git_workflow))();
+    const refs = resolveTrunkRefs(gw);
+    if (!isDegenerate(refs)) {
+      return updateFromSyncIn({ from, refs, dryRun, continueWt, abortWt, repoRoot, doSpawn, deps });
+    }
+    if (continueWt !== undefined || abortWt !== undefined) {
+      console.error('pa update: --continue/--abort need a flow ref map (git_workflow.refs); this install has none');
+      return 2;
+    }
+  }
 
   // Step 0 — refuse outside a git work tree.
   const wt = await git(['rev-parse', '--is-inside-work-tree']);

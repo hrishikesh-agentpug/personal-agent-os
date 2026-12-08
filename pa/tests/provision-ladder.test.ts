@@ -394,7 +394,7 @@ describe('provision ladder — canonical origin (phase 3, C9)', () => {
 
   it('a canonical origin prints CANONICAL_ORIGIN_NOTE instead of the fork note', async () => {
     const home = freshHome();
-    const repo = await makeGitRepo('https://github.com/coderexpert123/pa-framework.git');
+    const repo = await makeGitRepo('https://github.com/example-owner/personal-agent-os.git');
     process.chdir(repo);
     const io = makeIo(['no', 'yes']); // free tiers? no; preserve? yes
     await runProvisionLadder({ io, discovery: emptyDiscovery, paHomeDir: home });

@@ -193,3 +193,7 @@ All endpoints live under `/api/v1` and take `Authorization: Bearer` except `/hea
 writer, and the twin-sync pins. `python -m pytest tests -q` runs the worker-script suite,
 which also owns the byte-sync pins against `src/ledger.ts`. Scoped runs in a shared tree
 use `PA_BUILD_LOCK=0`. Architecture and contracts detail: `CLAUDE.md` in this directory.
+To run a compiled test file directly, add the preload, as in
+`node --import ./dist/tests/test-env-setup.js --test dist/tests/pwa-unified-engine-e2e.test.js`;
+without it, the two packages load separate SQLite driver copies in one process. As the suite
+does, it needs a Python on PATH named `python`.

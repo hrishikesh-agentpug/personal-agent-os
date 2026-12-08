@@ -1052,3 +1052,93 @@ def test_lane_heartbeat_env_bad_path_does_not_crash(tmp_path, monkeypatch):
     assert touched.stderr == baseline.stderr, \
         f"stderr differs (the touch must be silent):\n{touched.stderr!r}\nvs\n{baseline.stderr!r}"
     assert not bad.exists(), "the touch must not create the bad path's directory"
+
+
+# ---------------------------------------------------------------------------
+# Prompt-model-steering (schema v31, 2026-12-06): the operator-select word
+# gains 'unavailable' (a parseable pick that did not resolve — the honest
+# why-not), and the bare-pick model-source word (PA_ROUTING_MODEL_SOURCE)
+# stamps tasks.router_model_source on the SAME UPDATE, tolerantly.
+# ---------------------------------------------------------------------------
+
+
+def test_operator_select_unavailable_stamps(tmp_path, monkeypatch):
+    """PS1: PA_ROUTING_OPERATOR_SELECT='unavailable' is inside the extended
+    closed vocabulary and stamps the row (the WP1 seam stamps it when a
+    parseable pick existed but did not resolve)."""
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    proc = run_script("task_telemetry.py", "start", "--task", TASK_ID, pa_home=tmp_path,
+                      extra_env={**ENV_A, "PA_ROUTING_OPERATOR_SELECT": "unavailable"})
+    assert proc.returncode == 0, proc.stderr
+    row = fetch_one(db_path, "SELECT router_operator_select FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"router_operator_select": "unavailable"}
+
+
+def test_operator_select_outside_vocabulary_stamps_null(tmp_path, monkeypatch):
+    """PS2: anything outside the closed three-word vocabulary stamps NULL —
+    fail-open, never guessed (the router_resume pattern)."""
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    proc = run_script("task_telemetry.py", "start", "--task", TASK_ID, pa_home=tmp_path,
+                      extra_env={**ENV_A, "PA_ROUTING_OPERATOR_SELECT": "honored"})
+    assert proc.returncode == 0, proc.stderr
+    row = fetch_one(db_path, "SELECT router_operator_select FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"router_operator_select": None}
+
+
+@pytest.mark.parametrize("word", ["prefs-row", "worker-default"])
+def test_model_source_vocabulary_stamps(tmp_path, monkeypatch, word):
+    """PS3: PA_ROUTING_MODEL_SOURCE inside the closed two-word vocabulary
+    stamps tasks.router_model_source on the SAME UPDATE as the identity set."""
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    proc = run_script("task_telemetry.py", "start", "--task", TASK_ID, pa_home=tmp_path,
+                      extra_env={**ENV_A, "PA_ROUTING_DECISION": "router",
+                                 "PA_ROUTING_MODEL_SOURCE": word})
+    assert proc.returncode == 0, proc.stderr
+    row = fetch_one(db_path, "SELECT router_model_source, worker_cli, router_decision"
+                             " FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"router_model_source": word, "worker_cli": "agy", "router_decision": "router"}
+
+
+@pytest.mark.parametrize("junk", ["", "catalog", "both", "PREFS-ROW"])
+def test_model_source_outside_vocabulary_stamps_null(tmp_path, monkeypatch, junk):
+    """PS4: junk (and case drift — the vocabulary is closed and lowercase)
+    stamps NULL; the column exists but carries no guessed word."""
+    db_path = make_case(tmp_path, monkeypatch, task_state="routed")
+    extra = {**ENV_A, "PA_ROUTING_MODEL_SOURCE": junk}
+    if junk == "":
+        extra["PA_ROUTING_MODEL_SOURCE"] = None  # truly absent env
+    proc = run_script("task_telemetry.py", "start", "--task", TASK_ID, pa_home=tmp_path,
+                      extra_env=extra)
+    assert proc.returncode == 0, proc.stderr
+    row = fetch_one(db_path, "SELECT router_model_source FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"router_model_source": None}
+
+
+def test_model_source_absent_column_is_tolerated(tmp_path, monkeypatch):
+    """PS5: on a pre-v31 file (the column not yet migrated) the stamp still
+    lands — the tolerant column probe keeps progress events working, and the
+    operator-select word rides unchanged beside it."""
+    pre_v31_sql = re.sub(r"^.*\brouter_model_source\s+TEXT.*\n", "", extract_schema_sql(), flags=re.M)
+    # The v31 column is declared LAST, so its removal leaves a trailing comma
+    # on the (now) final column line — strip it, the pre-v22 test's pattern.
+    pre_v31_sql = re.sub(r"(last_heartbeat_at TEXT),", r"\1", pre_v31_sql)
+    assert "router_model_source" not in pre_v31_sql
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    vi_dir = tmp_path / "voice-inbox"
+    vi_dir.mkdir(parents=True)
+    db_path = vi_dir / "ledger.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(pre_v31_sql)
+    conn.execute(f"PRAGMA user_version = {extract_ledger_schema_version()}")
+    conn.commit()
+    conn.close()
+    seed_task(db_path, state="routed")
+
+    proc = run_script(
+        "task_telemetry.py", "start", "--task", TASK_ID, pa_home=tmp_path,
+        extra_env={**ENV_A, "PA_ROUTING_OPERATOR_SELECT": "unavailable",
+                   "PA_ROUTING_MODEL_SOURCE": "worker-default"})
+    assert proc.returncode == 0, proc.stderr
+    row = fetch_one(db_path, "SELECT worker_cli, router_operator_select FROM tasks WHERE task_id = ?", (TASK_ID,))
+    assert row == {"worker_cli": "agy", "router_operator_select": "unavailable"}

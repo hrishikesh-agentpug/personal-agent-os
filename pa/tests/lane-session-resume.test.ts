@@ -23,7 +23,11 @@ import {
   laneSessionTranscriptPath,
   claudeSessionPath,
   _setSessionHomeDirForTest,
+  sessionFileExists,
 } from '../src/lib/lane-engine/session-resume.js';
+import { loadConfig } from '../src/config.js';
+import { executeWorker } from '../src/worker-exec.js';
+import { flushLog } from '../src/lib/log.js';
 import type { ThreadSessionInfo } from '../src/lib/lane-engine/thread-store.js';
 import type { CommandResult } from '../src/types.js';
 import Database from 'better-sqlite3';
@@ -510,5 +514,99 @@ describe('lane session resume honours CLAUDE_CONFIG_DIR (profile pin)', () => {
       claudeSessionPath('sess-prof', workdir),
       join(homedir(), '.claude', 'projects', cwdToClaudeProjectDir(workdir), 'sess-prof.jsonl'),
     );
+  });
+});
+
+// 2026-12-05: a RENAMED OpenCode worker (config `stream_dialect: kilo` +
+// `state_pattern: opencode.db`) resumes its own CLI thread between turns.
+describe('lane session resume: renamed kilo-dialect worker', () => {
+  let root: string;
+  let paHomeDir: string;
+  let stateDir: string;
+  let prevPaHome: string | undefined;
+  const SID = 'ses_localoc000000000000000001';
+
+  const stub = (): string => join(root, 'stub.js');
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'lane-sess-localoc-'));
+    paHomeDir = join(root, 'pa-home');
+    stateDir = join(root, 'state');
+    mkdirSync(paHomeDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    prevPaHome = process.env.PA_HOME;
+    process.env.PA_HOME = paHomeDir;
+    writeFileSync(
+      stub(),
+      `console.log(JSON.stringify({type:'step_start',sessionID:'${SID}',part:{}}));\n` +
+        `console.log(JSON.stringify({type:'text',sessionID:'${SID}',part:{type:'text',text:'ALPHA'}}));\n`,
+      'utf8',
+    );
+    const worker = (name: string, extra: string): string =>
+      `  - name: ${name}\n    command: ${JSON.stringify(process.execPath)}\n    args: [${JSON.stringify(stub())}, '{prompt}']\n` +
+      `    check: echo ok\n    output_format: stream-json\n${extra}`;
+    writeFileSync(
+      join(paHomeDir, 'config.yaml'),
+      'workers:\n' +
+        worker('localoc', `    stream_dialect: kilo\n    state_dir: ${JSON.stringify(stateDir)}\n    state_pattern: opencode.db\n`) +
+        worker('localkilo', `    stream_dialect: kilo\n    state_dir: ${JSON.stringify(stateDir)}\n    state_pattern: kilo.db\n`) +
+        worker('other', ''),
+      'utf8',
+    );
+    for (const [file, id] of [['opencode.db', SID], ['kilo.db', 'ses_localkilo']]) {
+      const db = new Database(join(stateDir, file));
+      db.exec('CREATE TABLE session (id TEXT PRIMARY KEY, time_archived INTEGER)');
+      db.prepare('INSERT INTO session (id, time_archived) VALUES (?, NULL)').run(id);
+      db.close();
+    }
+  });
+
+  afterEach(async () => {
+    await flushLog();
+    if (prevPaHome === undefined) delete process.env.PA_HOME;
+    else process.env.PA_HOME = prevPaHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const at = (session_id: string, worker: string): ThreadSessionInfo => ({ session_id, worker, started_at: new Date().toISOString() });
+
+  it('the loaded config keeps stream_dialect, and the run surfaces its session id mid-run and at completion', async () => {
+    const config = await loadConfig();
+    const worker = config.workers.find((w) => w.name === 'localoc');
+    assert.ok(worker);
+    assert.equal(worker.stream_dialect, 'kilo');
+    const seen: Array<[string, string]> = [];
+    const run = await executeWorker(worker, 'hi', { timeout: 30, suppressExitAlert: true, onSessionId: (id, w) => seen.push([id, w]) });
+    assert.deepEqual(seen, [[SID, 'localoc']]);
+    assert.equal(run.sessionId, SID);
+    assert.equal(run.output.trim(), 'ALPHA');
+  });
+
+  it('capture keeps the id, the store proves it, and only the same worker resumes with -s', async () => {
+    const got = await captureLaneSession('localoc', { success: true, output: '', exitCode: 0, sessionId: SID }, 'pwa-0_0-th1');
+    assert.ok(got, 'captured');
+    assert.equal(got.worker, 'localoc');
+    assert.equal(got.session_id, SID);
+    assert.equal(await sessionFileExists(got), true);
+    assert.equal(await isLaneSessionValid(got), true);
+    assert.deepEqual(resumeArgsForWorker(got, 'localoc'), ['-s', SID]);
+    assert.equal(resumeArgsForWorker(got, 'other'), undefined);
+    assert.equal(resumeArgsForWorker(got, 'opencode'), undefined);
+    assert.equal(resumeArgsForWorker(got, 'claude'), undefined);
+    assert.equal(await laneSessionTranscriptPath(got), undefined);
+  });
+
+  it('a missing row is not valid (the turn starts fresh); a kilo.db worker reads the kilo store', async () => {
+    assert.equal(await isLaneSessionValid(at('ses_missing', 'localoc')), false);
+    assert.equal(await isLaneSessionValid(at('ses_localkilo', 'localkilo')), true);
+    assert.equal(await isLaneSessionValid(at(SID, 'localkilo')), false);
+  });
+
+  it('fails open: unknown worker or unreadable config keeps the old behaviour', async () => {
+    assert.equal(await captureLaneSession('other', { success: true, output: '', exitCode: 0, sessionId: SID }, 'r'), undefined);
+    rmSync(join(paHomeDir, 'config.yaml'));
+    assert.equal(await captureLaneSession('localoc', { success: true, output: '', exitCode: 0, sessionId: SID }, 'r'), undefined);
+    assert.equal(await isLaneSessionValid(at(SID, 'localoc')), false);
+    assert.deepEqual(buildLaneResumeArgs(at(SID, 'localoc')), ['--resume', SID]);
   });
 });

@@ -57,7 +57,7 @@ export interface KbRoots {
   /** WP-11 (§3.7): `<PA_HOME>/spaces` — a member's domain view resolves the
    * common half and her own half under it. Optional; ''/undefined ⇒ both
    * halves are []. defaultKbRoots() resolves it via pa's knowledge-spaces
-   * resolver (the lazy dist require, the kbSourcesFromSecrets pattern). */
+   * resolver (the lazy dist require, the kbSourcesFile pattern). */
   spacesRoot?: string;
 }
 
@@ -79,7 +79,7 @@ const OPERATOR_BRAIN_DIR_RE = /^-?\d+_\d+$/;
 
 /**
  * The pa knowledge-spaces resolver (WP-11 §3.7) — pa's ONE owner of the
- * spaces layout, loaded lazily from dist (the kbSourcesFromSecrets
+ * spaces layout, loaded lazily from dist (the kbSourcesFile
  * pattern). Null when the build is missing; callers fail closed to [].
  */
 function paSpaces():
@@ -101,28 +101,25 @@ function paSpaces():
 }
 
 /**
- * PA_KB_SOURCES_PATH from `<paHome()>/secrets.env`, parsed by pa's own
- * `parseSecretsEnv` (lazy `pa/dist` require, the settings-models precedent).
- * Only this one key is read; any failure (no build, no file, no key) => ''.
+ * The KB's Sources.md path from pa's `kbSourcesPath` (lazy `pa/dist` require,
+ * the settings-models precedent), so reads and note writes resolve one file.
+ * Without a pa build only the process env is visible.
  */
-function kbSourcesFromSecrets(): string {
+function kbSourcesFile(): string {
   try {
-    const mod = paRequire('../../../pa/dist/src/secrets.js') as {
-      parseSecretsEnv(raw: string): Record<string, string>;
+    const mod = paRequire('../../../pa/dist/src/lib/kb-note.js') as {
+      kbSourcesPath(): string | undefined;
     };
-    const raw = readFileSync(join(paHome(), 'secrets.env'), 'utf8');
-    return mod.parseSecretsEnv(raw)['PA_KB_SOURCES_PATH'] || '';
+    return mod.kbSourcesPath() ?? '';
   } catch {
-    return '';
+    return process.env.PA_KB_SOURCES_PATH ?? '';
   }
 }
 
 export function defaultKbRoots(): KbRoots {
   // Domains ride recall.ts's C10 knob when set (PA_KB_SOURCES_PATH is a FILE;
   // its directory is the KB); unset => no domains.
-  // Unset in the server's own env => the same key from <PA_HOME>/secrets.env
-  // (the server process does not load secrets.env), via pa's parser.
-  const env = process.env.PA_KB_SOURCES_PATH || kbSourcesFromSecrets();
+  const env = kbSourcesFile();
   return {
     topicsDir: join(paHome(), 'topic-brains'),
     // No operator-path fallback: unconfigured => '' (existsSync('') is false,

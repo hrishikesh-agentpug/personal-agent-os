@@ -17,6 +17,7 @@ import { readFile, writeFile, mkdir } from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { createTempPaHome, createTempConfig, createTempSkill, cleanup } from './helpers.js';
+import { MAINTENANCE_JOBS } from '../src/lib/maintenance/registry.js';
 import { writeLog } from '../src/logger.js';
 import type { OperatorActivity } from '../src/lib/operator-activity.js';
 import type { RunMeta } from '../src/types.js';
@@ -139,6 +140,13 @@ describe('catchup x idle gate integration (phase 2, WP-B)', () => {
         'thread-brain-turns': { enabled: false },
         // model-arrival-autopilot: a later runWhen:'idle' registry job, same class (2 !== 1 gated-start envelopes).
         'model-arrival-autopilot': { enabled: false },
+        // flow-pullback (branch-merge-flow, 2026-12-07): the registry's newest runWhen:'idle' job,
+        // same class (2 !== 1 at night on the Mac, 2026-12-07, in the release gate's first full run).
+        // Same disable, same reason.
+        'flow-pullback': { enabled: false },
+        // Every registry job that waits for idle, listed by the registry itself, so that a job added
+        // later can no longer leak a gated-start envelope into this pin.
+        ...Object.fromEntries(MAINTENANCE_JOBS.filter((j) => j.runWhen === 'idle').map((j) => [j.name, { enabled: false }])),
       },
     });
     process.env.PA_IDLE_GATE = '1';

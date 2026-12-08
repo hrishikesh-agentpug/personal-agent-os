@@ -80,7 +80,7 @@ function eodDeps(over: Record<string, unknown> = {}) {
   return { deps: deps as never, lockCalls, releaseCalls, sweepRoots, spawns };
 }
 
-test('G13 two-root end-of-day-commit: one commit per repo, none crossing, lock keys F then P, push argv --repo', async () => {
+test('G13 two-root end-of-day-commit: one commit per repo, none crossing, lock keys F then P, push argv --repo/--flow/--repo-root', async () => {
   sh(F, 'checkout', '-q', '--', '.'); sh(P, 'checkout', '-q', '--', '.');
   dirty(F, 'seed.txt', 'F edit\n');
   dirty(P, 'seed.txt', 'P edit\n');
@@ -99,7 +99,13 @@ test('G13 two-root end-of-day-commit: one commit per repo, none crossing, lock k
   assert.equal(res.touched, 2);
   assert.deepEqual(Object.keys(res.detail!.repos as object), ['framework', 'profile']);
   assert.equal(m.spawns.length, 2);
-  assert.deepEqual(m.spawns.map((s) => s.args.slice(1)), [['--repo', 'framework'], ['--repo', 'profile']]);
+  // Degenerate ref map (this config has no refs block): framework takes the
+  // `--flow release` arm, profile is always `--repo profile --flow backup`; both
+  // carry --repo-root (spec 2.9).
+  assert.deepEqual(m.spawns.map((s) => s.args.slice(1)), [
+    ['--flow', 'release', '--repo-root', F],
+    ['--repo', 'profile', '--flow', 'backup', '--repo-root', P],
+  ]);
   assert.deepEqual(m.spawns.map((s) => s.cwd), [F, P]);
   assert.ok(m.spawns.every((s) => s.args[0] === join(F, 'pa', 'scripts', 'push-cadence.mjs')), 'runner is the framework asset');
 });
@@ -116,7 +122,7 @@ test('G13 two-root: a held F lock skips only F; P still commits under its own ke
   sh(F, 'checkout', '-q', '--', '.');
 });
 
-test('G13 single mode: only the first key, no repoRootFn to the sweep, legacy detail shape, no --repo argv', async () => {
+test('G13 single mode: only the first key, no repoRootFn to the sweep, legacy detail shape, degenerate --flow release argv', async () => {
   dirty(F, 'seed.txt', 'single\n');
   const pBefore = commitCount(P);
   const m = eodDeps({ repoSetFn: ONE });
@@ -125,7 +131,7 @@ test('G13 single mode: only the first key, no repoRootFn to the sweep, legacy de
   assert.deepEqual(m.sweepRoots, [undefined]);
   assert.equal(res.detail!.repos, undefined);
   assert.deepEqual(Object.keys(res.detail!).sort(), ['committed', 'deferred', 'push', 'refId']);
-  assert.deepEqual(m.spawns[0].args, [join(F, 'pa', 'scripts', 'push-cadence.mjs')]);
+  assert.deepEqual(m.spawns[0].args, [join(F, 'pa', 'scripts', 'push-cadence.mjs'), '--flow', 'release', '--repo-root', F]);
   assert.equal(commitCount(P), pBefore, 'the profile repo is never touched in single mode');
 });
 
@@ -154,23 +160,35 @@ test('G13 git-guard fails closed when the repo set cannot resolve', async () => 
 
 // ---- push-flow-resume ----
 
-test('push-flow-resume: script is F-relative, cwd is the repo named by the journal', async () => {
+test('push-flow-resume: the pair dir names --repo/--flow, the script is F-relative, cwd is that pair repo (2.9)', async () => {
   const now = 10_000_000_000;
-  const mk = (repo: string | undefined) => ({
-    readdirFn: (() => ['r.json']) as never,
-    readFileFn: (() => JSON.stringify({ runId: 'r1', status: 'running', startedAtMs: now - 3_600_000, heartbeatAtMs: now - 3_000_000, ...(repo ? { repo } : {}) })) as never,
+  const mk = (pair: string) => ({
+    // Root listing returns pair dir names; the pair dir's own listing returns journals.
+    readdirFn: ((d: string) => (d.endsWith('push-flow-journal') ? [pair] : ['r.json'])) as never,
+    readFileFn: (() => JSON.stringify({ runId: 'r1', status: 'running', startedAtMs: now - 3_600_000, heartbeatAtMs: now - 3_000_000 })) as never,
   });
   const calls: Array<{ args: string[]; cwd: string }> = [];
   const spawnFn = ((_c: string, args: string[], o: { cwd: string }) => { calls.push({ args, cwd: o.cwd }); return { unref() {} }; }) as never;
   const base_ = { spawnFn, paHomeFn: () => join(base, 'home'), nowFn: () => now };
-  await runPushFlowResume({ now } as never, { ...base_, ...mk('profile'), repoSetFn: TWO });
-  await runPushFlowResume({ now } as never, { ...base_, ...mk(undefined), repoSetFn: TWO });
-  await runPushFlowResume({ now } as never, { ...base_, ...mk('profile'), repoSetFn: ONE });
-  assert.deepEqual(calls.map((c) => c.cwd), [P, F, F]);
-  for (const c of calls) {
-    assert.equal(c.args[0], join(F, 'pa', 'scripts', 'push-cadence.mjs'));
-    assert.deepEqual(c.args.slice(1), ['--resume', join(base, 'home', 'push-flow-journal', 'r.json')]);
-  }
+  const journal = (pair: string) => join(base, 'home', 'push-flow-journal', pair, 'r.json');
+
+  await runPushFlowResume({ now } as never, { ...base_, ...mk('profile.backup'), repoSetFn: TWO });
+  await runPushFlowResume({ now } as never, { ...base_, ...mk('framework.release'), repoSetFn: TWO });
+  // A pair whose repo is not in this install's repo set is a skip, never a
+  // dispatch of profile work at the framework root.
+  const orphan = await runPushFlowResume({ now } as never, { ...base_, ...mk('profile.backup'), repoSetFn: ONE });
+
+  assert.deepEqual(calls.map((c) => c.cwd), [P, F]);
+  assert.deepEqual(calls[0]!.args, [
+    join(F, 'pa', 'scripts', 'push-cadence.mjs'),
+    '--repo', 'profile', '--flow', 'backup', '--resume', journal('profile.backup'), '--repo-root', P,
+  ]);
+  assert.deepEqual(calls[1]!.args, [
+    join(F, 'pa', 'scripts', 'push-cadence.mjs'),
+    '--repo', 'framework', '--flow', 'release', '--resume', journal('framework.release'), '--repo-root', F,
+  ]);
+  assert.equal(orphan.touched, 0);
+  assert.equal((orphan.detail as Record<string, unknown>).skipped, 'unknown-repo');
 });
 
 // ---- clobber-sentinel ----

@@ -1103,6 +1103,14 @@ export interface SettingsModelRow {
   key: string;
   label: string;
   enabled: boolean;
+  /** The model picker may offer this row (prompt-model-steering WP3,
+   *  2026-12-06 SPEC §2.4): a live, prefs-enabled row of a worker WITH a
+   *  catalog entry. `false` for retired rows, prefs-disabled rows, and every
+   *  row of a catalog-less worker — that worker takes a bare `{cli}` pick
+   *  only, because the resolver cannot validate a model without candidates.
+   *  Deliberately separate from `enabled` (the block-list toggle) so picker
+   *  reachability never overloads the on/off control. */
+  selectable: boolean;
   sources: SettingsModelSource[];
   /** Pinned by the config's own args — the model work runs on unless told otherwise. */
   is_default: boolean;
@@ -1141,6 +1149,14 @@ export interface SettingsModelWorker {
   priority: number;
   manual_only: boolean;
   enabled: boolean;
+  /** The model picker may offer this worker (prompt-model-steering WP3,
+   *  2026-12-06 SPEC §2.4): a manual_only worker IS selectable ("run when
+   *  picked" — the page's own copy); a prefs-disabled worker is not. Explicit
+   *  rather than inferred from `status` (the `manual-only` chip stays a
+   *  posture label, never a picker gate) and from `enabled` (the block-list
+   *  toggle). Same value as `enabled` today; its own field so the two
+   *  meanings can diverge without a payload shape change. */
+  selectable: boolean;
   status: { kind: WorkerStatusKind; label: string; detail: string | null; until: string | null };
   models: SettingsModelRow[];
   models_total: number;
@@ -1443,11 +1459,23 @@ export async function buildSettingsModelsSnapshot(
       const healthUntil = health.limitedUntil.get(`${worker.id}/${id}`) ?? null;
       const limitedUntil = benchRow !== null ? benchRow.until : healthUntil;
 
+      // Picker reachability (prompt-model-steering WP3, 2026-12-06 SPEC
+      // §2.4): a row is offered when it is live (a worker WITH a catalog
+      // retires everything its live list omits) and prefs-enabled, and the
+      // worker HAS a catalog entry — a catalog-less worker (the qwen4 class)
+      // exposes NO model levels, because the resolver cannot validate a
+      // model without candidates (a bare `{cli}` pick only).
+      const rowSelectable =
+        catalogEntry !== null &&
+        sourceSet.has('cli-catalog') &&
+        isModelEnabled(prefs, worker.id, id);
+
       models.push({
         id,
         key: `${worker.id}/${id}`,
         label: details?.label ?? id,
         enabled: isModelEnabled(prefs, worker.id, id),
+        selectable: rowSelectable,
         sources: [...sourceSet],
         is_default: worker.pinnedModel === id || variants.some((v) => worker.pinnedModel === v),
         free: /free/i.test(id) || details?.free === true,
@@ -1494,6 +1522,10 @@ export async function buildSettingsModelsSnapshot(
       priority: worker.priority,
       manual_only: worker.manualOnly,
       enabled: isCliEnabled(prefs, worker.id),
+      // Picker reachability (prompt-model-steering WP3, 2026-12-06 SPEC
+      // §2.4): a manual_only worker stays selectable — "run when picked" is
+      // the page's own copy — only a prefs-disabled worker is unpickable.
+      selectable: isCliEnabled(prefs, worker.id),
       status: statusFor(worker, cooldown, quota, liveRows.some((m) => m.free && m.enabled)),
       models,
       models_total: liveRows.length,

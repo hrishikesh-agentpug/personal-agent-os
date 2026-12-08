@@ -7,10 +7,8 @@ while the real answer lives entirely in the destination's thread record.
 
 Fixtures reuse ``test_worker_scripts`` conventions (isolated PA_HOME, the real
 route_task.py subprocess against the real extracted TS ledger schema) plus
-hand-written topic-threads/topic-tasks JSON files modelled on the real
-incident shapes recorded in ``projects/voice-inbox/CLAUDE.md`` and the live
-``~/.pa/topic-threads/-1000000000000_20669.json`` record this script was
-built to read.
+hand-written topic-threads/topic-tasks JSON files shaped like the routing
+incident, with fictional names, amounts and dates.
 """
 
 from __future__ import annotations
@@ -61,11 +59,11 @@ def test_ran_yes_via_thread_last_result_voice_task_ids_link(tmp_path, monkeypatc
     _route(tmp_path, monkeypatch)
     _write_threads(tmp_path, {
         "id": "t-1",
-        "title": "Send Credit Card Bill",
-        "goal": "Send the credit card bill for this month to Dovena.",
+        "title": "Send Monthly Statement",
+        "goal": "Send this month's statement to Avery.",
         "status": "done",
         "voiceTaskIds": [tws.TASK_ID],
-        "lastResult": "Done. The bill is ₹48,500 due 7 Oct; WhatsApp draft ready for Dovena.",
+        "lastResult": "Done. The statement is ₹1,000 due 1 January; message draft ready for Avery.",
     })
     _write_topic_tasks(tmp_path)
 

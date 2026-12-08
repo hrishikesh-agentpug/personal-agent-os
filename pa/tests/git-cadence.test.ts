@@ -2,7 +2,8 @@ import './test-env-guard.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CANONICAL_FRAMEWORK_REPO,
+  CANONICAL_FRAMEWORK_REPO_NAME,
+  isCanonicalFrameworkRepo,
   normalizeGitRemote,
   resolveGitWorkflowEnabled,
   resolveGitWorkflowCadence,
@@ -18,7 +19,17 @@ describe('normalizeGitRemote', () => {
     assert.equal(normalizeGitRemote('https://github.com/owner/repo/'), 'github.com/owner/repo');
     assert.equal(normalizeGitRemote('git://github.com/owner/repo.git'), 'github.com/owner/repo');
     // The canonical URL itself round-trips.
-    assert.equal(normalizeGitRemote(`https://${CANONICAL_FRAMEWORK_REPO}.git`), CANONICAL_FRAMEWORK_REPO);
+    assert.equal(normalizeGitRemote('https://github.com/example-owner/personal-agent-os.git'), 'github.com/example-owner/personal-agent-os');
+  });
+
+  it('recognizes the canonical repository under any owner, and nothing else', () => {
+    assert.equal(CANONICAL_FRAMEWORK_REPO_NAME, 'personal-agent-os');
+    assert.equal(isCanonicalFrameworkRepo('github.com/example-owner/personal-agent-os'), true);
+    assert.equal(isCanonicalFrameworkRepo('github.com/someone-else/personal-agent-os'), true);
+    assert.equal(isCanonicalFrameworkRepo('github.com/example-owner/their-pa'), false);
+    assert.equal(isCanonicalFrameworkRepo('github.com/example-owner/personal-agent-os-extra'), false);
+    assert.equal(isCanonicalFrameworkRepo('gitlab.com/example-owner/personal-agent-os'), false);
+    assert.equal(isCanonicalFrameworkRepo('github.com/example-owner'), false);
   });
 
   it('returns null for a local path and an unknown scheme', () => {
@@ -39,7 +50,7 @@ describe('resolveGitWorkflowEnabled', () => {
     assert.equal(own.enabled, false);
     const canonical = resolveGitWorkflowEnabled(
       { enabled: true },
-      `https://${CANONICAL_FRAMEWORK_REPO}.git`,
+      `https://github.com/example-owner/personal-agent-os.git`,
     );
     assert.equal(canonical.enabled, true);
     // Explicit true over a local (null-normalizing) origin also wins.
@@ -50,13 +61,13 @@ describe('resolveGitWorkflowEnabled', () => {
     const own = resolveGitWorkflowEnabled(undefined, 'git@github.com:someone/their-pa.git');
     assert.deepEqual(own, { enabled: true, reason: 'origin is your own repo/fork' });
 
-    const canonical = resolveGitWorkflowEnabled(undefined, `https://${CANONICAL_FRAMEWORK_REPO}`);
+    const canonical = resolveGitWorkflowEnabled(undefined, `https://github.com/example-owner/personal-agent-os`);
     assert.deepEqual(canonical, {
       enabled: false,
       reason: 'origin is the canonical framework repo; automatic commits stay off',
     });
     // Comparison is on normalizeGitRemote of BOTH sides — scp-form canonical matches too.
-    const canonicalScp = resolveGitWorkflowEnabled(undefined, 'git@github.com:coderexpert123/pa-framework.git');
+    const canonicalScp = resolveGitWorkflowEnabled(undefined, 'git@github.com:example-owner/personal-agent-os.git');
     assert.equal(canonicalScp.enabled, false);
 
     const noOrigin = resolveGitWorkflowEnabled(undefined, null);

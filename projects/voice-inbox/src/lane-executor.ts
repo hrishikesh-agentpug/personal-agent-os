@@ -125,6 +125,19 @@ export interface LaneExecutorPa {
    *  OPTIONAL like every seam — absent, no operator-select env key is ever
    *  stamped. */
   operatorSelectEnv?: typeof import('../../../pa/dist/src/lib/routing-provenance.js').operatorSelectEnv;
+  /** prompt-model-steering WP2 (2026-12-06, §2.6/§3.2 edit 4): the bare-pick
+   *  model-source word producer (PA_ROUTING_MODEL_SOURCE — 'prefs-row' |
+   *  'worker-default'). OPTIONAL like every seam — absent, the key is never
+   *  stamped and every dispatch stays byte-identical. */
+  modelSourceEnv?: typeof import('../../../pa/dist/src/lib/routing-provenance.js').modelSourceEnv;
+  /** prompt-model-steering WP2 (2026-12-06): pa's ONE governing-pick rule —
+   *  the newest parseable envelope across the fold (by the ledger created_at
+   *  clock when taskCreatedAt is supplied, else by position). The executor
+   *  calls it on the SAME map it hands decideLaneDispatch, so the RAW
+   *  envelope the operatorSelectEnv stamp receives governs exactly the ask
+   *  the decision answered. OPTIONAL like every seam — absent, the stamp's
+   *  `picked` arg stays undefined (today's two-arg shape). */
+  firstManualSelect?: typeof import('../../../pa/dist/src/lib/model-router/dispatch-decision.js').firstManualSelect;
   /** Phase B (WP-B9): the brain-carry validator, so the lane can APPLY a
    *  decision it was handed instead of asking again. Optional like the four
    *  above — absent, a lane behaves exactly as phase A left it. */
@@ -140,6 +153,16 @@ export interface LaneExecutorPa {
   captureLaneSession?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').captureLaneSession;
   isLaneSessionValid?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').isLaneSessionValid;
   laneResumeArgsFor?: typeof import('../../../pa/dist/src/lib/lane-engine/session-resume.js').resumeArgsForWorker;
+  /** WP2c (2026-12-07): pa's ONE worker-cooldown reader — the availability
+   *  seam the failover cascade's own eligibility already consults
+   *  (rate-limits.ts isWorkerCoolingDown, re-exported from workers.ts).
+   *  OPTIONAL like every seam — absent, captured-session resumes never
+   *  consult availability (today's pre-WP2c behavior, byte-identical). When
+   *  present, a captured session whose worker carries an ACTIVE bench is
+   *  never resumed: the dispatch forks to the fresh prompt (prior result +
+   *  session list) and the fresh-dispatch routing — which honors benches —
+   *  picks the worker. */
+  workerCoolingDown?: typeof import('../../../pa/dist/src/rate-limits.js').isWorkerCoolingDown;
   continueLaneConversation?: typeof import('../../../pa/dist/src/lib/lane-engine/conversation-continuation.js').continueLaneConversation;
   /** SR-WP-D briefing pointer, OPTIONAL like the seams above — absent, no
    *  pointer line is ever added and every spawn stays byte-identical. */
@@ -245,6 +268,9 @@ export interface LaneExecutorPa {
    *  operator's Ecosystem KB. OPTIONAL like every seam: absent, the member
    *  note is refused (fail closed, the plain action notice). */
   appendMemberKbNote?: typeof import('../../../pa/dist/src/lib/kb-note.js').appendMemberKbNote;
+  /** The operator writer's own configured-or-not check: it returns false both
+   *  for an unset path and for a failed write. Absent, every false is a failure. */
+  kbSourcesPath?: typeof import('../../../pa/dist/src/lib/kb-note.js').kbSourcesPath;
 }
 
 /** The worker shape `buildHopExtraArgs` is declared over — derived from the
@@ -277,6 +303,8 @@ export interface LaneExecutorDeps {
   runTurnFn?: (job: LaneDispatch) => Promise<{ output: string; worker: string; parkedBehindTrackedRun?: boolean }>;
   /** Test seam for the question/run_skill subprocesses. */
   spawnFn?: typeof nodeSpawn;
+  /** Test seam: one reply's kb_note wait budget (default KB_NOTE_WAIT_BUDGET_MS). */
+  kbNoteTimeoutMs?: number;
   nowFn?: () => number;
   logFn?: (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => void;
   /** Returns false once the engine is stopping — new claims stop dispatching. */
@@ -287,6 +315,17 @@ export interface LaneExecutorDeps {
    *  off the row). OPTIONAL like every seam — absent, no pick is ever read
    *  and every dispatch is byte-identical. */
   readManualSelects?: (taskIds: readonly string[]) => Promise<Record<string, string | null>>;
+  /** prompt-model-steering WP2 (2026-12-06): ledger `created_at` per task id
+   *  (ISO string or epoch-ms), read from the SAME vi ledger read that
+   *  supplies readManualSelects. decideLaneDispatch uses it as the fold's
+   *  newest-task clock (verifier F1: landed list order is NOT canonical —
+   *  steer folds file ids newest-first, joins oldest-first — so the position
+   *  fallback silently mis-picks the governing pick on those paths). THE
+   *  WIRING MANDATE: without a caller that supplies this, WP1's clock-driven
+   *  fold governance is dead code in production — every steer fold stays on
+   *  the position fallback. OPTIONAL like every seam — absent, the ask
+   *  carries no taskCreatedAt and the dispatch is byte-identical. */
+  readTaskCreatedAt?: (taskIds: readonly string[]) => Promise<Record<string, string | number>>;
 }
 
 export type LaneLog = (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => void;
@@ -824,6 +863,19 @@ export async function prepareLaneDispatch(
       manualSelects = undefined;
     }
   }
+  // prompt-model-steering WP2 (2026-12-06): the fold's newest-task clock, from
+  // the SAME ledger read family as the pick map above (same open/read/close,
+  // same tenant resolution, same fail-open posture — a throwing read is a
+  // clock-less ask, which is exactly the position fallback WP1 documented).
+  let taskCreatedAt: Record<string, string | number> | undefined;
+  if (deps.readTaskCreatedAt !== undefined && job.task_ids.length > 0) {
+    try {
+      taskCreatedAt = await deps.readTaskCreatedAt(job.task_ids);
+    } catch (err) {
+      log('warn', `task created_at read failed for ${resource}: ${(err as Error).message}`, { resource, key: job.key });
+      taskCreatedAt = undefined;
+    }
+  }
   if (deps.pa.decideLaneDispatch !== undefined && deps.pa.loadDispatchConfig !== undefined) {
     try {
       decision = await deps.pa.decideLaneDispatch({
@@ -834,6 +886,12 @@ export async function prepareLaneDispatch(
         // Operator model select (SPEC §1.9): the raw JSON-TEXT map — WP-C's
         // first-seen carrier rule decides which pick governs the folded group.
         ...(manualSelects !== undefined ? { manualSelects } : {}),
+        // prompt-model-steering WP2 (2026-12-06): the ledger created_at clock
+        // for the same ids — the newest-task clock when present, else the
+        // position fallback. THE LIVE-WIRING LINE for WP1's fold governance.
+        ...(taskCreatedAt !== undefined && Object.keys(taskCreatedAt).length > 0
+          ? { taskCreatedAt }
+          : {}),
         // Phase B: a validated carry REPLACES the ask — one work item, one
         // classification. An unusable carry (validator returned undefined)
         // simply leaves it off, and the lane asks exactly as before.
@@ -869,6 +927,16 @@ export async function prepareLaneDispatch(
   // operatorSelect word. Undefined on every no-pick row, so everything below
   // stays byte-identical.
   const pickApplied = decision?.manualSelect;
+  // prompt-model-steering WP2 (2026-12-06, §3.2 edit 4): the GOVERNING RAW
+  // envelope — pa's firstManualSelect run over the SAME map + clock the ask
+  // received, so the provenance stamp's `picked` arg is exactly the pick the
+  // decision governed (never a sibling's). Undefined when no map/clock seam
+  // exists, the fold had no parseable pick, or the pa seam is absent — in
+  // every case the stamp below degrades to today's two-arg shape.
+  const governingRaw =
+    manualSelects !== undefined && deps.pa.firstManualSelect !== undefined
+      ? deps.pa.firstManualSelect(manualSelects, job.task_ids, taskCreatedAt)
+      : undefined;
   // The decision owns `preferredWorker` when it exists (`rule` = a pin served);
   // without a decision the lane keeps today's `topic_defaults[key]` rule.
   // Operator model select (SPEC §1.10, Correction 6): the CHAIN path's pick
@@ -930,6 +998,9 @@ export async function prepareLaneDispatch(
       : [{ worker: resume.session.worker, session_id: resume.session.session_id, started_at: resume.session.started_at }];
     const seenWorkers = new Set<string>();
     const listed: ListedSession[] = [];
+    // WP2c F3 (2026-12-07): the sessions the bench dropped from the attach
+    // set, for the truthful outcome line after headOwn resolves.
+    const coolingSkipped: Array<{ worker: string; session_id: string }> = [];
     for (const e of lineage) {
       if (seenWorkers.has(e.worker)) continue;
       seenWorkers.add(e.worker);
@@ -956,7 +1027,39 @@ export async function prepareLaneDispatch(
       }
       const paLog = copy !== undefined && copy !== hint ? copy : undefined;
       listed.push({ worker: e.worker, session_id: e.session_id, ...(hint ? { hint } : {}), ...(paLog ? { paLog } : {}) });
-      if (await isValid(session, workdir).catch(() => false)) validSessions.push(session);
+      if (await isValid(session, workdir).catch(() => false)) {
+        // WP2c (2026-12-07): a captured session whose OWN worker carries an
+        // active bench is never RESUMED — resuming is what re-drove a
+        // quota-benched worker (operator-observed: a 7-day-window claude
+        // bench kept being retried through its captured session, because a
+        // session's existence was the only resume gate). The entry STAYS in
+        // `listed` (the prompt's reading list and digests are unaffected) and
+        // only drops from the resume-args attach set: with the head's own
+        // session gone the dispatch forks to the fresh prompt (prior result +
+        // the session list), and the fresh-dispatch routing — which honors
+        // benches via runWithFailover's eligibility — picks the worker.
+        // Fail-open: a thrown check reads as not-cooling (byte-identical
+        // resume); a store-unreadable fault inside the seam itself reads as
+        // cooling, the seam's own fail-closed-per-worker posture — the same
+        // posture the fresh dispatch applies, so both paths agree on unknown.
+        let cooling = false;
+        if (deps.pa.workerCoolingDown !== undefined) {
+          try {
+            cooling = await deps.pa.workerCoolingDown(e.worker);
+          } catch {
+            cooling = false;
+          }
+        }
+        if (cooling) {
+          // F3 (2026-12-07): the prompt outcome is not yet known here — a
+          // lineage sibling may still be attached (the dispatch stays on the
+          // resumed-prompt path). The FACT is logged now; the outcome word
+          // rides the summary line after headOwn resolves below.
+          coolingSkipped.push({ worker: e.worker, session_id: e.session_id });
+        } else {
+          validSessions.push(session);
+        }
+      }
     }
     // No decision (or no chain) = the ask never happened, so the router's order
     // is unknown: the pin, else the session's own CLI, is the only honest head.
@@ -967,6 +1070,18 @@ export async function prepareLaneDispatch(
       validSessions.find((s) => s.worker === worker && resumeArgsFor(s, worker) !== undefined)
         ?? validSessions.find((s) => resumeArgsFor(s, worker) !== undefined);
     const headOwn = ownFor(head);
+    // WP2c F3: the ONE truthful outcome line — which captured sessions the
+    // bench dropped from the attach set, and what the dispatch actually does
+    // about it (a sibling attached and the resumed prompt stays, or no
+    // sibling and the turn forks to the fresh prompt). Never claims "forks
+    // fresh" when the prompt did not fork.
+    if (coolingSkipped.length > 0) {
+      const skipped = coolingSkipped.map((s) => `${s.worker} session ${s.session_id}`).join(', ');
+      log('info', headOwn !== undefined
+        ? `resume attach skipped for ${skipped} (active bench) — ${headOwn.worker} session ${headOwn.session_id} stays attached (WP2c)`
+        : `resume attach skipped for ${skipped} (active bench) — no resumable sibling stays, the turn forks to the fresh prompt (WP2c)`,
+      { resource, key: job.key, skipped: coolingSkipped, attached: headOwn ?? undefined });
+    }
     // Follow-ups v2: digest other sessions' history into the prompt — newest
     // first within the budget. `since` = only what happened after the given
     // time (the resuming CLI's own last run), when the history is dated.
@@ -1108,6 +1223,24 @@ ${resume.drainedText}`,
         // display-only, never a provenance claim); a worker with no model knob
         // resolves to nothing and stays empty.
         const worker = w as PaWorkerConfig;
+        // Item 1 (2026-12-07) + follow-up: the decision marks a RESOLVED pick
+        // whose worker was UNAVAILABLE at decision time (cooling per the
+        // cascade gate, constraint ban) — the honor stamp must say
+        // 'unavailable', which is exactly what operatorSelectEnv produces
+        // when the carrier is absent but the raw envelope is present. But the
+        // marker is DECISION-time truth: a cooldown expiring between the
+        // consult and the cascade attempt makes the pick's worker
+        // legitimately SERVED after all. The serving hop that IS the pick's
+        // worker therefore prefers the honor comparison — actual == pick
+        // stamps 'operator' — and the marker only wins on a hop that is NOT
+        // the pick's worker. The cleared carrier changes ONLY the provenance
+        // word: pickApplied still drives the pin-path tunables/argv/
+        // preferredWorker below, byte-identical.
+        const pickUnavailableHere =
+          decision?.manualSelectUnavailable === true
+          && pickApplied !== undefined
+          && w.name !== pickApplied.cli;
+        const pickForStamp = pickUnavailableHere ? undefined : pickApplied;
         // Operator model select (SPEC §1.10): on the pin path the pick's
         // model/effort ride ahead of the lane's topic_defaults; under a bag
         // the HOP stays the authority for this hop's model/effort.
@@ -1129,9 +1262,30 @@ ${resume.drainedText}`,
             : {}),
           // Operator model select (SPEC §1.10): the PER-HOP word — a failed
           // hop-1 stamp cannot survive a serving hop-2 (last-event-wins lands
-          // the SERVING hop's word).
-          ...(pickApplied !== undefined && deps.pa.operatorSelectEnv !== undefined
-            ? deps.pa.operatorSelectEnv(pickApplied, { worker: w.name, model, effort })
+          // the SERVING hop's word). prompt-model-steering WP2 (2026-12-06):
+          // the governing RAW envelope rides as the third arg, so a parseable
+          // pick that did not RESOLVE stamps 'unavailable' — the honest
+          // why-not — instead of nothing. The gate admits the unresolved case
+          // (pickApplied undefined, governingRaw present); both absent keeps
+          // today's no-key shape. Item 1 (2026-12-07): a pick the decision
+          // marked UNAVAILABLE (resolved, but the cascade/router cannot serve
+          // its worker — cooling, ban) clears the carrier, so the word is
+          // 'unavailable', never the lying 'overridden'.
+          ...(deps.pa.operatorSelectEnv !== undefined &&
+          (pickForStamp !== undefined || governingRaw !== undefined)
+            ? deps.pa.operatorSelectEnv(pickForStamp, { worker: w.name, model, effort }, governingRaw)
+            : {}),
+          // prompt-model-steering WP2 (2026-12-06, §2.6): the BARE-pick
+          // model-source word — why the model on a pick that named no model is
+          // what it is ('prefs-row' | 'worker-default'). Rides ONLY bare picks
+          // (a named model is its own source, covered by the word above), and
+          // only on a hop the pick governed (follow-up: a hop the marker
+          // cleared is not such a hop). Absent seam ⇒ no key, byte-identical.
+          ...(pickForStamp !== undefined &&
+          governingRaw !== undefined &&
+          governingRaw.model === undefined &&
+          deps.pa.modelSourceEnv !== undefined
+            ? deps.pa.modelSourceEnv(pickForStamp.modelSource)
             : {}),
           // WP-5 member stamps (spec §3.3 stamp site; §6 WP-5 item 3): on a
           // member dispatch ONLY — the tenant id (the WP-8/WP-9 fence
@@ -1250,6 +1404,47 @@ function noticeFor(type: string): string {
   return `_(action '${type}' is not available on this lane)_`;
 }
 
+/** Plain wording shared by both lanes: no action names, ids or paths, and
+ *  never the note text. */
+export const KB_NOTE_FAILED_NOTICE = '_(The note could not be saved.)_';
+
+/** How long the actions step waits for kb_note writes, all of one reply's
+ *  notes together, so a stuck disk cannot stack one wait per note. The pa
+ *  writer's lock retries back off for about 31 s before it gives up on its
+ *  own, so the bound sits above that and the turn's completion is never held
+ *  indefinitely. */
+const KB_NOTE_WAIT_BUDGET_MS = 45_000;
+const KB_NOTE_TIMED_OUT = 'the write timed out';
+const KB_NOTE_REPORTED_FAILURE = 'the writer reported failure';
+
+/** Set once the unconfigured operator KB has been logged: it is a setting, so
+ *  one line per process says all there is to say. */
+let kbNotesOffLogged = false;
+
+/** Await one kb_note write. Returns null when saved, else a fixed reason word
+ *  for the log (an error message could echo the note). Never throws. With no
+ *  time left the write still starts but is not awaited. An abandoned write is
+ *  not cancelled, so it may still land late. */
+async function kbNoteWriteFailure(write: () => Promise<boolean>, timeoutMs: number): Promise<string | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    if (timeoutMs <= 0) {
+      write().catch(() => {});
+      return KB_NOTE_TIMED_OUT;
+    }
+    return await Promise.race([
+      write().then((saved) => (saved ? null : KB_NOTE_REPORTED_FAILURE)),
+      new Promise<string>((resolvePromise) => {
+        timer = setTimeout(() => resolvePromise(KB_NOTE_TIMED_OUT), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return 'the writer threw';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Parse + execute a lane turn's terminal PA_META envelope. Accepted types run
  * through the SAME machinery the task lane uses; every other type produces
@@ -1270,6 +1465,8 @@ export async function runPwaMetaActions(
   // question, fired run_skill — the run_skill arming the bot's reply-send seam
   // cannot see is visible here).
   let followUpArmed = false;
+  // Only time spent waiting on kb_note writes counts against it.
+  let kbNoteBudgetMs = deps.kbNoteTimeoutMs ?? KB_NOTE_WAIT_BUDGET_MS;
   const home = deps.paHomeDir ?? paHome();
   const repo = deps.repoRoot ?? repoRootFromModule(import.meta.url);
   // The workdir stays the STORE key (suffixed — the member brain dir is
@@ -1413,21 +1610,42 @@ export async function runPwaMetaActions(
       const domain = typeof action.domain === 'string' ? action.domain.trim() : '';
       const note = typeof action.note === 'string' ? action.note.trim() : '';
       if (domain !== '' && note !== '' && domain.length <= 100 && note.length <= 300) {
+        let write: (() => Promise<boolean>) | undefined;
         if (memberLane) {
           // W4 WP-5 (SPEC §3.6, E9): a member note lands in HER space via the
           // member writer — never the operator's Ecosystem KB. The tenant id
           // is derived exactly as the member env stamp derives
           // PA_VOICE_INBOX_TENANT (the store key's own suffix). The writer
           // seam absent is a fail-closed refusal (the plain action notice).
-          if (deps.pa.appendMemberKbNote === undefined) {
+          const appendMember = deps.pa.appendMemberKbNote;
+          if (appendMember === undefined) {
             log('warn', 'kb_note refused: member lane has no member space writer', { key: job.key, resource: job.resource });
             notices.push(noticeFor('kb_note'));
           } else {
             const tenantId = job.key.slice(job.key.indexOf('.') + 1);
-            deps.pa.appendMemberKbNote(tenantId, domain, note).catch(() => {});
+            write = () => appendMember(tenantId, domain, note);
           }
         } else {
-          deps.pa.appendKbNote(domain, note).catch(() => {});
+          write = () => deps.pa.appendKbNote(domain, note);
+        }
+        // Awaited so the turn does not complete ahead of the note, and a lost
+        // note is never silent.
+        if (write !== undefined) {
+          const waitedFrom = performance.now();
+          const failure = await kbNoteWriteFailure(write, kbNoteBudgetMs);
+          // A timer can fire a fraction early; a timeout spends the whole budget.
+          kbNoteBudgetMs = failure === KB_NOTE_TIMED_OUT ? 0 : kbNoteBudgetMs - (performance.now() - waitedFrom);
+          if (failure !== null) {
+            const notesOff = !memberLane && failure === KB_NOTE_REPORTED_FAILURE
+              && deps.pa.kbSourcesPath !== undefined && !deps.pa.kbSourcesPath();
+            if (!notesOff) {
+              log('warn', `kb_note not saved: ${failure}`, { action: type, key: job.key, resource: job.resource });
+            } else if (!kbNotesOffLogged) {
+              kbNotesOffLogged = true;
+              log('info', 'kb_note: notes are off (no knowledge-base path is configured)', { action: type, key: job.key, resource: job.resource });
+            }
+            notices.push(KB_NOTE_FAILED_NOTICE);
+          }
         }
       }
       continue;
@@ -1436,15 +1654,46 @@ export async function runPwaMetaActions(
       const skillName = typeof action.skill === 'string' ? action.skill : '';
       if (/^[a-zA-Z0-9_-]+$/.test(skillName) && !deps.pa.PA_META_PROTECTED_SKILLS.has(skillName)) {
         followUpArmed = true;
+        // Operator decision A4 (2026-12-07): the spawned `pa run` is a
+        // conversation deliverable — the governing operator pick (the fold's
+        // newest, pa's firstManualSelect rule over the SAME tasks.manual_select
+        // snapshots the lane dispatch itself used) rides PA_MANUAL_SELECT, so
+        // run.ts forwards it into decideSkillDispatch and stamps the same
+        // provenance vocabulary a lane turn stamps. Child-spawn env rule
+        // (2026-11-01): with NO pick the key is DELETED from the child env, so
+        // a stale outer pick (this process's own env) can never leak into a
+        // run it does not govern. Fail-open: a throwing read is a no-pick
+        // spawn — today's env.
+        let skillPickEnv: string | undefined;
+        try {
+          const picks = await deps.readManualSelects?.(job.task_ids);
+          if (picks !== undefined && deps.pa.firstManualSelect !== undefined) {
+            let clock: Record<string, string | number> | undefined;
+            try {
+              clock = await deps.readTaskCreatedAt?.(job.task_ids);
+            } catch {
+              clock = undefined;
+            }
+            const gov = deps.pa.firstManualSelect(picks, job.task_ids, clock);
+            if (gov !== undefined) skillPickEnv = JSON.stringify(gov);
+          }
+        } catch {
+          skillPickEnv = undefined;
+        }
+        const childEnv: Record<string, string | undefined> = { ...process.env };
+        if (skillPickEnv !== undefined) childEnv.PA_MANUAL_SELECT = skillPickEnv;
+        else delete childEnv.PA_MANUAL_SELECT;
         // task-executor's fire-and-forget spawn shape: a spawned skill is a
         // fresh dispatch on the default cascade — the lane's own pin already
-        // rode THIS dispatch.
+        // rode THIS dispatch; the conversation's operator pick rides with it
+        // (A4).
         spawnFn('pa', ['run', skillName], {
           cwd: repo,
           detached: true,
           stdio: 'ignore',
           shell: true,
           windowsHide: true,
+          env: childEnv,
         })
           .on('error', (err: Error) => {
             log('warn', `fire-and-forget pa run failed: ${err.message}`, { skill: skillName, resource: job.resource });

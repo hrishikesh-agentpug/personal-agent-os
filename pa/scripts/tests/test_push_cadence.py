@@ -48,10 +48,14 @@ class PushCadenceTestCase(unittest.TestCase):
         self.log = self.pa_home / 'push-cadence-last-run.log'
         self.push_marker = self.tmp / 'push-marker.txt'
         self.notify_marker = self.tmp / 'notify-marker.txt'
+        self.status_marker = self.tmp / 'status-marker.txt'
+        self.config_file = self.tmp / 'flow-config.json'
         self.sha0 = None   # pushed to origin
         self.sha1 = None   # local HEAD (ahead) unless synced
         self._init_repos()
         self.notify_shim = self._write_notify_shim()
+        self.pa_shim = self._write_pa_shim()
+        self._set_config()
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -112,7 +116,24 @@ class PushCadenceTestCase(unittest.TestCase):
             "pathlib.Path(os.environ['NOTIFY_MARKER']).open('a', encoding='utf-8')"
             ".write(json.dumps(rec) + '\\n')\n",
             encoding='utf-8')
-        return f'python -X utf8 "{shim}"'
+        return f'"{sys.executable}" -X utf8 "{shim}"'
+
+    def _write_pa_shim(self) -> str:
+        """Stand-in for `pa` behind PA_PUSH_FLOW_PA_CMD: answers `flow config --json` from
+        $PA_SHIM_CONFIG and records `flow status set ...` lines in $STATUS_MARKER."""
+        shim = self.tmp / 'pa_shim.py'
+        shim.write_text(
+            "import os, pathlib, sys\n"
+            "a = sys.argv[1:]\n"
+            "if a[:3] == ['flow', 'config', '--json']:\n"
+            "    print(pathlib.Path(os.environ['PA_SHIM_CONFIG']).read_text(encoding='utf-8'))\n"
+            "    sys.exit(0)\n"
+            "if a[:3] == ['flow', 'status', 'set']:\n"
+            "    pathlib.Path(os.environ['STATUS_MARKER']).open('a', encoding='utf-8').write(' '.join(a) + chr(10))\n"
+            "    print('FLOW STATUS SET machine=mac phase=' + a[a.index('--phase') + 1])\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n", encoding='utf-8')
+        return f'"{sys.executable}" -X utf8 "{shim}"'
 
     def _write_shim_file(self, body: str) -> Path:
         """A fake push child script: marks started, runs `body`, marks
@@ -129,7 +150,7 @@ class PushCadenceTestCase(unittest.TestCase):
     def _write_push_shim(self, body: str) -> str:
         """The same fake as a shell STRING command (the original seam form)."""
         shim = self._write_shim_file(body)
-        return f'python -X utf8 "{shim}"'
+        return f'"{sys.executable}" -X utf8 "{shim}"'
 
     def _push_marker_only(self) -> str:
         return self._write_push_shim('pass')
@@ -168,22 +189,43 @@ class PushCadenceTestCase(unittest.TestCase):
         self.state.write_text(json.dumps(doc), encoding='utf-8')
         return doc
 
-    def _run(self, push_cmd=None, extra_env=None, extra_args=None, script=None):
+    def _set_config(self, **over):
+        """The `pa flow config --json` answer of the injected pa shim (default: a degenerate map)."""
+        refs = {'machine': 'main', 'private_remote': 'origin', 'machine_branch': 'main',
+                'public_remote': 'origin', 'merge_branch': 'main', 'release_branch': 'main'}
+        flow = {'disk_floor_gb': 8}
+        degenerate = True
+        for k, v in over.items():
+            if k == 'degenerate':
+                degenerate = v
+            elif k == 'flow':
+                flow.update(v)
+            else:
+                refs[k] = v
+        doc = {'refs': refs, 'flow': flow, 'degenerate': degenerate, 'paHome': str(self.pa_home),
+               'trunk': str(self.repo)}
+        self.config_file.write_text(json.dumps(doc), encoding='utf-8')
+
+    def _run(self, push_cmd=None, extra_env=None, extra_args=None, script=None, pair_files=False):
         env = os.environ.copy()
         for k in list(env):
             if k.startswith('PA_PUSH_CADENCE_') or k.startswith('PA_PUSH_FLOW_'):
                 env.pop(k)  # never leak outer injection seams into the child
         env.update({
             'PA_PUSH_CADENCE_REPO': str(self.repo),
-            'PA_PUSH_CADENCE_STATE': str(self.state),
-            'PA_PUSH_CADENCE_LOG': str(self.log),
             'PA_PUSH_CADENCE_NOTIFY_CMD': self.notify_shim,
+            'PA_PUSH_FLOW_PA_CMD': self.pa_shim,
+            'PA_SHIM_CONFIG': str(self.config_file),
+            'STATUS_MARKER': str(self.status_marker),
             'NOTIFY_MARKER': str(self.notify_marker),
             'PUSH_MARKER': str(self.push_marker),
             'BARE_PATH': str(self.origin),
             'PA_HOME': str(self.pa_home),
             'PYTHONUTF8': '1',
         })
+        if not pair_files:
+            env['PA_PUSH_CADENCE_STATE'] = str(self.state)
+            env['PA_PUSH_CADENCE_LOG'] = str(self.log)
         if push_cmd:
             env['PA_PUSH_CADENCE_PUSH_CMD'] = push_cmd
         env.update(extra_env or {})
@@ -272,7 +314,7 @@ class PushCadenceTestCase(unittest.TestCase):
         self.assertEqual(len(pages), 1)  # ONE page
         argv = pages[0]['argv']
         self.assertEqual(argv[argv.index('--subject') + 1], 'Daily push failed')
-        self.assertEqual(argv[argv.index('--dedup-key') + 1], 'push-cadence-failed')
+        self.assertEqual(argv[argv.index('--dedup-key') + 1], 'push-cadence-failed:framework:release')
         self.assertEqual(argv[argv.index('--severity') + 1], 'warn')
         self.assertIn('_Ref: s-', pages[0]['body'])
         self.assertEqual(st['refId'], pages[0]['body'].split('_Ref: ')[1][:14])
@@ -392,107 +434,6 @@ class PushCadenceTestCase(unittest.TestCase):
         self.assertFalse(st['inFlight'])
 
     # ---- pgsh helpers ---------------------------------------------------
-
-    def _ask_sent_line(self, to='owner-session@bus-x', token='pgsh-0123456789ab',
-                       ref='s-0123456789ab'):
-        """The push-ask-wait helper's §4.B ASK-SENT stdout line, as it lands
-        in the run log (the helper runs INSIDE the push child)."""
-        doc = {
-            'to': to, 'from': 'push-skill@bus-x', 'token': token,
-            'deadline': '2026-11-19T10:40:00.000Z', 'paths': 2,
-            'gateSha': 'abc123456789', 'refId': ref,
-        }
-        return 'ASK-SENT: ' + json.dumps(doc)
-
-    def _asked_m1_line(self, addr='owner-session@bus-x'):
-        """The push skill's §4.C M1 Step-5 report line (asked, no fix)."""
-        return (f'⚠️ push: asked {addr} to fix 2 gate path(s) '
-                '(deadline 2026-11-19T10:40:00.000Z); no fix landed by the '
-                'deadline — NOT pushed.')
-
-    def _push_asked_no_fix(self):
-        """Gate red after an ask: M1 marker + the helper's ASK-SENT line, no
-        push (the origin stays behind — landing check disagrees)."""
-        return self._write_push_shim(
-            f"print({self._asked_m1_line()!r})\nprint({self._ask_sent_line()!r})")
-
-    def _push_asked_but_landed(self):
-        """Asked, then a handoff fix landed and the re-run went green: the
-        child really pushes AND prints the ASK-SENT line."""
-        return self._write_push_shim(
-            "import os, subprocess\n"
-            "subprocess.run(['git', 'push', 'origin', 'main'],\n"
-            "               cwd=os.environ['PA_PUSH_CADENCE_REPO'], check=True)\n"
-            f"print({self._ask_sent_line()!r})")
-
-    # ---- P13: asked-deferred (asked, no fix by deadline) -----------------
-
-    def test_p13_asked_deferred_classifies_ladder_page_detail_lastask(self):
-        self._seed_state()
-        res = self._run(push_cmd=self._push_asked_no_fix())
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        st = self._read_state()
-        self.assertEqual(st['lastOutcome'], 'asked-deferred')
-        self.assertEqual(st['consecutiveFailures'], 1)  # failure class
-        pages = self._notifies()
-        self.assertEqual(len(pages), 1)  # ONE page
-        argv = pages[0]['argv']
-        self.assertEqual(argv[argv.index('--subject') + 1], 'Daily push failed')
-        self.assertEqual(argv[argv.index('--severity') + 1], 'warn')
-        # the page/detail names the asked session
-        self.assertIn('owner-session@bus-x', st['detail'])
-        self.assertIn('owner-session@bus-x', pages[0]['body'])
-        # lastAsk recorded from the child's ASK-SENT line
-        self.assertIn('lastAsk', st)
-        self.assertIsNotNone(st['lastAsk'])
-        self.assertEqual(st['lastAsk']['to'], 'owner-session@bus-x')
-        self.assertEqual(st['lastAsk']['token'], 'pgsh-0123456789ab')
-        self.assertEqual(st['lastAsk']['refId'], 's-0123456789ab')
-        self.assertTrue(st['lastAsk']['deadline'])  # ISO string carried
-        self.assertTrue(st['lastAsk']['recordedAt'])  # now-ISO, wrapper-stamped
-        self.assertFalse(st['inFlight'])
-
-    # ---- P14: asked + retried + landed ⇒ pushed, ladder reset, NO page ---
-
-    def test_p14_asked_but_landed_is_pushed_reset_no_page_lastask_kept(self):
-        self._seed_state(consecutiveFailures=3)
-        res = self._run(push_cmd=self._push_asked_but_landed())
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        st = self._read_state()
-        self.assertEqual(st['lastOutcome'], 'pushed')  # landing authoritative
-        self.assertEqual(st['consecutiveFailures'], 0)  # ladder reset
-        self.assertEqual(st['lastPushedSha'], self.sha1[:12])
-        self.assertEqual(self._notifies(), [])  # NO page on the success row
-        self.assertIsNotNone(st['lastAsk'])  # the ask story survives
-        self.assertEqual(st['lastAsk']['to'], 'owner-session@bus-x')
-
-    # ---- P15: malformed ASK-SENT JSON ⇒ lastAsk null, classification fine -
-
-    def test_p15_malformed_ask_sent_line_is_failsafe_null(self):
-        self._seed_state()
-        bad = 'ASK-SENT: not-json{'
-        res = self._run(push_cmd=self._push_prints(f'{bad}\n{GATE_MARKER}'))
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        st = self._read_state()
-        self.assertEqual(st['lastOutcome'], 'gate-failed')  # unaffected
-        self.assertIn('lastAsk', st)  # schema v2 key present
-        self.assertIsNone(st['lastAsk'])  # malformed ⇒ null, never a crash
-
-    # ---- P16: a seeded v1 state (no lastAsk key) is tolerated -------------
-
-    def test_p16_v1_state_without_lastask_key_runs_and_gets_lastask(self):
-        # _seed_state writes the exact v1 doc — no lastAsk key.
-        self._seed_state(consecutiveFailures=2)
-        res = self._run(push_cmd=self._push_asked_but_landed())
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        st = self._read_state()
-        self.assertEqual(st['lastOutcome'], 'pushed')  # run completed
-        self.assertEqual(st['consecutiveFailures'], 0)
-        self.assertIsNotNone(st['lastAsk'])  # lastAsk written on the new run
-        self.assertEqual(st['lastAsk']['to'], 'owner-session@bus-x')
-        self.assertEqual(st['version'], 1)  # v1 stamp survives the merge —
-        # the {...defaultState(), ...doc} spread keeps the doc's own version;
-        # tolerance means the old shape never breaks the run.
 
     # ---- P12: the REAL array command shape (first-real-run crash, 2026-11-19)
 
@@ -792,6 +733,222 @@ class PushCadenceTestCase(unittest.TestCase):
         self.assertEqual(st['lastPushedSha'], self.sha1[:12])
         self.assertEqual(st['consecutiveFailures'], 1)
         self.assertEqual(len(self._notifies()), 1)
+
+
+    # ==================== branch-merge-flow WP-16 (2026-12-05): pairs, backup, release ====================
+
+    def _add_private_remote(self, branch='mac'):
+        """A bare `private` remote and a local machine branch (the framework backup fixture)."""
+        self.private = self.tmp / 'private'
+        self.private.mkdir()
+        self._git('init', '-b', 'main', '--bare', cwd=self.private)
+        self._git('remote', 'add', 'private', str(self.private))
+        self._git('branch', branch)
+
+    def _bare_ref(self, bare, ref):
+        res = subprocess.run(['git', '--git-dir', str(bare), 'rev-parse', '-q', '--verify', ref],
+                             capture_output=True, text=True)
+        return res.stdout.strip()
+
+    def _pair_state(self, repo='framework', flow='release'):
+        return json.loads((self.pa_home / f'push-cadence-state.{repo}.{flow}.json').read_text(encoding='utf-8'))
+
+    def _release_child(self, line):
+        return self._write_push_shim(f"print({line!r})")
+
+    # ---- P26: the backup flow pushes the machine branch to the private remote ----
+
+    def test_p26_backup_flow_pushes_machine_branch_reads_back_and_sets_status(self):
+        self._add_private_remote('mac')
+        self._set_config(degenerate=False, machine='mac', private_remote='private', machine_branch='mac',
+                         public_remote='public', merge_branch='merge')
+        res = self._run(push_cmd=self._push_marker_only(), extra_args=['--flow', 'backup'], pair_files=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        tip = self._git('rev-parse', 'refs/heads/mac')
+        self.assertEqual(self._bare_ref(self.private, 'refs/heads/mac'), tip)
+        line = f'BACKUP LANDED repo=framework ref=mac tip={tip}'
+        self.assertIn(line, res.stdout)
+        log = (self.pa_home / 'push-cadence-last-run.framework.backup.log').read_text(encoding='utf-8')
+        self.assertIn(line, log)
+        self.assertIn('--phase backup-done', self.status_marker.read_text(encoding='utf-8'))
+        self.assertEqual(self._push_marks(), [])  # no child process: built in, no build, no tests
+        st = self._pair_state('framework', 'backup')
+        self.assertEqual(st['lastOutcome'], 'pushed')
+        self.assertEqual(st['lastPushedSha'], tip[:12])
+        self.assertFalse(st['inFlight'])
+        self.assertEqual(self._notifies(), [])
+        # the release pair stays untouched
+        self.assertFalse((self.pa_home / 'push-cadence-state.framework.release.json').exists())
+
+    def test_p26b_backup_flow_of_the_profile_pushes_origin_and_current_branch_without_status(self):
+        self._git('checkout', '-q', '-b', 'data-branch')
+        res = self._run(extra_args=['--repo', 'profile', '--repo-root', str(self.repo), '--flow', 'backup'],
+                        pair_files=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        tip = self._git('rev-parse', 'HEAD')
+        self.assertEqual(self._bare_ref(self.origin, 'refs/heads/data-branch'), tip)
+        self.assertIn(f'BACKUP LANDED repo=profile ref=data-branch tip={tip}', res.stdout)
+        self.assertFalse(self.status_marker.exists(), 'the profile backup writes no status ref')
+        self.assertEqual(self._pair_state('profile', 'backup')['lastOutcome'], 'pushed')
+
+    def test_p27_backup_flow_below_the_disk_floor_skips_pages_and_pushes_nothing(self):
+        self._add_private_remote('mac')
+        self._set_config(degenerate=False, private_remote='private', machine_branch='mac',
+                         flow={'disk_floor_gb': 8})
+        res = self._run(extra_args=['--flow', 'backup'], pair_files=True,
+                        extra_env={'PA_FLOW_DISK_FREE_GB': '2'})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._bare_ref(self.private, 'refs/heads/mac'), '')
+        st = self._pair_state('framework', 'backup')
+        self.assertEqual(st['lastOutcome'], 'disk-floor')
+        self.assertEqual(st['consecutiveFailures'], 1)
+        pages = self._notifies()
+        self.assertEqual(len(pages), 1)
+        argv = pages[0]['argv']
+        self.assertEqual(argv[argv.index('--dedup-key') + 1], 'push-cadence-failed:framework:backup')
+
+    def test_p28_backup_flow_rejected_push_is_diverged_and_pages(self):
+        self._add_private_remote('mac')
+        # the private branch already holds an unrelated commit: a plain push is non-fast-forward
+        other = self.tmp / 'other'
+        other.mkdir()
+        self._git('init', '-b', 'mac', cwd=other)
+        self._git('config', 'user.email', 'o@example.invalid', cwd=other)
+        self._git('config', 'user.name', 'o', cwd=other)
+        (other / 'x.txt').write_text('x', encoding='utf-8')
+        self._git('add', '-A', cwd=other)
+        self._git('commit', '-m', 'unrelated', '--no-gpg-sign', cwd=other)
+        self._git('push', str(self.private), 'mac:mac', cwd=other)
+        self._set_config(degenerate=False, private_remote='private', machine_branch='mac')
+        res = self._run(extra_args=['--flow', 'backup'], pair_files=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._pair_state('framework', 'backup')['lastOutcome'], 'diverged')
+        self.assertEqual(len(self._notifies()), 1)
+        self.assertNotIn('BACKUP LANDED', res.stdout)
+
+    # ---- P29: per-pair files, the one-time rename, pair isolation ----
+
+    def test_p29_old_single_files_are_renamed_once_to_the_framework_release_names(self):
+        self._init_repos(synced=True)
+        self.pa_home.mkdir(parents=True, exist_ok=True)
+        old_state = self.pa_home / 'push-cadence-state.json'
+        old_state.write_text(json.dumps({'version': 2, 'consecutiveFailures': 4, 'lastDispatchDay': None,
+                                         'lastDispatchAtMs': 0, 'inFlight': False, 'lastOutcome': 'crashed',
+                                         'lastPushedSha': None, 'refId': None, 'detail': ''}), encoding='utf-8')
+        old_log = self.pa_home / 'push-cadence-last-run.log'
+        old_log.write_text('OLD-LOG\n', encoding='utf-8')
+        res = self._run(pair_files=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(old_state.exists())
+        self.assertFalse(old_log.exists())
+        st = self._pair_state()
+        self.assertEqual(st['lastOutcome'], 'nothing-to-push')  # the renamed state was loaded, then run
+        self.assertEqual(st['consecutiveFailures'], 0)          # (it carried 4: reset by the quiet night)
+        self.assertEqual((self.pa_home / 'push-cadence-last-run.framework.release.log').read_text(encoding='utf-8'),
+                         'OLD-LOG\n')
+
+    def test_p29b_pairs_keep_separate_state_logs_and_page_dedup_keys(self):
+        # framework.release fails (gate marker); profile.release lands independently
+        res = self._run(push_cmd=self._push_prints(GATE_MARKER), pair_files=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._pair_state()['lastOutcome'], 'gate-failed')
+        res2 = self._run(push_cmd=self._push_git_push(), pair_files=True,
+                         extra_args=['--repo', 'profile', '--repo-root', str(self.repo)])
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(self._pair_state('profile', 'release')['lastOutcome'], 'pushed')
+        self.assertEqual(self._pair_state()['lastOutcome'], 'gate-failed')  # untouched by the profile run
+        pages = self._notifies()
+        self.assertEqual(len(pages), 1)
+        argv = pages[0]['argv']
+        self.assertEqual(argv[argv.index('--dedup-key') + 1], 'push-cadence-failed:framework:release')
+        self.assertTrue((self.pa_home / 'push-cadence-last-run.profile.release.log').exists())
+
+    def test_p29c_degenerate_remote_and_branch_come_from_the_ref_map_not_origin_main(self):
+        # a degenerate map on a renamed remote and branch: the pre-check must read THAT ref
+        self._git('remote', 'rename', 'origin', 'upstream')
+        self._git('branch', '-m', 'main', 'trunk')
+        self._git('push', 'upstream', f'{self.sha0}:refs/heads/trunk')
+        self._set_config(public_remote='upstream', private_remote='upstream', merge_branch='trunk',
+                         machine_branch='trunk', release_branch='trunk')
+        child = self._write_push_shim(
+            "import os, subprocess\n"
+            "subprocess.run(['git', 'push', 'upstream', 'trunk'], cwd=os.environ['PA_PUSH_CADENCE_REPO'], check=True)\n")
+        res = self._run(push_cmd=child)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        st = self._read_state()
+        self.assertEqual(st['lastOutcome'], 'pushed')
+        self.assertEqual(st['lastPushedSha'], self.sha1[:12])
+        self.assertEqual(self._bare_ref(self.origin, 'refs/heads/trunk'), self.sha1)
+
+    # ---- P30: a non-degenerate release is judged by the runner's terminal line ----
+
+    def test_p30_non_degenerate_release_runs_the_runner_even_when_origin_equals_head(self):
+        self._init_repos(synced=True)   # a degenerate pre-check would end the run as nothing-to-push
+        self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')
+        res = self._run(push_cmd=self._release_child('RELEASE QUIET release=abcdef012345'))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._push_marks(), ['started', 'finished'])  # the runner ran: it prechecks itself
+        st = self._read_state()
+        self.assertEqual(st['lastOutcome'], 'nothing-to-push')
+        self.assertEqual(self._notifies(), [])
+
+    def test_p30b_promoted_and_fixed_promoted_are_pushed_with_the_promoted_sha(self):
+        self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')
+        for kind, extra in (('PROMOTED', ''), ('FIXED-PROMOTED', ' fix=0123456789ab')):
+            self._seed_state(consecutiveFailures=2)
+            line = f'RELEASE {kind} release=abcdef012345..0123456789ab{extra} pullback=done'
+            res = self._run(push_cmd=self._release_child(line), extra_args=['--force'])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            st = self._read_state()
+            self.assertEqual(st['lastOutcome'], 'pushed', kind)
+            self.assertEqual(st['lastPushedSha'], '0123456789ab')
+            self.assertEqual(st['consecutiveFailures'], 0)
+        self.assertEqual(self._notifies(), [])
+
+    def test_p30c_stopped_is_a_failure_and_deferred_is_neutral(self):
+        self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')
+        self._seed_state(consecutiveFailures=1)
+        res = self._run(push_cmd=self._release_child('RELEASE STOPPED reason=privacy-hit'))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        st = self._read_state()
+        self.assertEqual(st['lastOutcome'], 'stopped')
+        self.assertIn('privacy-hit', st['detail'])
+        self.assertEqual(st['consecutiveFailures'], 2)
+        self.assertEqual(len(self._notifies()), 1)
+        self._seed_state(consecutiveFailures=2)
+        res = self._run(push_cmd=self._release_child('RELEASE DEFERRED reason=not-on-ac-power'),
+                        extra_args=['--force'])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        st = self._read_state()
+        self.assertEqual(st['lastOutcome'], 'deferred')
+        self.assertEqual(st['consecutiveFailures'], 2)  # neither ++ nor reset: the runner owns the two-night page
+        self.assertEqual(len(self._notifies()), 1)      # still just the earlier page
+
+    def test_p30d_non_degenerate_release_without_a_terminal_line_is_crashed(self):
+        self._set_config(degenerate=False, public_remote='public', merge_branch='merge', machine_branch='mac')
+        res = self._run(push_cmd=self._release_child('boom'))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._read_state()['lastOutcome'], 'crashed')
+
+    def test_p31_the_ask_helper_is_gone(self):
+        text = _SCRIPT.read_text(encoding='utf-8')
+        self.assertNotIn('ASK-SENT', text)
+        self.assertNotIn('lastAsk', text.replace('delete merged.lastAsk', ''))
+        retired = 'push' + '-ask' + '-wait'
+        self.assertFalse(any(f.name.startswith(retired) for f in _SCRIPT.parent.iterdir()))
+
+    def test_p32_the_runner_child_gets_the_pair_arguments(self):
+        probe = (
+            "import { pathToFileURL } from 'node:url';\n"
+            "const m = await import(pathToFileURL(process.env.PUSHCAD_IMPORT_TARGET).href);\n"
+            "console.log(JSON.stringify(m.DEFAULT_CHILD(['--flow', 'release', '--repo', 'profile']).slice(2)));\n"
+        )
+        env = os.environ.copy()
+        env['PUSHCAD_IMPORT_TARGET'] = str(_SCRIPT)
+        res = subprocess.run(['node', '--input-type=module', '-e', probe], capture_output=True, text=True,
+                             env=env, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout.strip().splitlines()[-1]), ['--flow', 'release', '--repo', 'profile'])
 
 
 if __name__ == '__main__':

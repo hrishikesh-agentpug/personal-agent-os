@@ -55,13 +55,17 @@ A routing row is healed only when exactly one level-matched next-generation cand
   Devin self-exited on the quota refusal on stderr (account-exhausted classified
   06:37:29.940Z); the ~126s wall time merely resembles the 120s default. Verify the kill
   mechanism against the app log, never against wall-clock resemblance. (refute pass 2026-11-12)
-- **`applyManualSelect` is THE one resolver for the operator model pick (2026-11-13 wave) with
-  EXACTLY two call sites**: `routeTurn` (router.ts — the CHAIN path, applied at the RETURN only;
-  the shadow record stays the brain's counterfactual, `stickBreakReason:'manual-select'` stamps
-  only when the pick differs from the incumbent, and the hop override touches ONLY the pinned
-  levels) and `decideLaneDispatch` (dispatch-decision.ts — the PIN/FLOOR path; the pick overrides
-  a surviving lane pin and reorders the rung-3 floor bag AFTER `pinLaunchedByHead`). A third call
-  site is a defect, and the pick NEVER rides BrainCarry or the route-queue line.
+- **`applyManualSelect` is THE one resolver for the operator model pick (2026-11-13 wave); call
+  sites are enumerated, never open (superseded count, A4 2026-12-07)**: `routeTurn` (router.ts —
+  the CHAIN path, applied at the RETURN only; the shadow record stays the brain's counterfactual,
+  `stickBreakReason:'manual-select'` stamps only when the pick differs from the incumbent, and the
+  hop override touches ONLY the pinned levels), `decideLaneDispatch` (dispatch-decision.ts — the
+  PIN/FLOOR path; the pick overrides a surviving lane pin and reorders the rung-3 floor bag AFTER
+  `pinLaunchedByHead`), and — decision A4 (2026-12-07) — `decideSkillDispatch` (skill-dispatch.ts:
+  resolves ONCE when a raw pick exists, hands routeTurn the raw ENVELOPE, and re-orders the
+  rung-3 skill floor bag with hops left `[]`; explicit `commandWorker`/hard-pin arms still
+  outrank the pick, and the no-block arm does NOT apply it — a spec gap to close if the operator
+  wants pick-as-pin there). The pick NEVER rides BrainCarry or the route-queue line.
   `decideLaneDispatch` resolves once per decision but passes TWO shapes deliberately: row 7 hands
   routeTurn the raw ENVELOPE while the decision carries the RESOLVED pick.
 - **Suffix-resolution contract (Ruling 7)**: an (model, effort) pick on a SUFFIX_EFFORT_WORKERS
@@ -75,6 +79,77 @@ A routing row is healed only when exactly one level-matched next-generation cand
   (executor rides `preferredWorker` + the honest stamp). Pins never gate the pick
   (it is the escape class, not a pin); a not-resolvable pick stamps no word at all — 'overridden'
   means resolved-but-drifted, and the resolver's fail-open silence is load-bearing.
+- **The apply-site count is now FOUR across THREE functions (2026-12-06 prompt-model-steering
+  wave, SPEC §3.1 edit 1; skill seam = decision A4, 2026-12-07)**: routeTurn (chain path), the
+  rung-3/floor arm, AND a row-4
+  re-apply AFTER `pinLaunchedByHead` in `decideLaneDispatch` — the G1 fix. A CARRIED row-4
+  turn never reaches routeTurn, so the re-apply is the ONLY application there; on the ask
+  path it is a no-op reorder of what routeTurn already applied. The fourth is the skill floor
+  re-apply in `decideSkillDispatch`; its CALLER wiring is still OPEN — no `pa run` caller can
+  supply `manualSelect` yet (vi's run_skill spawns `pa run` bare; run.ts reads no pick), so the
+  input field is fail-open inert until a transport lands (returned WP2b item). No staging gate — it landed
+  LIVE (the spec's §2.1 `prompt_steering` key was ruled out late; the retired builder's
+  uncommitted config/classifier test edits blocked the shared build for a day — check
+  `git status` on foreign files before trusting a build failure).
+- **`firstManualSelect` is newest-PICK-wins, decided by the LEDGER created_at clock — never
+  by list position (2026-12-06 §3.1 edit 2 + verifier fix F1, anomaly A repro (i))**: list
+  order is provably NON-CANONICAL across producers — the steer-join path files task ids
+  NEWEST-FIRST (`pwa-thread-steer.ts` `appendVoiceTaskIds` `newFirst:true`,
+  `thread-store.ts` prepends) while conversation joins file oldest-first — so the original
+  reverse-scan "newest" was INVERTED on steer folds (it governed by the OLDEST pick). The
+  governing pick now comes from the optional `taskCreatedAt` clock input (ISO string or
+  epoch ms; any real timestamp outranks an unclocked task; ties keep the later position).
+  Fail-open with NO clock: the landed reverse position heuristic (correct for joins, wrong
+  for steer folds) — a steer fold without a clock is the CALLER'S wiring gap (WP2 must
+  supply `taskCreatedAt` from the ledger), never a pa-side guess. Single-pick and all-NULL
+  folds are byte-identical under every rule; NULL-pick tasks never compete regardless of
+  how new their clock says they are.
+- **Alias picks come in TWO pool shapes (2026-12-06 §3.1 edit 3, anomaly A repro (ii))**:
+  claude-shaped catalogs carry alias ids INSIDE `live` (in the candidate pool — verbatim
+  fallback when translation fails); zclaude-shaped catalogs carry only concrete `[1m]` ids
+  in `live`, so the bare alias word is OUTSIDE the pool and is accepted ONLY when it
+  translates (aliasTargets first-target-in-candidates, else the unique live id the alias
+  prefixes). An untranslatable out-of-pool alias is NOT resolvable. Live-catalog check
+  before assuming alias membership: `~/.pa-work/model-catalog.json` on the operator host.
+- **Fill-when-missing + `modelSource` (2026-12-06 §2.6)**: a BARE pick resolves the worker's
+  own default (via `resolveHopModel`, always run now) into `resolved.model` and stamps
+  `modelSource: 'prefs-row' | 'worker-default'` (the word rides ONLY bare picks);
+  `applyManualSelect` fills a hop's model ONLY when it would carry none — an existing hop
+  model is never re-pinned. `operatorSelectEnv` therefore treats a model with modelSource
+  set as NOT pinned (no comparison) — comparing the filled default would stamp `overridden`
+  on honored worker picks (the judgment call; flag if the panel disagrees). The prefs-key
+  builder (`modelPrefKey`) currently lives in manual-select.ts because model-prefs.ts is
+  outside the wave's ownership — its `isModelEnabled` builds the same `${cli}/${model}`
+  inline; consolidate onto one exported builder when that file's owner lands it.
+- **`'unavailable'` osel word (2026-12-06 §2.5)**: `operatorSelectEnv(pick, actual, picked?)`
+  stamps it when the raw envelope existed but nothing resolved (ban/bench/prefs/
+  catalog-less model) — previously an honest why-not was impossible. `ROUTING_MODEL_SOURCE_WORDS`
+  + `modelSourceEnv` (PA_ROUTING_MODEL_SOURCE) are new single producers in
+  routing-provenance.ts; the ledger column `router_model_source` (schema v31) is WP2's.
+- **Resolved-but-unservable pick ⇒ the marker, not `overridden` (2026-12-07 item 1)**: both
+  decision seams consult the cascade's own availability for a RESOLVED pick's worker
+  (`decideLaneDispatch` via `pickAvailabilityFn`, default inverted `isWorkerCoolingDown`;
+  `decideSkillDispatch` via the same health snapshot the rung-3 floor reads) plus the
+  constraint-ban set, and set `manualSelectUnavailable: true` — the realizer then clears
+  the stamp carrier so `operatorSelectEnv(_, actual, raw)` says `unavailable`, never the
+  lying `overridden`. Dispatch behavior is untouched (the pick still heads the bag; the
+  cascade skips it as before) and the marker rides every row that carries the carrier.
+  Skill runs get the pick via `PA_MANUAL_SELECT` (raw envelope JSON; run.ts parses with
+  THE one parser, stamps only on bag rows — command/hard-pin rows keep their silence),
+  and the vi `run_skill` spawn supplies it, DELETING the key from the child env when no
+  pick applies (stale-outer-pick rule).
+- **The unavailable marker loses to a SERVED pick (follow-up, 2026-12-07)**: the marker is
+  DECISION-time truth; a cooldown expiring before the cascade attempt serves the pick's
+  worker legitimately. Both realizers' per-hop stamps (`lane-executor` getEnv, run.ts
+  `routeStampFor`) clear the carrier ONLY on a hop that is NOT the pick's cli — the hop
+  that IS the pick's worker prefers the honor comparison (actual == pick ⇒ `operator`),
+  and the bare-pick model-source word rides that hop again.
+- **Coverage: resolver-rejection ≠ marker (2026-12-07)**: a REAL bench/cooldown produces
+  `unavailable` via the RESOLVER path (`resolveManualSelect` rejects — peekActiveBenches;
+  A4-2 in skill-manual-select-e2e); a REAL constraint BAN is the only real-state producer
+  of the MARKER path (the pick still resolves; A4-6 pins that end to end on a bare pick).
+  Don't claim the marker is e2e-covered by a bench fixture — a bench never reaches it.
+
 
 ## glance.ts gotchas (GQ wave, 2026-11-16/17)
 
@@ -111,3 +186,4 @@ A routing row is healed only when exactly one level-matched next-generation cand
 - **Deny globs ride `--settings` and also hide files from Grep.** Option B never adds the repo or PA home as a root; `sanitizeReadRoots` drops `/`, home, PA home and their ancestors, and for a member keeps only her own `<key>.t-<id>` lane folders.
 - Live gate: `PA_LIVE_READER=1 PA_LIVE_READER_CLAUDE_CONFIG_DIR=<dir> node scripts/run-tests.mjs quick-ask-reader-live` (about $0.02).
 - Follow-up classify, widened criteria (2026-11-30, turn parts slice C): FollowupEvidence.widened (set by the vi engine only with the reading agent) swaps in followupCriteriaWidened()/FOLLOWUP_INSTRUCTIONS_WIDENED and drops the 0.75 ask gate; absent = the earlier request byte for byte (hash-pinned in followups-v2-core.test.ts). Live regression gate over the stored corrections set: tests/followup-classify-live.test.ts (PA_LIVE_CLASSIFY=1).
+- **No `TYPESAFE_API_KEY` in secrets.env ⇒ nothing classifies** (the 2026-12-06 Mac ran unclassified for a week): every routed turn logs `classify-failed` and lands on the floor worker. Verify with `pa typesafe check` and `tier` present in `model-router-shadow.jsonl` lines; the per-machine bootstrap list is docs/INSTALL.md § New-machine bootstrap.

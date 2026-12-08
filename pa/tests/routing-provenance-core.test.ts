@@ -11,6 +11,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ROUTING_DECISION_WORDS,
+  ROUTING_MODEL_SOURCE_WORDS,
   ROUTING_OPERATOR_SELECT_WORDS,
   HOP_REASON_WORDS,
   ROUTING_RESUME_WORDS,
@@ -19,6 +20,7 @@ import {
   deriveResumeWord,
   deriveRoutingDecision,
   hopReasonFor,
+  modelSourceEnv,
   operatorSelectEnv,
 } from '../src/lib/routing-provenance.js';
 import type { RoutingDecisionWord, RoutingResumeWord, TurnRoutingMeta } from '../src/lib/routing-provenance.js';
@@ -544,8 +546,8 @@ describe('createFailoverHopTracker + hopReasonFor (2026-10-30)', () => {
 // word for an operator's model pick. Same producer, same discipline as the
 // other closed vocabularies above.
 describe('ROUTING_OPERATOR_SELECT_WORDS — the closed operator-select vocabulary', () => {
-  it('is exactly the two pinned words, in the pinned order', () => {
-    assert.deepEqual(ROUTING_OPERATOR_SELECT_WORDS, ['operator', 'overridden']);
+  it('is exactly the three pinned words, in the pinned order (unavailable added 2026-12-06 SPEC §2.5)', () => {
+    assert.deepEqual(ROUTING_OPERATOR_SELECT_WORDS, ['operator', 'overridden', 'unavailable']);
   });
 
   it('every word is a single token — no turn text can ride the key', () => {
@@ -685,5 +687,105 @@ describe('operatorSelectEnv — the per-hop serving-hop word (SPEC §1.3, all-or
       { worker: 'claude' },
     );
     assert.deepEqual(miss, { PA_ROUTING_OPERATOR_SELECT: 'overridden' });
+  });
+
+  it('MS8: a parseable pick that did NOT resolve stamps unavailable (2026-12-06 SPEC §2.5 — the honest why-not)', () => {
+    // pick (resolved) undefined + picked (the RAW governing envelope) defined
+    // => the pick existed but could not resolve (ban, bench, prefs-disabled,
+    // catalog-less model — the qwen4 evidence class).
+    assert.deepEqual(
+      operatorSelectEnv(
+        undefined,
+        { worker: 'claude', model: 'claude-opus-4-5', effort: 'high' },
+        { cli: 'qwen4', model: 'glm-x' },
+      ),
+      { PA_ROUTING_OPERATOR_SELECT: 'unavailable' },
+    );
+    // A bare cli pick that failed resolution stamps too — any parseable
+    // envelope counts.
+    assert.deepEqual(
+      operatorSelectEnv(undefined, { worker: 'devin' }, { cli: 'zclaude' }),
+      { PA_ROUTING_OPERATOR_SELECT: 'unavailable' },
+    );
+  });
+
+  it('MS8b: a DEFAULT-FILLED model is not a pin — the worker pick honors even when the served model differs (§2.6)', () => {
+    // The filled default (modelSource set) is provenance, never a constraint:
+    // comparing it would stamp `overridden` on a bare worker pick — the
+    // incident's stamp lie.
+    assert.deepEqual(
+      operatorSelectEnv(
+        { cli: 'claude', model: 'claude-opus-4-5', modelSource: 'worker-default' },
+        { worker: 'claude', model: 'brain-chose-this' },
+      ),
+      { PA_ROUTING_OPERATOR_SELECT: 'operator' },
+    );
+    // The SAME pick without the word (a hand-built resolved value that names
+    // a model) still pins — all-or-nothing unchanged.
+    assert.deepEqual(
+      operatorSelectEnv(
+        { cli: 'claude', model: 'claude-opus-4-5' },
+        { worker: 'claude', model: 'brain-chose-this' },
+      ),
+      { PA_ROUTING_OPERATOR_SELECT: 'overridden' },
+    );
+  });
+
+  it('MS9: both absent stays silent; a RESOLVED pick ignores the raw envelope (byte-compatible)', () => {
+    // No resolved pick and no raw envelope => today's silence exactly.
+    assert.deepEqual(
+      operatorSelectEnv(undefined, { worker: 'claude', model: 'm' }, undefined),
+      {},
+    );
+    // And the two-arg call shape is untouched (the WP2 executor may keep
+    // passing only two args until it lands the governing envelope).
+    assert.deepEqual(
+      operatorSelectEnv({ cli: 'codex' }, { worker: 'codex', model: 'gpt-5.1' }),
+      { PA_ROUTING_OPERATOR_SELECT: 'operator' },
+    );
+    // When a pick RESOLVED, the third arg changes nothing — honored is honored.
+    assert.deepEqual(
+      operatorSelectEnv(
+        { cli: 'claude', model: 'claude-opus-4-5' },
+        { worker: 'claude', model: 'claude-opus-4-5' },
+        { cli: 'claude', model: 'claude-opus-4-5' },
+      ),
+      { PA_ROUTING_OPERATOR_SELECT: 'operator' },
+    );
+    // ...and overridden is overridden.
+    assert.deepEqual(
+      operatorSelectEnv(
+        { cli: 'claude', model: 'claude-opus-4-5' },
+        { worker: 'devin', model: 'claude-opus-4-5' },
+        { cli: 'claude', model: 'claude-opus-4-5' },
+      ),
+      { PA_ROUTING_OPERATOR_SELECT: 'overridden' },
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('ROUTING_MODEL_SOURCE_WORDS + modelSourceEnv — the bare-pick provenance word (2026-12-06 §2.6)', () => {
+  it('is exactly the two pinned words, in the pinned order', () => {
+    assert.deepEqual(ROUTING_MODEL_SOURCE_WORDS, ['prefs-row', 'worker-default']);
+    for (const w of ROUTING_MODEL_SOURCE_WORDS) {
+      assert.match(w, /^[a-z-]+$/, 'enum words only, single token');
+    }
+  });
+
+  it('modelSourceEnv: a word stamps PA_ROUTING_MODEL_SOURCE; absent stays silent', () => {
+    assert.deepEqual(modelSourceEnv('prefs-row'), { PA_ROUTING_MODEL_SOURCE: 'prefs-row' });
+    assert.deepEqual(modelSourceEnv('worker-default'), { PA_ROUTING_MODEL_SOURCE: 'worker-default' });
+    assert.deepEqual(modelSourceEnv(undefined), {}, 'a named pick has no model source to stamp');
+    assert.deepEqual(modelSourceEnv(), {});
+  });
+
+  it('the word round-trips through the vocabulary (never an out-of-vocabulary value)', () => {
+    for (const w of ROUTING_MODEL_SOURCE_WORDS) {
+      const env = modelSourceEnv(w);
+      assert.ok((ROUTING_MODEL_SOURCE_WORDS as readonly string[]).includes(env.PA_ROUTING_MODEL_SOURCE));
+      assert.equal(Object.keys(env).length, 1, 'the key rides alone');
+    }
   });
 });

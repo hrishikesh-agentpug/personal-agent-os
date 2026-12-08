@@ -23,22 +23,24 @@
 // Exit code is ALWAYS 0 — the state file is the sole record (the job's
 // spawn-error listeners only cover the cannot-launch class).
 //
-// STATE: <PA_HOME>/push-cadence-state.json (tmp+rename). Sole writer: this
-// wrapper; the job only reads. Schema v1 (version/lastDispatchDay/
+// STATE: <PA_HOME>/push-cadence-state.<repo>.<flow>.json (tmp+rename). Sole writer: this
+// wrapper; the job only reads. Schema (version/lastDispatchDay/
 // lastDispatchAtMs/inFlight/lastOutcome/consecutiveFailures/lastPushedSha/
 // refId/detail) is pinned in plans/2026-11-18-daily-push-cadence-SPEC.md §1
 // — THE WP-1↔WP-2 shared contract; do not reshape it here alone.
-// Missing/corrupt file ⇒ version-1 default, fail open.
+// Missing/corrupt file ⇒ default state, fail open.
 //
-// pgsh wave (2026-11-19): the ask classification + schema v2. A failed gate
-// night where the push skill ASKED the owning session over the bus reports
-// `⚠️ push: asked ...` (Step-5 marker, checked FIRST) ⇒ outcome
-// `asked-deferred` (a failure class: ladder increments, one page that names
-// the asked session). This wrapper only CLASSIFIES + RECORDS the ask — it
-// never asks and never waits. Schema v2: `version: 2` + new `lastAsk`
-// (object|null, scanned off the helper's ASK-SENT line in the log tail;
-// durable record — nothing reads it this wave). See the §1 Amendment of the
-// pinned spec.
+// branch-merge-flow WP-16 (2026-12-05, spec 2.8): the wrapper takes `--repo framework|profile`
+// (default framework), `--flow backup|release` (default release) and `--repo-root <dir>`; per pair it
+// keeps its own state, log, journal dir (<PA_HOME>/push-flow-journal/<repo>.<flow>/) and page dedup
+// key (`push-cadence-failed:<repo>:<flow>`); the old single state/log files are renamed once to the
+// framework.release names. The `backup` flow is built in (no child, no build, no tests): disk floor,
+// push of the machine branch to the private remote (profile: the data repo's origin and its current
+// branch), ls-remote read-back, `pa flow status set --phase backup-done` for the framework, landing
+// line `BACKUP LANDED repo=<id> ref=<b> tip=<sha40>`. The `release` flow runs the runner; with a
+// non-degenerate ref map the runner's terminal `RELEASE ...` line classifies the night (the runner
+// does its own precheck), with a degenerate map the landing-authoritative classification below is
+// unchanged. The ask helper and its ask-line handling are retired.
 //
 // pdur wave (2026-11-23): the nightly child is now the DETERMINISTIC RUNNER
 // `pa/scripts/push-flow-run.mjs` (DEFAULT_CHILD below — no LLM on the happy
@@ -51,7 +53,7 @@
 // original run's Step-5 markers must survive the tail scan) and passes
 // `PA_PUSH_FLOW_RESUME=<journalPath>` to the child so the runner resumes its
 // journal (spec §4.6; the runner contract is §4.1–§4.5). Markers, ladder,
-// state schema v2 and lastAsk are byte-unchanged. Spec:
+// state schema v2 are byte-unchanged. Spec:
 // plans/2026-11-23-push-flow-durable-SPEC.md.
 //
 // TEST-INJECTION SEAMS — test-only env, NEVER set in production (a wrong
@@ -76,8 +78,8 @@
 // detached in its own process group there) and the outcome is `stale-timeout`.
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  closeSync, mkdirSync, openSync, readFileSync, realpathSync, readSync,
-  renameSync, rmSync, statSync, writeFileSync, writeSync,
+  closeSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, readSync,
+  renameSync, rmSync, statSync, statfsSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -87,7 +89,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 // The job uses the same threshold for its `push-still-in-flight` skip
 // (spec §1 / WP-1): > 6h old means the prior wrapper died without writing.
 const STALE_INFLIGHT_MS = 21_600_000;
-const DEFAULT_CAP_MS = 14_400_000; // 4h
+const DEFAULT_CAP_MS = 24_600_000; // 410 min: the release flow's wall cap (spec 2.8)
 const LS_REMOTE_TIMEOUT_MS = 30_000;
 const NOTIFY_TIMEOUT_MS = 120_000;
 const PAGE_TAIL_LINES = 30;
@@ -102,26 +104,25 @@ const scriptsDir = dirname(fileURLToPath(import.meta.url));
 // argv ARRAY in the exact shape `spawn(file, args)` consumes (the P12 trap).
 // A function so callers always get a fresh array; PA_PUSH_CADENCE_PUSH_CMD
 // (the seam) overrides it unchanged.
-export const DEFAULT_CHILD = () => [
+export const DEFAULT_CHILD = (extraArgs = []) => [
   process.execPath,
   join(scriptsDir, 'push-flow-run.mjs'),
+  ...extraArgs,
 ];
 
 export const FAILURE_OUTCOMES = [
   'gate-failed', 'diverged', 'not-landed', 'ci-failed', 'crashed',
   'stale-timeout', 'precheck-failed',
-  'asked-deferred', // pgsh wave: asked + re-run failed OR wait expired
+  'stopped', // release flow: the runner's `RELEASE STOPPED reason=<major key>`
+  'disk-floor', // backup flow: free space under the floor
 ];
 export const LADDER_RESET_OUTCOMES = ['pushed', 'nothing-to-push'];
-export const NEUTRAL_OUTCOMES = ['lock-skipped', 'dispatch-error'];
+// `deferred`: the runner's `RELEASE DEFERRED reason=<minor key>`: the runner owns the two-night page.
+export const NEUTRAL_OUTCOMES = ['lock-skipped', 'dispatch-error', 'deferred'];
 
 // Spec §1 classification markers — from the push skill's own Step-5 report
 // strings (`~/.pa/skills/push/SKILL.md`). First match wins, in this order.
-// pgsh: the asked marker is FIRST — asked+failed/expired beats the bare
-// gate marker, and asked+landed is decided by the LANDING check (pushed)
-// before markers are ever consulted.
 const MARKERS = [
-  { marker: '⚠️ push: asked', outcome: 'asked-deferred' },
   { marker: '⚠️ push: local', outcome: 'gate-failed' },
   { marker: '⚠️ push: rejected', outcome: 'diverged' },
   { marker: '⚠️ push: ls-remote mismatch', outcome: 'not-landed' },
@@ -137,43 +138,6 @@ const MARKERS = [
 // ci-failed marker wins: the push DID land (per the skill) even though the
 // landing check disagreed; the sha rides the marker line.
 const CI_SHA_RE = /⚠️ push: pushed ([0-9a-fA-F]{7,40}), but CI failed/;
-
-// pgsh: the bus address of the asked session, extracted from the §4.C M1/M2
-// marker line (`⚠️ push: asked <addr> to fix ...`) so the asked-deferred
-// page/detail can name it.
-export const ASK_ADDR_RE = /⚠️ push: asked (\S+) to fix/;
-
-// pgsh: the push-ask-wait helper prints `ASK-SENT: {json}` on stdout, which
-// lands in the run log (the helper runs INSIDE the push child). The wrapper
-// scans the tail for it to fill state.lastAsk (schema v2). Malformed /
-// absent ⇒ null — fail-safe, never crashes classification.
-export const ASK_SENT_PREFIX = 'ASK-SENT: ';
-
-/** Last ASK-SENT line in the tail → {to, from, token, deadline, refId,
- *  recordedAt} (strings; recordedAt = now ISO, wrapper-stamped). Absent or
- *  malformed ⇒ null. */
-export function extractAskFromTail(tail) {
-  let found = null;
-  for (const line of String(tail || '').split(/\r?\n/)) {
-    if (!line.startsWith(ASK_SENT_PREFIX)) continue;
-    let doc;
-    try {
-      doc = JSON.parse(line.slice(ASK_SENT_PREFIX.length));
-    } catch {
-      continue; // malformed line — ignored, classification unaffected (P15)
-    }
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue;
-    found = {
-      to: typeof doc.to === 'string' ? doc.to : null,
-      from: typeof doc.from === 'string' ? doc.from : null,
-      token: typeof doc.token === 'string' ? doc.token : null,
-      deadline: typeof doc.deadline === 'string' ? doc.deadline : null,
-      refId: typeof doc.refId === 'string' ? doc.refId : null,
-      recordedAt: new Date().toISOString(),
-    };
-  }
-  return found;
-}
 
 export function capMs(env = process.env) {
   const raw = env.PA_PUSH_CADENCE_CAP_MS;
@@ -201,20 +165,21 @@ export function parsePushCmd(raw) {
   return raw;
 }
 
-/** pdur: CLI args. Only `--resume <journalPath>` exists today; absent ⇒ the
- *  fresh-dispatch flow, byte-identical to pre-pdur. */
+/** CLI args: `--resume <journalPath>` (RESUME MODE), `--force`, and the pair selectors of spec 2.8
+ *  `--repo framework|profile`, `--flow backup|release`, `--repo-root <dir>`. Absent selectors ⇒
+ *  framework + release, byte-identical to the pre-WP-16 fresh-dispatch flow. */
 export function parseArgs(argv = []) {
-  const args = { resume: null, force: false };
+  const args = { resume: null, force: false, repo: 'framework', flow: 'release', repoRoot: null };
   for (let i = 0; i < argv.length; i++) {
+    const val = argv[i + 1];
     if (argv[i] === '--force') args.force = true;
-    if (argv[i] === '--resume') {
-      const val = argv[i + 1];
-      if (val && !val.startsWith('--')) {
-        args.resume = val;
-        i++;
-      }
-    }
+    else if (argv[i] === '--resume' && val && !val.startsWith('--')) { args.resume = val; i++; }
+    else if (argv[i] === '--repo' && val && !val.startsWith('--')) { args.repo = val; i++; }
+    else if (argv[i] === '--flow' && val && !val.startsWith('--')) { args.flow = val; i++; }
+    else if (argv[i] === '--repo-root' && val && !val.startsWith('--')) { args.repoRoot = val; i++; }
   }
+  if (!['framework', 'profile'].includes(args.repo)) args.repo = 'framework';
+  if (!['backup', 'release'].includes(args.flow)) args.flow = 'release';
   return args;
 }
 
@@ -237,7 +202,7 @@ export function localDate(d = new Date()) {
 
 export function defaultState() {
   return {
-    version: 2, // pgsh wave (schema v2: + lastAsk)
+    version: 2,
     lastDispatchDay: null,
     lastDispatchAtMs: 0,
     inFlight: false,
@@ -246,7 +211,6 @@ export function defaultState() {
     lastPushedSha: null,
     refId: null,
     detail: '',
-    lastAsk: null,
   };
 }
 
@@ -272,7 +236,9 @@ function loadState(path) {
   try {
     const doc = JSON.parse(readFileSync(path, 'utf8'));
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return defaultState();
-    return { ...defaultState(), ...doc };
+    const merged = { ...defaultState(), ...doc };
+    delete merged.lastAsk; // the ask helper is retired (WP-16)
+    return merged;
   } catch {
     return defaultState(); // missing/corrupt ⇒ fail open, never crash
   }
@@ -297,10 +263,10 @@ function gitOut(args, cwd, timeoutMs) {
   return { ok: true, out: (r.stdout || '').trim() };
 }
 
-/** ls-remote origin refs/heads/main → { ok, tip } (tip = 40-hex or null when
+/** ls-remote <remote> refs/heads/<branch> → { ok, tip } (tip = 40-hex or null when
  *  the ref does not exist on the remote yet). */
-function lsRemoteTip(repoRoot) {
-  const r = gitOut(['ls-remote', 'origin', 'refs/heads/main'], repoRoot, LS_REMOTE_TIMEOUT_MS);
+function lsRemoteTip(repoRoot, remote, branch) {
+  const r = gitOut(['ls-remote', remote, `refs/heads/${branch}`], repoRoot, LS_REMOTE_TIMEOUT_MS);
   if (!r.ok) return { ok: false, tip: null };
   const line = r.out.split(/\r?\n/)[0] || '';
   return { ok: true, tip: (line.split(/\s/)[0] || '') || null };
@@ -345,15 +311,17 @@ export function logTail(path, maxLines, maxBytes = CLASSIFY_TAIL_BYTES) {
 
 function detailFor(outcome, extra) {
   switch (outcome) {
-    case 'pushed': return `pushed ${extra || ''} to origin/main`.trim();
-    case 'nothing-to-push': return 'origin is already at the local HEAD';
-    case 'precheck-failed': return 'the origin pre-check (git ls-remote) failed';
+    case 'pushed': return `pushed ${extra || ''} to the remote`.trim();
+    case 'nothing-to-push': return 'the remote is already at the local HEAD';
+    case 'precheck-failed': return 'the remote pre-check (git ls-remote) failed';
     case 'gate-failed': return 'the push skill reported a failed local gate; nothing was pushed';
     case 'diverged': return 'the remote has diverged; the push was rejected';
     case 'not-landed': return 'the push reported success but the remote tip did not match';
     case 'ci-failed': return 'the push landed but CI failed';
     case 'stale-timeout': return 'the push run exceeded its wall-clock cap and was stopped';
-    case 'asked-deferred': return `asked ${extra || 'the owning session'} to fix the gate failure; nothing was pushed`;
+    case 'stopped': return `the release flow stopped: ${extra || 'see the run log'}`;
+    case 'deferred': return `the release flow deferred tonight: ${extra || 'see the run log'}`;
+    case 'disk-floor': return 'free disk space is under the floor; the backup push was skipped';
     case 'lock-skipped': return 'another skill held the git-workflow lock; the push was skipped';
     default: return extra || 'the push run ended without landing';
   }
@@ -374,7 +342,7 @@ function buildPageBody(outcome, detail, tail, refId) {
 /** The page is best-effort: a notify failure logs but never crashes the
  *  state write. Goes through `pa notify` (deliverOperatorOutput — the single
  *  door), never a direct card write. */
-function sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId) {
+function sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId, dedupKey = 'push-cadence-failed') {
   let bodyPath;
   try {
     bodyPath = join(dirname(paHome), `push-cadence-page-${refId}.txt`);
@@ -383,7 +351,7 @@ function sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId) {
     console.error(`push-cadence: could not write page body (${e.message}); page skipped`);
     return;
   }
-  const argStr = `--subject "${subject}" --body-file "${bodyPath}" --dedup-key push-cadence-failed --severity ${severity}`;
+  const argStr = `--subject "${subject}" --body-file "${bodyPath}" --dedup-key "${dedupKey}" --severity ${severity}`;
   const command = process.env.PA_PUSH_CADENCE_NOTIFY_CMD
     ? `${process.env.PA_PUSH_CADENCE_NOTIFY_CMD} ${argStr}`
     : `"${process.execPath}" "${distEntry}" notify ${argStr}`;
@@ -495,18 +463,181 @@ function runPushChild(childArgv, repoRoot, logPath, cap, { logMode = 'w', childE
   });
 }
 
+/** The pair's files (spec 2.8): state, log, journal dir and page dedup key per `<repo>.<flow>`. The env
+ *  seams PA_PUSH_CADENCE_STATE / _LOG still win (tests). On the first run of framework.release the old
+ *  single files (state, log, flat journals) are renamed to the pair names once. */
+export function pairPaths(paHome, args, env = process.env) {
+  const pair = `${args.repo}.${args.flow}`;
+  const statePath = env.PA_PUSH_CADENCE_STATE || join(paHome, `push-cadence-state.${pair}.json`);
+  const logPath = env.PA_PUSH_CADENCE_LOG || join(paHome, `push-cadence-last-run.${pair}.log`);
+  const journalDir = join(paHome, 'push-flow-journal', pair);
+  return { pair, statePath, logPath, journalDir, dedupKey: `push-cadence-failed:${args.repo}:${args.flow}` };
+}
+
+function migrateOldFiles(paHome, args, paths, env = process.env) {
+  if (args.resume) return; // a resume names its journal explicitly: never move it from under the caller
+  if (args.repo !== 'framework' || args.flow !== 'release') return;
+  const move = (from, to) => {
+    try {
+      if (statSync(from).isFile() && !existsSyncSafe(to)) { mkdirSync(dirname(to), { recursive: true }); renameSync(from, to); }
+    } catch { /* absent or raced: nothing to migrate */ }
+  };
+  if (!env.PA_PUSH_CADENCE_STATE) move(join(paHome, 'push-cadence-state.json'), paths.statePath);
+  if (!env.PA_PUSH_CADENCE_LOG) move(join(paHome, 'push-cadence-last-run.log'), paths.logPath);
+  try {
+    const flat = join(paHome, 'push-flow-journal');
+    for (const name of readdirSync(flat)) {
+      if (/^pf-.*\.(json|log|txt)$/.test(name)) move(join(flat, name), join(paths.journalDir, name));
+    }
+  } catch { /* no old journal dir */ }
+}
+
+function existsSyncSafe(p) { try { statSync(p); return true; } catch { return false; } }
+
+/** `pa flow config --json` → {refs, flow, degenerate} or null (the PA_PUSH_FLOW_PA_CMD seam first, else
+ *  this checkout's built pa). A failure is null: the callers fail open to today's origin/main behaviour. */
+export function readFlowConfig(repoRoot, env = process.env) {
+  try {
+    const seam = env.PA_PUSH_FLOW_PA_CMD;
+    const entry = join(scriptsDir, '..', 'dist', 'bin', 'pa.js');
+    const childEnv = { ...env, PA_FRAMEWORK_ROOT: env.PA_FRAMEWORK_ROOT || resolve(scriptsDir, '..', '..') };
+    const r = seam
+      ? spawnSync(`${seam} flow config --json`, { shell: true, cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 60_000, env: childEnv })
+      : spawnSync(process.execPath, [entry, 'flow', 'config', '--json'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 60_000, env: childEnv });
+    if (r.status !== 0) return null;
+    const out = String(r.stdout || '');
+    const doc = JSON.parse(out.slice(out.indexOf('{')));
+    return doc && typeof doc === 'object' && doc.refs ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remote and branch of the pair's landing target: the ref map for the framework (the public remote and
+ *  release branch for a release, the private remote and machine branch for a backup); the data repo's own
+ *  origin and current branch for the profile. */
+function pairTarget(args, cfg, repoRoot) {
+  if (args.repo === 'profile') {
+    const b = gitOut(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, LS_REMOTE_TIMEOUT_MS);
+    return { remote: 'origin', branch: b.ok && b.out && b.out !== 'HEAD' ? b.out : 'main' };
+  }
+  const refs = (cfg && cfg.refs) || {};
+  return args.flow === 'backup'
+    ? { remote: refs.private_remote || 'origin', branch: refs.machine_branch || 'main' }
+    : { remote: refs.public_remote || 'origin', branch: refs.release_branch || 'main' };
+}
+
+const RELEASE_LINE_RE = /^RELEASE (QUIET|PROMOTED|FIXED-PROMOTED|STOPPED|DEFERRED)\b(.*)$/;
+
+/** Last `RELEASE ...` terminal line of the runner in a log tail → {kind, rest, line} or null. */
+export function lastReleaseLine(tail) {
+  const lines = String(tail || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = RELEASE_LINE_RE.exec(lines[i].trim());
+    if (m) return { kind: m[1], rest: m[2].trim(), line: lines[i].trim() };
+  }
+  return null;
+}
+
+/** Outcome of a non-degenerate release from the runner's terminal line (the runner did its own
+ *  precheck and promote). Returns {outcome, extra, sha}. */
+export function classifyRelease(rel) {
+  switch (rel.kind) {
+    case 'QUIET': return { outcome: 'nothing-to-push' };
+    case 'PROMOTED':
+    case 'FIXED-PROMOTED': {
+      const m = /release=\w+\.\.([0-9a-f]{7,40})/.exec(rel.rest);
+      return { outcome: 'pushed', sha: m ? m[1] : null };
+    }
+    case 'DEFERRED': return { outcome: 'deferred', extra: rel.rest.replace(/^reason=/, '') };
+    default: return { outcome: 'stopped', extra: rel.rest.replace(/^reason=/, '') };
+  }
+}
+
+function freeGb(paHome, env = process.env) {
+  const seam = Number.parseFloat(env.PA_FLOW_DISK_FREE_GB || '');
+  if (Number.isFinite(seam)) return seam;
+  let p = paHome;
+  while (p && !existsSyncSafe(p)) { const up = dirname(p); if (up === p) break; p = up; }
+  try { const st = statfsSync(p); return (st.bavail * st.bsize) / 1024 ** 3; } catch { return Infinity; }
+}
+
+/** The built-in backup flow (spec 2.8): disk floor, plain push of the machine branch (framework) or the
+ *  data repo's current branch (profile), ls-remote read-back, status ref for the framework. Returns
+ *  {outcome, extra} and appends its lines to the run log. */
+function runBackup({ args, repoRoot, paHome, logPath, cfg, distEntry }) {
+  const logLines = [];
+  const say = (l) => { logLines.push(l); console.log(l); };
+  const flush = () => {
+    try { mkdirSync(dirname(logPath), { recursive: true }); writeFileSync(logPath, `${logLines.join('\n')}\n`); } catch { /* best effort */ }
+  };
+  const floor = Number((cfg && cfg.flow && cfg.flow.disk_floor_gb) ?? 8);
+  const free = freeGb(paHome);
+  if (free < floor) {
+    say(`BACKUP SKIPPED repo=${args.repo} reason=disk-floor free=${free.toFixed(1)}GiB floor=${floor}GiB`);
+    flush();
+    return { outcome: 'disk-floor' };
+  }
+  const t = pairTarget(args, cfg, repoRoot);
+  const tipRes = gitOut(['rev-parse', `refs/heads/${t.branch}`], repoRoot, LS_REMOTE_TIMEOUT_MS);
+  if (!tipRes.ok || !tipRes.out) {
+    say(`BACKUP FAILED repo=${args.repo} reason=no-local-branch ref=${t.branch}`);
+    flush();
+    return { outcome: 'precheck-failed' };
+  }
+  const tip = tipRes.out.split(/\r?\n/)[0].trim();
+  const before = lsRemoteTip(repoRoot, t.remote, t.branch);
+  const push = spawnSync('git', ['-C', repoRoot, 'push', t.remote, `refs/heads/${t.branch}:refs/heads/${t.branch}`],
+    { encoding: 'utf8', windowsHide: true, timeout: capMs() });
+  if (push.status !== 0) {
+    const text = `${push.stdout || ''}${push.stderr || ''}`;
+    const diverged = /rejected|non-fast-forward|fetch first|diverged/i.test(text);
+    say(`BACKUP FAILED repo=${args.repo} reason=${diverged ? 'diverged' : 'push-failed'} ref=${t.branch}`);
+    flush();
+    return { outcome: diverged ? 'diverged' : 'not-landed' };
+  }
+  const after = lsRemoteTip(repoRoot, t.remote, t.branch);
+  if (!after.ok || after.tip !== tip) {
+    say(`BACKUP FAILED repo=${args.repo} reason=read-back-mismatch ref=${t.branch}`);
+    flush();
+    return { outcome: 'not-landed' };
+  }
+  if (args.repo === 'framework') {
+    const seam = process.env.PA_PUSH_FLOW_PA_CMD;
+    const argv = ['flow', 'status', 'set', '--phase', 'backup-done'];
+    const r = seam
+      ? spawnSync(`${seam} ${argv.join(' ')}`, { shell: true, cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 120_000 })
+      : spawnSync(process.execPath, [distEntry, ...argv], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+    if (r.status !== 0) say(`BACKUP NOTE status ref not updated (exit ${r.status})`);
+  }
+  say(`BACKUP LANDED repo=${args.repo} ref=${t.branch} tip=${tip}`);
+  flush();
+  return { outcome: before.tip === tip ? 'nothing-to-push' : 'pushed', sha: tip };
+}
+
 async function main() {
-  // pdur: the only argv surface. --resume <journalPath> enters RESUME MODE.
+  // The argv surface: --repo / --flow / --repo-root pick the pair; --resume <journalPath> enters RESUME MODE.
   const args = parseArgs(process.argv.slice(2));
   const resumePath = args.resume;
   const resumeMode = Boolean(resumePath);
 
   const paHome = process.env.PA_HOME || join(homedir(), '.pa');
   const repoRoot = process.env.PA_PUSH_CADENCE_REPO
+    || args.repoRoot
+    || (args.repo === 'profile' ? (process.env.PA_PROFILE_ROOT || '') : '')
     || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const distEntry = join(repoRoot, 'pa', 'dist', 'bin', 'pa.js');
-  const statePath = process.env.PA_PUSH_CADENCE_STATE || join(paHome, 'push-cadence-state.json');
-  const logPath = process.env.PA_PUSH_CADENCE_LOG || join(paHome, 'push-cadence-last-run.log');
+  if (!repoRoot) throw new Error('profile repo root unknown (pass --repo-root)');
+  const distEntry = join(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'), 'pa', 'dist', 'bin', 'pa.js');
+  const paths = pairPaths(paHome, args);
+  migrateOldFiles(paHome, args, paths);
+  const { statePath, logPath, dedupKey } = paths;
+
+  // The ref map decides what "landed" means: a framework release on a non-degenerate map is judged by the
+  // runner's terminal line; everything else keeps the landing-authoritative check on the pair's remote.
+  const cfg = args.repo === 'framework' ? readFlowConfig(repoRoot) : null;
+  const releaseFlow = args.flow === 'release';
+  const runnerJudges = releaseFlow && args.repo === 'framework' && cfg !== null && cfg.degenerate === false;
+  const target = pairTarget(args, cfg, repoRoot);
 
   // pdur resume baseline (spec §4.6): the journal's pinned.targetSha IS the
   // landing baseline when the journal parses; an unreadable journal fails
@@ -526,6 +657,8 @@ async function main() {
   state.refId = refId;
   const today = localDate();
 
+  const page = (subject, severity, body) => sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId, dedupKey);
+
   if (!resumeMode) {
     // Step 3 — stale-inFlight accounting BEFORE idempotence (spec §1 fixed
     // order): a prior run that never completed is a failure tonight's run
@@ -535,8 +668,7 @@ async function main() {
       state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
       const { subject, severity } = pageForCount(state.consecutiveFailures);
       const detail = 'previous run never completed';
-      const body = buildPageBody('crashed', detail, logTail(logPath, PAGE_TAIL_LINES), refId);
-      sendPage(paHome, repoRoot, distEntry, subject, severity, body, refId);
+      page(subject, severity, buildPageBody('crashed', detail, logTail(logPath, PAGE_TAIL_LINES), refId));
     } else if (state.inFlight) {
       return; // fresh inFlight — belt-and-braces; the job already guards
     }
@@ -567,32 +699,62 @@ async function main() {
     return;
   }
 
-  // Step 6 — cheap pre-check (R7): no push skill (LLM run) on quiet nights.
-  // pdur: in resume mode the baseline is the journal's pinned targetSha
-  // (fail-open fresh rev-parse when unreadable); fresh dispatches are
-  // unchanged.
+  // The finish shared by every flow: ladder + ONE page on the failure classes (spec §1 table), clear
+  // inFlight, final write; exit 0 ALWAYS.
+  const finish = (outcome, detailExtra) => {
+    state.lastOutcome = outcome;
+    state.detail = detailFor(outcome, detailExtra);
+    if (isFailureOutcome(outcome)) {
+      state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
+      const { subject, severity } = pageForCount(state.consecutiveFailures);
+      page(subject, severity, buildPageBody(outcome, state.detail, logTail(logPath, PAGE_TAIL_LINES), refId));
+    } else if (LADDER_RESET_OUTCOMES.includes(outcome)) {
+      state.consecutiveFailures = 0;
+    }
+    // lock-skipped / dispatch-error / deferred: neutral — neither increments nor resets.
+    state.inFlight = false;
+    try {
+      writeState(statePath, state);
+    } catch (e) {
+      console.error(`push-cadence: final state write failed (${e.message})`);
+    }
+  };
+
+  // The backup flow is built in: no child, no build, no tests.
+  if (args.flow === 'backup') {
+    const r = runBackup({ args, repoRoot, paHome, logPath, cfg, distEntry });
+    if (r.sha && (r.outcome === 'pushed' || r.outcome === 'nothing-to-push')) state.lastPushedSha = r.sha.slice(0, 12);
+    finish(r.outcome, r.sha ? r.sha.slice(0, 12) : undefined);
+    return;
+  }
+
+  // Step 6 — cheap pre-check (R7): no runner child on quiet nights. A non-degenerate release has its own
+  // precheck inside the runner (M against R on the public repo), so this one applies to the degenerate
+  // map and the profile repo only. pdur: in resume mode the baseline is the journal's pinned targetSha
+  // (fail-open fresh rev-parse when unreadable); fresh dispatches are unchanged.
   const localHead = resumeMode
     ? (journalBaseline || revParseHead(repoRoot))
     : revParseHead(repoRoot);
-  const before = lsRemoteTip(repoRoot);
-  if (localHead === null || !before.ok) {
-    state.lastOutcome = 'precheck-failed';
-    state.detail = detailFor('precheck-failed');
-    state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
-    const { subject, severity } = pageForCount(state.consecutiveFailures);
-    sendPage(paHome, repoRoot, distEntry, subject, severity,
-      buildPageBody('precheck-failed', state.detail, logTail(logPath, PAGE_TAIL_LINES), refId), refId);
-    state.inFlight = false;
-    try { writeState(statePath, state); } catch { /* best effort */ }
-    return;
-  }
-  if (before.tip === localHead) {
-    state.lastOutcome = 'nothing-to-push';
-    state.detail = detailFor('nothing-to-push');
-    state.consecutiveFailures = 0;
-    state.inFlight = false;
-    try { writeState(statePath, state); } catch { /* best effort */ }
-    return; // NO `pa run push` spawn (R7)
+  const before = runnerJudges ? { ok: true, tip: null } : lsRemoteTip(repoRoot, target.remote, target.branch);
+  if (!runnerJudges) {
+    if (localHead === null || !before.ok) {
+      state.lastOutcome = 'precheck-failed';
+      state.detail = detailFor('precheck-failed');
+      state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
+      const { subject, severity } = pageForCount(state.consecutiveFailures);
+      page(subject, severity, buildPageBody('precheck-failed', state.detail, logTail(logPath, PAGE_TAIL_LINES), refId));
+      state.inFlight = false;
+      try { writeState(statePath, state); } catch { /* best effort */ }
+      return;
+    }
+    if (before.tip === localHead) {
+      state.lastOutcome = 'nothing-to-push';
+      state.detail = detailFor('nothing-to-push');
+      state.consecutiveFailures = 0;
+      state.inFlight = false;
+      try { writeState(statePath, state); } catch { /* best effort */ }
+      return; // NO runner spawn (R7)
+    }
   }
 
   // Step 7 — the push child, foreground, capped, logged. pdur: the default
@@ -601,7 +763,7 @@ async function main() {
   // the journal parsed — an unreadable journal starts a fresh flow, P19).
   const childArgv = process.env.PA_PUSH_CADENCE_PUSH_CMD
     ? parsePushCmd(process.env.PA_PUSH_CADENCE_PUSH_CMD)
-    : DEFAULT_CHILD();
+    : DEFAULT_CHILD(['--flow', 'release', '--repo', args.repo, ...(args.repoRoot ? ['--repo-root', args.repoRoot] : [])]);
   const childEnv = resumeMode && journalDoc
     ? { ...process.env, PA_PUSH_FLOW_RESUME: resumePath }
     : null;
@@ -610,21 +772,29 @@ async function main() {
     childEnv,
   });
 
-  // Step 8 — post-check; LANDING IS AUTHORITATIVE over markers.
-  // The tail is read for ALL outcomes of a real child run: classification,
-  // the asked-deferred address (pgsh) and the lastAsk scan (schema v2) all
-  // consume it. Early branches (no child spawned) never touch lastAsk.
+  // Step 8 — post-check. A non-degenerate release is classified from the runner's terminal line; every
+  // other run keeps LANDING AUTHORITATIVE over markers.
   let outcome;
+  let detailExtra;
   const tail = logTail(logPath, CLASSIFY_TAIL_LINES);
+  const rel = runnerJudges ? lastReleaseLine(tail) : null;
   if (timedOut) {
     outcome = 'stale-timeout';
+  } else if (runnerJudges) {
+    if (rel) {
+      const c = classifyRelease(rel);
+      outcome = c.outcome;
+      detailExtra = c.extra;
+      if (c.outcome === 'pushed' && c.sha) { state.lastPushedSha = c.sha.slice(0, 12); detailExtra = state.lastPushedSha; }
+    } else {
+      outcome = classifyFromLog(tail);
+    }
   } else {
-    const after = lsRemoteTip(repoRoot);
+    const after = lsRemoteTip(repoRoot, target.remote, target.branch);
     // pdur (verifier pass 1): the runner may legitimately push a sha OTHER than
-    // this wrapper's dispatch-time localHead — the post-judgment re-pin ships
-    // the fix commit's HEAD, and shared-tree HEAD can move between the
-    // wrapper's rev-parse and the runner's pin. "Landed" therefore means
-    // localHead is now ON origin: the tip advanced past the pre-check tip AND
+    // this wrapper's dispatch-time localHead — shared-tree HEAD can move between
+    // the wrapper's rev-parse and the runner's pin. "Landed" therefore means
+    // localHead is now ON the remote: the tip advanced past the pre-check tip AND
     // contains localHead (tip === localHead is the trivial case).
     const landed = after.ok && after.tip
       && (after.tip === localHead
@@ -648,40 +818,9 @@ async function main() {
         if (m) state.lastPushedSha = m[1].slice(0, 12);
       }
     }
+    if (outcome === 'pushed') detailExtra = state.lastPushedSha;
   }
-  state.lastOutcome = outcome;
-  // pgsh: durable record of the most recent ask (null when none/malformed).
-  state.lastAsk = extractAskFromTail(tail);
-  // The sha extra is only meaningful for `pushed`, the asked address for
-  // `asked-deferred` (detailFor's fixed texts cover every named outcome; the
-  // default branch would otherwise print a PREVIOUS night's lastPushedSha —
-  // loadState keeps it across runs — as a bare detail).
-  let detailExtra;
-  if (outcome === 'pushed') detailExtra = state.lastPushedSha;
-  else if (outcome === 'asked-deferred') {
-    const m = tail.match(ASK_ADDR_RE);
-    detailExtra = m ? m[1] : undefined;
-  }
-  state.detail = detailFor(outcome, detailExtra);
-
-  // Step 9 — ladder + ONE page on the failure classes (spec §1 table).
-  if (isFailureOutcome(outcome)) {
-    state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
-    const { subject, severity } = pageForCount(state.consecutiveFailures);
-    sendPage(paHome, repoRoot, distEntry, subject, severity,
-      buildPageBody(outcome, state.detail, logTail(logPath, PAGE_TAIL_LINES), refId), refId);
-  } else if (LADDER_RESET_OUTCOMES.includes(outcome)) {
-    state.consecutiveFailures = 0;
-  }
-  // lock-skipped / dispatch-error: neutral — neither increments nor resets.
-
-  // Step 10 — clear inFlight, final write; exit 0 ALWAYS.
-  state.inFlight = false;
-  try {
-    writeState(statePath, state);
-  } catch (e) {
-    console.error(`push-cadence: final state write failed (${e.message})`);
-  }
+  finish(outcome, detailExtra);
 }
 
 // Run as CLI only when executed directly — an import must not start a push.
@@ -724,19 +863,20 @@ function crashRecord(statePath, logPath, err) {
 if (invokedDirectly()) {
   main().catch((e) => {
     console.error(e);
+    const args = parseArgs(process.argv.slice(2));
     const paHome = process.env.PA_HOME || join(homedir(), '.pa');
     const repoRoot = process.env.PA_PUSH_CADENCE_REPO
+      || args.repoRoot
       || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const distEntry = join(repoRoot, 'pa', 'dist', 'bin', 'pa.js');
-    const statePath = process.env.PA_PUSH_CADENCE_STATE || join(paHome, 'push-cadence-state.json');
-    const logPath = process.env.PA_PUSH_CADENCE_LOG || join(paHome, 'push-cadence-last-run.log');
+    const distEntry = join(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'), 'pa', 'dist', 'bin', 'pa.js');
+    const { statePath, logPath, dedupKey } = pairPaths(paHome, args);
     const st = crashRecord(statePath, logPath, e);
     if (st) {
       try {
         const refId = st.refId || 's-000000000000';
         const { subject, severity } = pageForCount(st.consecutiveFailures);
         sendPage(paHome, repoRoot, distEntry, subject, severity,
-          buildPageBody('crashed', st.detail, logTail(logPath, PAGE_TAIL_LINES), refId), refId);
+          buildPageBody('crashed', st.detail, logTail(logPath, PAGE_TAIL_LINES), refId), refId, dedupKey);
       } catch { /* best-effort: the state write above is the durable record */ }
     }
     process.exitCode = 0; // exit 0 ALWAYS — the state file is the sole record

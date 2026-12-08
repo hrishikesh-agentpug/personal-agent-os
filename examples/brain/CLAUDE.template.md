@@ -18,7 +18,7 @@ between the AUTO markers. Keep the markers intact — they are how the skill fin
 where to insert updates.
 
 For the CLAUDE.md alias convention (AGENTS.md/GEMINI.md as links), see:
-https://github.com/coderexpert123/pa-framework/blob/main/docs/CONVENTIONS.md
+https://github.com/<owner>/personal-agent-os/blob/main/docs/CONVENTIONS.md
 -->
 
 # <Project> — Agentic Brain

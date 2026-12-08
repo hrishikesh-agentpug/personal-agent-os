@@ -84,7 +84,9 @@ Modes:
                  [--engine agy|zclaude] [--estimate] [--self-test] [--limit N]
                  release gate: every non-blank text line of <rev> is judged by
                  the semantic layer (resumable, never sampled). Exit 0 CLEAN,
-                 1 VIOLATIONS, 3 setup/self-test failure, 4 INCOMPLETE.
+                 1 VIOLATIONS, 3 setup/self-test failure, 4 INCOMPLETE. A
+                 flagged piece is re-read up to twice more and counts only
+                 when a second read flags it too.
 
 Shared behaviour (2026-12): PA_HOME comes from env PA_HOME, then
 `git config pa.home`, then ~/.pa. Tripwire hits print `tripwire#<N>`, never the
@@ -2122,7 +2124,13 @@ def _strict_run(args) -> int:
     state = args.state or os.path.join(PA_HOME, "pii-strict", tree["tree"][:12] + ".jsonl")
     header, rows = _state_read(state)
     ids = {c["id"] for c in chunks}
-    judged_rows = {cid: r for cid, r in rows.items() if cid in ids}
+    # A stored row counts as already judged when it is CLEAN or it carries its
+    # votes. A stored VIOLATION row WITHOUT votes — every finding stored before
+    # confirmation landed — no longer counts: its piece goes back into the
+    # pending list and is read again under the confirmation rule. Later rows
+    # for the same piece already replace earlier ones in _state_read.
+    judged_rows = {cid: r for cid, r in rows.items()
+                   if cid in ids and (r["verdict"] == "CLEAN" or "votes" in r)}
 
     if args.estimate:
         lat = [float(r["latency_s"]) for r in rows.values()
@@ -2185,8 +2193,10 @@ def _strict_run(args) -> int:
     backoffs = _strict_backoffs()
     timeout = _llm_timeout()
 
-    def judge(chunk: dict) -> dict:
-        prompt = _build_strict_prompt(chunk["text"], tripwires)
+    def one_vote(prompt: str) -> dict:
+        """One judge read: today's retry/backoff ladder and the shared
+        consecutive / stop-class bookkeeping, unchanged in behaviour. Returns
+        the _llm_call result dictionary plus latency_s."""
         res: dict = {}
         for attempt in range(len(backoffs) + 1):
             t0 = time.monotonic()
@@ -2208,6 +2218,40 @@ def _strict_run(args) -> int:
                 return res
             time.sleep(backoffs[attempt])
         return res
+
+    def judge(chunk: dict) -> dict:
+        prompt = _build_strict_prompt(chunk["text"], tripwires)
+        first = one_vote(prompt)
+        if first["verdict"] == "VIOLATION":
+            # One answer is not final: the judge is not reliable enough for a
+            # single vote to store (2026-12-07 a stored VIOLATION row's own
+            # reason said nothing flagged was in it, and the reused row failed
+            # every later read of the release tree). Re-read the SAME prompt up
+            # to twice more: two C votes clear the flag, two V confirm it,
+            # anything else (an x, a stop class, the votes used up) keeps it.
+            votes = ["V"]
+            while (len(votes) < 3 and votes.count("C") < 2 and votes.count("V") < 2
+                   and stop["cls"] is None):
+                more = one_vote(prompt)
+                if more["verdict"] == "CLEAN":
+                    votes.append("C")
+                elif more["verdict"] == "VIOLATION":
+                    votes.append("V")
+                else:
+                    votes.append("x")  # no verdict: a clean majority is no longer possible
+                    break
+            joined = "-".join(votes)
+            verdict = "CLEAN" if votes.count("C") >= 2 else "VIOLATION"
+            print(f"STRICT CONFIRM chunk={chunk['id'][:8]} votes={joined} "
+                  f"verdict={verdict}", flush=True)
+            out = {"verdict": verdict, "votes": joined, "latency_s": first["latency_s"],
+                   "reason": first["reason"] if verdict == "VIOLATION" else ""}
+            if verdict == "CLEAN":
+                out["flagged_reason"] = first["reason"]
+            return out
+        if first["verdict"] is None:
+            return first  # failed first vote: returned as today, no row is written
+        return dict(first, votes="C")
 
     processed = 0
     failed = 0
@@ -2235,7 +2279,10 @@ def _strict_run(args) -> int:
                 else:
                     row = {"chunk": c["id"], "ranges": c["ranges"], "verdict": res["verdict"],
                            "engine": args.engine, "ts": _utc_now(),
-                           "reason": res["reason"], "latency_s": res["latency_s"]}
+                           "reason": res["reason"], "latency_s": res["latency_s"],
+                           "votes": res["votes"]}
+                    if "flagged_reason" in res:
+                        row["flagged_reason"] = res["flagged_reason"]
                     _state_append(state, row)
                     judged += 1
                     if res["verdict"] == "VIOLATION":

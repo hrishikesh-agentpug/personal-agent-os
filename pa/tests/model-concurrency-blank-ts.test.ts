@@ -10,6 +10,8 @@ import './test-env-guard.js';
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,9 +112,11 @@ describe('blank/missing ts reclaim (WP1)', () => {
     const home = makeTempHome();
     try {
       const dir = seedSlot(home, 'blank-ts', 1, '');
+      // WP2e: the claim probes slot existence with stat(dir) — the fake must
+      // map the dir itself, not just the ts file, or the slot reads as absent.
       _setDepsForTest({
         clock,
-        stat: fakeStat({ [join(dir, 'ts')]: clock() - STALE_MS - 60_000 }),
+        stat: fakeStat({ [join(dir, 'ts')]: clock() - STALE_MS - 60_000, [dir]: clock() - STALE_MS - 60_000 }),
       });
 
       const claim = await claimModelSlot('blank-ts', { writer: 'next', waitMs: 5000, home });
@@ -148,21 +152,56 @@ describe('blank/missing ts reclaim (WP1)', () => {
   });
 
   // (c) The fallback must not turn a LIVE slot into a reclamable one: a fresh
-  //     mtime is still "held".
+  //     mtime is still "held". (2026-12-07 WP2d re-anchor: the fixture used a
+  //     hardcoded pid that is dead on most machines, which the new dead-holder
+  //     rule legitimately reclaims — the invariant here is about a LIVE
+  //     holder, so the slot is seeded with this test process's pid.)
   it('(c) slot with EMPTY ts but a FRESH mtime is NOT reclaimed', async () => {
     const home = makeTempHome();
     try {
       process.env.PA_MODEL_CAP_DEFAULT = '1';
       const dir = seedSlot(home, 'fresh-ts', 1, '');
+      writeFileSync(join(dir, 'pid'), String(process.pid)); // LIVE holder overrides the seed pid
       _setDepsForTest({
         clock,
-        stat: fakeStat({ [join(dir, 'ts')]: clock() - 1_000 }),
+        stat: fakeStat({ [join(dir, 'ts')]: clock() - 1_000, [dir]: clock() - 1_000 }),
       });
 
       const claim = await claimModelSlot('fresh-ts', { writer: 'next', waitMs: 300, home });
       assert.equal(claim, null, 'a fresh slot must still be respected (cap 1, no second slot)');
       assert.equal(readFileSync(join(dir, 'ts'), 'utf8'), '', 'the fresh slot was not rewritten');
-      assert.equal(readFileSync(join(dir, 'pid'), 'utf8'), '217495', 'the live holder still owns it');
+      assert.equal(readFileSync(join(dir, 'pid'), 'utf8'), String(process.pid), 'the live holder still owns it');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  // (e) WP2d (2026-12-07): a PRESENT, parseable, DEAD pid is never
+  //     legitimately held — a server restart orphans every slot its pid
+  //     names, and the stale window must not delay the reclaim. The claim
+  //     takes slot 1 itself despite the FRESH ts (cap 1 pins which slot).
+  it('(e) slot with a DEAD pid pid-file and a FRESH ts IS reclaimed immediately', async () => {
+    const home = makeTempHome();
+    let dead = 0;
+    const victim = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await once(victim, 'exit');
+    dead = victim.pid!;
+    try {
+      process.env.PA_MODEL_CAP_DEFAULT = '1';
+      const dir = seedSlot(home, 'dead-holder', 1, '');
+      writeFileSync(join(dir, 'pid'), String(dead)); // dead holder overrides the seed pid
+      _setDepsForTest({
+        clock,
+        // WP2e: the dir itself must map too (stat(dir) is the existence probe);
+        // fresh — the stale window alone would hold it.
+        stat: fakeStat({ [join(dir, 'ts')]: clock() - 1_000, [dir]: clock() - 1_000 }),
+      });
+
+      const claim = await claimModelSlot('dead-holder', { writer: 'next', waitMs: 2000, home });
+      assert.ok(claim !== null, 'a dead-holder slot must be reclaimed without waiting out the stale window');
+      assert.equal(claim!.dir, dir, 'slot 1 itself is freed for the claimer');
+      assert.equal(readFileSync(join(dir, 'pid'), 'utf8'), String(process.pid), 'the claimer is the new holder');
+      releaseModelSlot(claim!);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

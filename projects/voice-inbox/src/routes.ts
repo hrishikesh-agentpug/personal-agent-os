@@ -36,6 +36,7 @@ import { createRequire } from 'node:module';
 import type Database from 'better-sqlite3';
 import {
   STARTED_INSTEAD_CANCEL_SUMMARY,
+  redirectBatchHeader,
   STEER_OUTCOME_PENDING,
   INPUT_LIMITS,
   FORM_FILE_EXTENSIONS,
@@ -110,6 +111,7 @@ import {
   readAuthRequestRowByState,
   writeAuthRequestRow,
 } from './auth-providers.js';
+import { isStatusChaseText } from './status-chase.js';
 import {
   acknowledgeConversation,
   appendEvent,
@@ -134,6 +136,7 @@ import {
   listConversationsPage,
   countConversations,
   listEvents,
+  TERMINAL_TASK_STATES,
   listInputRequests,
   listCancellableTasks,
   listRecentConversations,
@@ -456,6 +459,7 @@ function publicShareTask(task: TaskRow): Record<string, unknown> {
     routing_reason: _dropRoutingReason,
     worker_resource: _dropResource,
     worker_dispatch_id: _dropDispatch,
+    last_heartbeat_at: _dropLastHeartbeat,
     router_decision: _dropRouterDecision,
     router_placement: _dropRouterPlacement,
     router_target: _dropRouterTarget,
@@ -471,8 +475,11 @@ function publicShareTask(task: TaskRow): Record<string, unknown> {
     // conversation's pick (manual_select) and the serving turn's honored
     // word (router_operator_select) are worker-selection internals of
     // exactly the class this drop-list exists for (SPEC correction 10).
+    // Schema v31 (prompt-model-steering, 2026-12-06): the bare-pick
+    // model-source word (router_model_source) joins them — same class.
     manual_select: _dropManualSelect,
     router_operator_select: _dropRouterOperatorSelect,
+    router_model_source: _dropRouterModelSource,
     ...rest
   } = task;
   return rest;
@@ -1398,6 +1405,46 @@ function paManualSelectModule(): PaManualSelectModule | null {
 }
 
 /**
+ * prompt-model-steering WP2 (§2.3, 2026-12-06): the per-prompt pick's
+ * validate-and-degrade gate — POST /tasks's optional `model_select` body
+ * field (JSON object) or multipart `model_select` value part (a JSON string).
+ * Returns the RAW JSON-TEXT to store on the task, or undefined when the field
+ * is absent OR invalid — invalid degrades to today's behavior (the field is
+ * ignored, never a 400), the endpoint's established bad-field rule. Shape
+ * rules mirror the PUT endpoint's envelope validation: an object with keys
+ * exactly {cli} plus optional {model, effort}, and the envelope must parse
+ * through pa's ONE parser (`parseManualSelect`). No roster/catalog/prefs
+ * validation here BY DESIGN — an unresolvable pick is honest provenance
+ * ('unavailable') at dispatch time, not a create-time rejection.
+ */
+function perPromptSelectText(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  let envelope: unknown = value;
+  if (typeof envelope === 'string') {
+    const text = envelope.trim();
+    if (text.length === 0) return undefined;
+    try {
+      envelope = JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof envelope !== 'object' || envelope === null || Array.isArray(envelope)) {
+    return undefined;
+  }
+  const allowed = new Set(['cli', 'model', 'effort']);
+  for (const key of Object.keys(envelope as Record<string, unknown>)) {
+    if (!allowed.has(key)) return undefined;
+  }
+  const text = JSON.stringify(envelope);
+  try {
+    return paManualSelectModule()?.parseManualSelect(text) !== undefined ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The vi- task ids a DETACHED free stack waterfall run is currently serving
  * (the async-work registry's live rows' `taskId` = LANE_TASK_ID — the voice
  * task id this work belongs to). The `orchestration_active` conversation flag
@@ -1417,6 +1464,26 @@ async function liveBackgroundTaskIds(): Promise<Set<string>> {
     return out;
   } catch {
     return new Set<string>();
+  }
+}
+
+/** The strict variant the bulk-redirect fold reads: a registry FAULT answers
+ *  null, so the caller can fail toward NOT cancelling (round-2 B — a
+ *  fail-open empty read would silently fold physically live work). The
+ *  fail-open {@link liveBackgroundTaskIds} above stays for its other
+ *  callers. */
+async function liveBackgroundTaskIdsStrict(): Promise<Set<string> | null> {
+  try {
+    const rows = await paObservationsModule().readLiveAsyncWork();
+    const out = new Set<string>();
+    for (const row of rows) {
+      if (row.live && typeof row.taskId === 'string' && /^vi-[0-9a-f]{12}$/.test(row.taskId)) {
+        out.add(row.taskId);
+      }
+    }
+    return out;
+  } catch {
+    return null;
   }
 }
 
@@ -2814,6 +2881,17 @@ export function createRouter(deps: RouteDeps): Router {
     }
   }
 
+  /** Verify F2 (bulk-redirect verify, 2026-12-07): a follow-up row still at
+   *  `new`/`deciding` is an UNDECIDED draft the operator never sent — the
+   *  create path registers it and the engine holds it for the decision. The
+   *  bulk-redirect fold never cancels one. Read through the TABLE, not the
+   *  engine wiring — the draft's undecidedness is ledger state, not engine
+   *  state. */
+  function isUndecidedFollowupDraft(tenantId: string, m: TaskRow): boolean {
+    const fu = getFollowup(deps.db, tenantId, m.task_id);
+    return fu !== undefined && (fu.state === 'new' || fu.state === 'deciding');
+  }
+
   /** POST /tasks/:id/redirect (phase B, §5.1 "Start now instead"): a WAITING
    *  message (§2.3) starts now. A NEW task in the same conversation carries
    *  its words, recording and attachments as an interrupt steer (the steer
@@ -2825,12 +2903,76 @@ export function createRouter(deps: RouteDeps): Router {
     if (!isWaiting || (waiting.source !== 'voice' && waiting.source !== 'text')) {
       return errorBody(409, 'only a waiting message can start now instead');
     }
+    // Bulk redirect (operator ruling 2026-12-07): "Redirect should redirect
+    // everything above it and including itself" — the still-unresolved prompts
+    // ABOVE the clicked one in this conversation fold into the redirect. The
+    // scan runs BEFORE the carrier exists (a created_at tie between the new
+    // task and the clicked prompt must never classify the carrier as above
+    // itself). "Above" = created before the clicked prompt (created_at,
+    // task_id tie-break). Live work keeps today's behavior: a RUNNING or
+    // TRANSCRIBING sibling is never killed. An awaiting_input sibling folds
+    // only when this redirect is not chase-shaped — the WP-3 rule
+    // task_steer.py applies to its own awaiting sweep (a status chase never
+    // cancels a parked ask).
+    const chaseShaped = isStatusChaseText(waiting.request_text);
+    // Verify F2 (bulk-redirect verify, 2026-12-07): a follow-up row still at
+    // new/deciding is an UNDECIDED draft — the create path holds it for the
+    // operator's decision and the operator never sent it. The fold never
+    // cancels it. Verify F5: a sibling whose run is PHYSICALLY live (the
+    // async-work registry names its task) keeps producing — a ledger flip to
+    // cancelled would drop its output and the purge verb would kill its
+    // thread, so it is treated exactly like a running sibling. Round-2 B: a
+    // registry FAULT fails toward NOT cancelling — the fold skips every above
+    // sibling this request (loud), never off a silent empty read.
+    const liveRuns = await liveBackgroundTaskIdsStrict();
+    const unresolvedAbove = listConversationTasks(deps.db, tenant.tenant_id, waiting.conversation_id).filter(
+      (m) =>
+        m.task_id !== waiting.task_id &&
+        !TERMINAL_TASK_STATES.has(m.state) &&
+        m.state !== 'running' &&
+        m.state !== 'transcribing' &&
+        !(m.state === 'awaiting_input' && chaseShaped) &&
+        !isUndecidedFollowupDraft(tenant.tenant_id, m) &&
+        (m.created_at < waiting.created_at ||
+          (m.created_at === waiting.created_at && m.task_id < waiting.task_id))
+    );
+    let above: TaskRow[];
+    if (liveRuns === null) {
+      console.warn(
+        `[bulk-redirect] live-run registry read failed; folding nothing above ${waiting.task_id} this request`
+      );
+      above = [];
+    } else {
+      above = unresolvedAbove.filter((m) => !liveRuns.has(m.task_id));
+    }
+    // Carry-the-text ruling (operator, 2026-12-07): the carrier's request text
+    // ABSORBS every folded prompt's words — oldest first, then the clicked
+    // prompt's own — under the ONE batch header, so the new turn answers them
+    // all together. A voice row contributes its transcript (the actual words);
+    // a still-transcribing row contributes nothing (its placeholder is not
+    // words). The folded rows keep their own request_text as the record —
+    // absorption is into what the worker is TOLD, never a rewrite of the
+    // cancelled rows.
+    const absorbedTexts = above
+      .map((m) => {
+        if (m.source !== 'voice') return m.request_text;
+        if (m.transcript !== null && m.transcript.trim() !== '') return m.transcript;
+        return m.request_text === VOICE_TRANSCRIBING_PLACEHOLDER ? '' : m.request_text;
+      })
+      .filter((t) => t.trim() !== '');
+    const carrierRequestText =
+      absorbedTexts.length === 0
+        ? waiting.request_text
+        : `${redirectBatchHeader(absorbedTexts.length + 1)}\n\n${[
+            ...absorbedTexts,
+            waiting.request_text,
+          ].join('\n\n')}`;
     const feedbackAbout = waiting.feedback_about ?? undefined;
     let task: TaskRow;
     try {
       task = createTask(deps.db, tenant.tenant_id, {
         source: waiting.source,
-        requestText: waiting.request_text,
+        requestText: carrierRequestText,
         ...(waiting.source === 'voice' && waiting.transcript !== null ? { transcript: waiting.transcript } : {}),
         conversationId: waiting.conversation_id,
         steerMode: 'interrupt',
@@ -2881,6 +3023,27 @@ export function createRouter(deps: RouteDeps): Router {
         return errorBody(500, 'could not copy the attachments');
       }
     }
+    // Round-2 A: a folded sibling's attachments ride to the carrier too — its
+    // words are absorbed, so its files must be servable. A name the carrier
+    // dir already holds keeps BOTH, the sibling copy prefixed with its task
+    // id. Best-effort per file: a copy that cannot land costs the carrier
+    // that file, never the redirect (the sibling's own row keeps its copy).
+    if (above.length > 0) {
+      const taskDir = join(deps.filesDir, task.task_id);
+      try { mkdirSync(taskDir, { recursive: true }); } catch { /* handled per copy */ }
+      for (const sibling of above) {
+        for (const name of retryAttachmentNames(sibling.task_id)) {
+          const finalName = existsSync(join(taskDir, name)) ? `${sibling.task_id}-${name}` : name;
+          const tmpPath = join(deps.filesDir, `tmp-${randomUUID()}.attach`);
+          try {
+            copyFileSync(join(deps.filesDir, sibling.task_id, name), tmpPath);
+            renameSync(tmpPath, join(taskDir, finalName));
+          } catch {
+            try { rmSync(tmpPath, { force: true }); } catch { /* best effort */ }
+          }
+        }
+      }
+    }
     try {
       transitionTask(deps.db, tenant.tenant_id, waiting.task_id, 'cancelled', {
         eventKind: 'task.cancelled',
@@ -2890,7 +3053,38 @@ export function createRouter(deps: RouteDeps): Router {
     } catch (e) {
       return ledgerErrorResponse(e);
     }
+    // The fold: every above-prompt ends cancelled with the SAME
+    // started_instead_as evidence as the clicked one, so the PWA fold covers
+    // it. Best-effort per sibling: one refusing transition (a sibling that
+    // moved meanwhile) skips that sibling, it never fails the redirect.
+    // Round-2 B: liveness is RE-CHECKED per sibling right before its cancel —
+    // a lane thread that started inside the create/copy window is skipped
+    // (its words may already be absorbed; a duplicate answer is acceptable, a
+    // dropped run is not) — and a mid-fold registry fault STOPS the fold
+    // (fail toward not cancelling).
+    const foldedRows: TaskRow[] = [];
+    for (const sibling of above) {
+      const liveNow = await liveBackgroundTaskIdsStrict();
+      if (liveNow === null) {
+        console.warn(
+          `[bulk-redirect] live-run registry read failed mid-fold; stopping the fold of ${waiting.task_id}`
+        );
+        break;
+      }
+      if (liveNow.has(sibling.task_id)) continue;
+      try {
+        transitionTask(deps.db, tenant.tenant_id, sibling.task_id, 'cancelled', {
+          eventKind: 'task.cancelled',
+          eventSummary: STARTED_INSTEAD_CANCEL_SUMMARY,
+          eventPayload: { by: 'operator', started_instead_as: task.task_id },
+        });
+      } catch {
+        continue;
+      }
+      foldedRows.push(sibling);
+    }
     await appendPurgeEntry(tenant.tenant_id, waiting);
+    for (const foldedRow of foldedRows) await appendPurgeEntry(tenant.tenant_id, foldedRow);
     let enqueued: 'queued' | 'queue-failed' | 'invalid-inbox';
     try {
       enqueued = await enqueueInboxEntry(tenant.tenant_id, task, { audioPath: undefined });
@@ -2907,6 +3101,10 @@ export function createRouter(deps: RouteDeps): Router {
       steer_target: steerTarget(deps.db, tenant.tenant_id, task.conversation_id),
       steer_outcome: STEER_OUTCOME_PENDING,
       replaces: waiting.task_id,
+      // Conditional presence (the share/router_* convention): the ids of the
+      // above-queue prompts this redirect folded in, oldest first. Absent
+      // when the queue above was empty.
+      ...(foldedRows.length > 0 ? { folded: foldedRows.map((r) => r.task_id) } : {}),
     });
   }
 
@@ -3016,6 +3214,12 @@ export function createRouter(deps: RouteDeps): Router {
     // this send. Validate-and-degrade: an invalid value is ignored (no dedup
     // for that send), never a 400.
     let clientRequestId: string | undefined;
+    // prompt-model-steering WP2 (§2.3, 2026-12-06): the per-prompt model pick
+    // — the RAW value as it arrived (body field or multipart value part);
+    // `modelSelectText` holds it only after the shared validate-and-degrade
+    // gate below.
+    let modelSelectRaw: unknown;
+    let modelSelectText: string | undefined;
 
     if (ctype.includes('multipart/form-data')) {
       const parts = parseMultipart(req.body, ctype);
@@ -3164,6 +3368,14 @@ export function createRouter(deps: RouteDeps): Router {
         const value = clientRequestPart.data.toString('utf8').trim();
         if (CLIENT_REQUEST_ID_PATTERN.test(value)) clientRequestId = value;
       }
+      // §2.3: the per-prompt pick rides as a JSON-string value part (a plain
+      // value part, not a file part — the strayFilePart check above only
+      // rejects unexpected FILE parts).
+      const modelSelectPart = parts.find((p) => p.name === 'model_select');
+      if (modelSelectPart) {
+        const value = modelSelectPart.data.toString('utf8').trim();
+        if (value.length > 0) modelSelectRaw = value;
+      }
     } else {
       const body = asObject(req.body);
       if (!body) return errorBody(400, 'invalid json');
@@ -3239,6 +3451,8 @@ export function createRouter(deps: RouteDeps): Router {
         const value = clientRequestRaw.trim();
         if (CLIENT_REQUEST_ID_PATTERN.test(value)) clientRequestId = value;
       }
+      // §2.3: the per-prompt pick as a JSON object body field.
+      modelSelectRaw = body['model_select'];
     }
 
     if (feedbackAbout !== undefined && !/^vi-[0-9a-f]{12}$/.test(feedbackAbout)) {
@@ -3247,6 +3461,11 @@ export function createRouter(deps: RouteDeps): Router {
     if (feedbackAbout !== undefined && continuesId !== undefined) {
       return errorBody(400, 'feedback_about cannot be combined with continues');
     }
+
+    // prompt-model-steering WP2 (§2.3): validate-and-degrade the per-prompt
+    // pick ONCE, before any row exists — an invalid value is ignored (the
+    // field simply doesn't ride), never a 400.
+    modelSelectText = perPromptSelectText(modelSelectRaw);
 
     // Steer + shell version gate (routing-brain-owns-dispatch §0.4,
     // 2026-10-19): 'auto' = the client did not pick — the routing brain
@@ -3357,11 +3576,33 @@ export function createRouter(deps: RouteDeps): Router {
         deps.db,
         tenant.tenant_id,
         source === 'voice'
-          ? { source, requestText, initialState: 'transcribing', conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false }
-          : { source, requestText, conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false }
+          ? { source, requestText, initialState: 'transcribing', conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
+          : { source, requestText, conversationId, steerMode: steer, feedbackAbout, surface, deviceOs, deviceInstall, deviceTimezone, deviceLocale, clientRequestId, supersedeAtJoin: false, ...(modelSelectText !== undefined ? { manualSelectOverride: modelSelectText } : {}) }
       );
     } catch (e) {
       return ledgerErrorResponse(e);
+    }
+    // prompt-model-steering WP2 (§2.3): on a NEW conversation (no `continues`)
+    // a pick ALSO writes conversation_meta.manual_select — through the PUT
+    // endpoint's ONE writer (setConversationMeta), never a second writer — so
+    // the creation-dialog selector lands as the conversation default while the
+    // per-turn snapshot above governs THIS turn either way. Best-effort: a
+    // failed meta write cannot un-create the task (the snapshot still governs
+    // this turn; only the conversation default is lost), so it degrades, never
+    // errors the create.
+    if (modelSelectText !== undefined && continuesId === undefined) {
+      try {
+        setConversationMeta(
+          deps.db,
+          tenant.tenant_id,
+          task.task_id,
+          { manualSelect: modelSelectText },
+          (deps.now ?? (() => new Date()))().toISOString(),
+        );
+      } catch {
+        /* the conversation-default write is best-effort; the turn's own
+           snapshot (manualSelectOverride) is already committed */
+      }
     }
     let followupRow: FollowupRow | undefined;
     if (followupRequested !== undefined && followupEngine !== undefined) {

@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { configPath } from '../../../paths.js';
+import { configPath, paHome } from '../../../paths.js';
 import { parse as parseYaml } from 'yaml';
 import { repoRootFromModule } from '../../git-root.js';
 import { readActive } from '../../reservations.js';
@@ -26,6 +26,24 @@ const CEILING_WARN_INTERVAL_MS = HOUR;
 /** macOS/Linux start times are derived from elapsed whole seconds, so one
  *  server's reading jitters; a bigger move means it was restarted. */
 const START_TIME_JITTER_MS = 5_000;
+/** The vi-build wave marker self-expires after 30 min by its mtime (AI-429). */
+const WATCHDOG_PAUSE_MAX_AGE_MS = 30 * MINUTE;
+
+/** `<PA_HOME>/voice-inbox/watchdog-pause` — the marker every vi-tree build
+ *  creates BEFORE compiling (AI-429, 2026-10-10). Cross-OS since 2026-12-07:
+ *  before that only the Windows launcher (run-server-hidden.vbs) read it, so
+ *  on macOS/ubuntu a build-heavy wave restarted the server once per rebuild,
+ *  each restart killing live dispatches. This job now honours it on every OS:
+ *  a FRESH marker (exists, mtime within 30 min) reads as busy — the same arm
+ *  as the @build reservation — collapsing the storm to one restart per wave;
+ *  an expired marker blocks nothing. */
+function hasFreshWatchdogPauseMarker(now: number): boolean {
+  try {
+    return now - statSync(join(paHome(), 'voice-inbox', 'watchdog-pause')).mtimeMs <= WATCHDOG_PAUSE_MAX_AGE_MS;
+  } catch {
+    return false; // absent marker — never busy on its account
+  }
+}
 
 interface StaleState {
   /** Start time of the server the pending clock belongs to. */
@@ -480,7 +498,9 @@ export const inboxIdleRestartJob: MaintenanceJob = {
       ? '@build reservation'
       : (await resolveHasLiveBuildOrTestRun())
         ? 'tracked build/test run'
-        : null;
+        : hasFreshWatchdogPauseMarker(ctx.now)
+          ? 'watchdog pause marker'
+          : null;
     const isIdle = busyWith === null;
     staleState.consecutiveIdleTicks = isIdle ? staleState.consecutiveIdleTicks + 1 : 0;
 

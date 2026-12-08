@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { paHome } from '../../paths.js';
 import { dictationDir, dictationRoot, readDictationRecord } from '../dictation-records.js';
 import { orphanWorkerReapJob } from './jobs/orphan-worker-reap.js';
+import { modelSlotReapJob } from './jobs/model-slot-reap.js';
 import { blackboardPurgeJob } from './jobs/blackboard-purge.js';
 import { stalenessCheckJob } from './jobs/staleness-check.js';
 import { skillLogRotateJob } from './jobs/skill-log-rotate.js';
@@ -68,6 +69,9 @@ import { pushFlowResumeJob } from './jobs/push-flow-resume.js';
 import { nameCorpusRefreshJob } from './jobs/name-corpus-refresh.js';
 import { knowledgePublishJob } from './jobs/knowledge-publish.js';
 import { inboxIdleRestartJob } from './jobs/inbox-idle-restart.js';
+import { releaseNightlyJob } from './jobs/release-nightly.js';
+import { flowWatchJob } from './jobs/flow-watch.js';
+import { flowPullbackJob } from './jobs/flow-pullback.js';
 
 /** Dictation retention window (dictation-bubble WP-2, 2026-11-02). */
 export const DICTATION_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -157,6 +161,7 @@ const dictationPruneJob: MaintenanceJob = {
 export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
   // pa-host jobs
   orphanWorkerReapJob,
+  modelSlotReapJob,
   blackboardPurgeJob,
   stalenessCheckJob,
   skillLogRotateJob,
@@ -222,6 +227,9 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
     nameCorpusRefreshJob,
     knowledgePublishJob,
     inboxIdleRestartJob,
+    releaseNightlyJob,
+    flowWatchJob,
+    flowPullbackJob,
 ];
 
 export function jobsForHost(host: MaintenanceHost): MaintenanceJob[] {

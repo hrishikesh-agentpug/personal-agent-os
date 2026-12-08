@@ -37,7 +37,11 @@ import { checkSkillRequires, listIndexEntries } from '../lib/integrations/store.
 import { decideSkillDispatch } from '../lib/model-router/skill-dispatch.js';
 import { buildHopExtraArgs } from '../lib/model-router/dispatch-hops.js';
 import type { DispatchHop } from '../lib/model-router/dispatch-hops.js';
-import { buildRoutingProvenanceEnv } from '../lib/routing-provenance.js';
+import { resolveTrunkRefs, isDegenerate } from '../lib/git-cadence.js';
+import { parseApprovalName, outcomeName, parseOutcome, tagBodyOf } from '../lib/flow/records.js';
+import type { TrunkRefs } from '../types.js';
+import { buildRoutingProvenanceEnv, operatorSelectEnv } from '../lib/routing-provenance.js';
+import { parseManualSelect } from '../lib/model-router/manual-select.js';
 import { setKnownCliDefaultModelsProvider, resolveWorkerPinnedLlm, resolveWorkerPinnedEffort } from '../lib/tunables.js';
 import { readDefaultModels } from '../lib/model-catalog.js';
 import { repoLockKey, repoLockKeys, resolveRepos, groupPathsByRepo, qualifyPath, type RepoEntry, type RepoId, type RepoSetSeams } from '../lib/git-repo-set.js';
@@ -497,13 +501,13 @@ function pushLandingGitOut(args: string[], cwd: string): { ok: boolean; out: str
  * ok but different, or the remote ref absent while a local HEAD exists ⇒
  * not-landed.
  */
-export function verifyPushLandingDetail(repoRoot: string): PushLandingDetail {
+export function verifyPushLandingDetail(repoRoot: string, remoteName = 'origin', branchName = 'main'): PushLandingDetail {
   const head = pushLandingGitOut(['rev-parse', 'HEAD'], repoRoot);
   if (!head.ok) {
     return { verdict: 'unverifiable', localHead: null, remoteTip: null, gitError: head.err };
   }
   const localHead = head.out.split(/\r?\n/)[0].trim();
-  const remote = pushLandingGitOut(['ls-remote', 'origin', 'refs/heads/main'], repoRoot);
+  const remote = pushLandingGitOut(['ls-remote', remoteName, `refs/heads/${branchName}`], repoRoot);
   if (!remote.ok) {
     return { verdict: 'unverifiable', localHead, remoteTip: null, gitError: remote.err };
   }
@@ -516,6 +520,67 @@ export function verifyPushLandingDetail(repoRoot: string): PushLandingDetail {
   return remoteTip === localHead
     ? { verdict: 'landed', localHead, remoteTip, gitError: null }
     : { verdict: 'not-landed', localHead, remoteTip, gitError: null };
+}
+
+/** The last `APPROVAL: <tag>` line of a handover's output (build-spec 2.5), or null. */
+export function lastApprovalTag(output: string): string | null {
+  let tag: string | null = null;
+  for (const line of output.split(/\r?\n/)) {
+    const m = /^APPROVAL: (\S+)\s*$/.exec(line);
+    if (m) tag = m[1];
+  }
+  return tag;
+}
+
+export interface FlowLandingDetail {
+  verdict: 'landed' | 'queued' | 'not-landed' | 'unverifiable';
+  /** One line for the error or the output note. */
+  detail: string;
+}
+
+/**
+ * Landing check with a NON-degenerate ref map (build-spec 2.2, 2.5, WP-18). The push
+ * skill hands the candidate over and prints `APPROVAL: <tag>`; the Mac publisher answers
+ * with the outcome tag `outcome/<machine>/<stamp>` on the private remote. The record is
+ * read only through lib/flow/records.ts (the single parser).
+ */
+export function verifyFlowLanding(repoRoot: string, refs: TrunkRefs, output: string): FlowLandingDetail {
+  const approval = lastApprovalTag(output);
+  if (!approval) {
+    return /FLOW HANDOVER NOTHING-NEW/.test(output)
+      ? { verdict: 'landed', detail: 'nothing new to publish' }
+      : { verdict: 'not-landed', detail: 'no APPROVAL line in the push output; nothing was handed over' };
+  }
+  let name: { machine: string; stamp: string };
+  try { name = parseApprovalName(approval); } catch (e: any) {
+    return { verdict: 'not-landed', detail: `malformed APPROVAL tag ${approval}: ${e?.message ?? e}` };
+  }
+  const outcomeRef = `refs/tags/${outcomeName(name.machine, name.stamp)}`;
+  const ls = pushLandingGitOut(['ls-remote', refs.private_remote, outcomeRef], repoRoot);
+  if (!ls.ok) return { verdict: 'unverifiable', detail: `cannot read the outcome tag from ${refs.private_remote} (${ls.err})` };
+  if (!ls.out.trim()) return { verdict: 'queued', detail: `queued for publication (${approval})` };
+  const fetched = pushLandingGitOut(['fetch', '--quiet', refs.private_remote, outcomeRef], repoRoot);
+  if (!fetched.ok) return { verdict: 'unverifiable', detail: `cannot fetch the outcome tag (${fetched.err})` };
+  const raw = pushLandingGitOut(['cat-file', 'tag', 'FETCH_HEAD'], repoRoot);
+  if (!raw.ok) return { verdict: 'unverifiable', detail: `cannot read the outcome tag (${raw.err})` };
+  let outcome;
+  try { outcome = parseOutcome(tagBodyOf(raw.out)); } catch (e: any) {
+    return { verdict: 'unverifiable', detail: `unreadable outcome record for ${approval}: ${e?.message ?? e}` };
+  }
+  if (outcome.result === 'refused') {
+    return { verdict: 'not-landed', detail: `outcome refused for ${approval}: reason ${outcome.reason}` };
+  }
+  if (outcome.result !== 'published') {
+    return { verdict: 'not-landed', detail: `outcome ${outcome.result} for ${approval}: reason ${outcome.reason}` };
+  }
+  const pub = pushLandingGitOut(['fetch', '--quiet', refs.public_remote, `refs/heads/${refs.merge_branch}`], repoRoot);
+  if (!pub.ok) return { verdict: 'unverifiable', detail: `cannot read ${refs.public_remote}/${refs.merge_branch} (${pub.err})` };
+  const tip = pushLandingGitOut(['rev-parse', 'FETCH_HEAD'], repoRoot);
+  if (!tip.ok) return { verdict: 'unverifiable', detail: `cannot read the public ${refs.merge_branch} tip (${tip.err})` };
+  const anc = spawnSync('git', ['merge-base', '--is-ancestor', outcome.published, tip.out], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: PUSH_LANDING_GIT_TIMEOUT_MS });
+  return anc.status === 0
+    ? { verdict: 'landed', detail: `published ${outcome.published}` }
+    : { verdict: 'not-landed', detail: `outcome published ${outcome.published} but public ${refs.merge_branch} (${tip.out}) does not contain it` };
 }
 
 /** Tri-state form of the landing check (the exported test seam). */
@@ -1313,9 +1378,24 @@ async function handleSkillResult(
   const pushFlowJudge = (process.env.PA_PUSH_FLOW_JOURNAL ?? '') !== '';
   if (result.success === true && skillName === PUSH_LANDING_SKILL && !pushFlowJudge) {
     const repoRoot = await resolvePushLandingRepoRoot(skillCwd);
-    const landing = verifyPushLandingDetail(repoRoot);
+    let refs = resolveTrunkRefs(undefined);
+    try { refs = resolveTrunkRefs((await loadConfig()).git_workflow); } catch { /* no readable config: degenerate defaults */ }
+    if (!isDegenerate(refs)) {
+      const flow = verifyFlowLanding(repoRoot, refs, result.output ?? '');
+      if (flow.verdict === 'queued') {
+        result.output = `${result.output ?? ''}\n${flow.detail}`.replace(/^\n/, '');
+      } else if (flow.verdict !== 'landed') {
+        const detail = flow.verdict === 'not-landed'
+          ? `push not-landed: ${flow.detail}`
+          : `push landing unverifiable: ${flow.detail}`;
+        log('error', 'run', `Skill ${skillName} ${detail}`, { skill: skillName, worker, exitCode: result.exitCode, duration, pushLanding: flow.verdict });
+        result.success = false;
+        result.error = result.error ? `${result.error}\n${detail}` : detail;
+      }
+    } else {
+    const landing = verifyPushLandingDetail(repoRoot, refs.public_remote, refs.merge_branch);
     if (landing.verdict === 'not-landed') {
-      const detail = `push not-landed: worker reported success but origin/main (${landing.remoteTip ?? 'absent'}) != local HEAD (${landing.localHead}); nothing was uploaded`;
+      const detail = `push not-landed: worker reported success but ${refs.public_remote}/${refs.merge_branch} (${landing.remoteTip ?? 'absent'}) != local HEAD (${landing.localHead}); nothing was uploaded`;
       log('error', 'run', `Skill ${skillName} ${detail}`, {
         skill: skillName,
         worker,
@@ -1340,6 +1420,7 @@ async function handleSkillResult(
       });
       result.success = false;
       result.error = result.error ? `${result.error}\n${detail}` : detail;
+    }
     }
   }
 
@@ -1776,6 +1857,12 @@ export async function runCommand(
       await handleSkillResult(lockResult, 'lock', skillName, Date.now() - waitStart, extraArgs, depth, preferredWorker, skill.frontmatter.operator_output === true, allSecrets, skill.frontmatter.inbox_delivery === true, skill.frontmatter.strict_output === true, skill.frontmatter.operator_output_receipts, skill.frontmatter.cwd);
       return lockResult;
     }
+    // build-spec 2.6.1: a skill holding the git-workflow lock tells its children
+    // (`pa update --from` and friends) that the lock is already held, so they do not
+    // wait on their own parent. Only set while the lock is actually held.
+    if (exclusiveResource === 'git-workflow') {
+      secrets = { ...secrets, PA_GIT_WORKFLOW_LOCK_HELD: '1' };
+    }
     // Heartbeat while the run is in flight: acquireLock evicts a lock whose
     // heartbeat is older than HEARTBEAT_STALE_MS (5 min) PLUS a bounded grace
     // window (150s) when the holder's PID is still alive (see blackboard.ts's
@@ -2093,12 +2180,22 @@ export async function runCommand(
   // the exclusive_resource lock (a lock-busy skip never asks). This file only
   // FORWARDS the answer: `command`/`rule` ride the preferred-worker arm below
   // unchanged; a `router` or rung-3 `floor` bag becomes the failover order.
+  // Operator model select (decision A4, 2026-12-07): a caller that dispatches
+  // a skill run FROM a picked conversation passes the governing envelope
+  // through PA_MANUAL_SELECT — raw JSON-TEXT, exactly what tasks.manual_select
+  // snapshots — and THE one parser reads it. Tolerant by construction:
+  // absent/invalid ⇒ undefined ⇒ today's no-pick behavior, never a failure.
+  // Precedence is untouched: the `--worker` command, `worker_pin: hard` /
+  // `no_fallback` and manual_only rows all decide (or bail) BEFORE the ask,
+  // where the pick alone applies.
+  const envManualSelect = parseManualSelect(process.env.PA_MANUAL_SELECT);
   const decision = await decideSkillDispatch({
     skillName,
     frontmatter: skill.frontmatter,
     body: skill.prompt,
     runArgs: [promptArgs?.trim() ?? '', extraArgs.join('\n').trim()].filter((s) => s !== '').join('\n'),
     ...(preferredWorker ? { commandWorker: preferredWorker } : {}),
+    ...(envManualSelect ? { manualSelect: envManualSelect } : {}),
     config: await loadConfig(),
   });
   log('info', 'run', `Skill ${skillName}: worker decision ${decision.decision} (${decision.reason})`, {
@@ -2114,7 +2211,40 @@ export async function runCommand(
   });
   const bag = decision.bag;
   const hopFor = (w: WorkerConfig): DispatchHop | undefined => bag?.hops.find((h) => h.worker === w.name);
-  const routeStampFor = (w: WorkerConfig) => ({ hop: hopFor(w), routingEnv });
+  const routeStampFor = (w: WorkerConfig) => {
+    const hop = hopFor(w);
+    // Operator model select honor word (decision A4 + item 1c + follow-up,
+    // 2026-12-07): the lane executor's per-hop semantics — the SERVING hop's
+    // word lands (last-event-wins over the cascade's per-attempt getEnv).
+    // Stamped ONLY on bag rows, the paths where the pick machinery actually
+    // ran; the `--worker` command and hard-pin rows keep today's silence (an
+    // explicit operator command outranked the pick — not an availability
+    // fact, so the `unavailable` word would lie). A RESOLVED-but-unavailable
+    // pick clears the carrier (decision.manualSelectUnavailable) so the word
+    // is `unavailable`, not `overridden` — but the marker is DECISION-time
+    // truth: the serving hop that IS the pick's worker (a cooldown expired
+    // before the attempt) prefers the honor comparison, and the marker only
+    // wins on a hop that is not the pick's worker.
+    const pickUnavailableHere =
+      decision.manualSelectUnavailable === true
+      && decision.manualSelect !== undefined
+      && w.name !== decision.manualSelect.cli;
+    const stampEnv = bag !== undefined && envManualSelect !== undefined
+      ? {
+          ...routingEnv,
+          ...operatorSelectEnv(
+            pickUnavailableHere ? undefined : decision.manualSelect,
+            {
+              worker: w.name,
+              ...(hop?.model !== undefined ? { model: hop.model } : {}),
+              ...(hop?.effort !== undefined ? { effort: hop.effort } : {}),
+            },
+            envManualSelect,
+          ),
+        }
+      : routingEnv;
+    return { hop, routingEnv: stampEnv };
+  };
   const workerPref = decision.preferredWorker;
   const willFailover = !skill.frontmatter.no_fallback;
   if (workerPref) {

@@ -912,7 +912,7 @@ server-side; no request input reaches a path. They are
 `~/.pa/topic-brains/<id>/BRAIN.md` and the Ecosystem KB directory, resolved by
 kb.ts's `defaultKbRoots()`. Topics ride `paHome()`; domains ride recall.ts's
 `PA_KB_SOURCES_PATH` knob when set (that value is a FILE and its directory is the KB)
-else the same key read from `<PA_HOME>/secrets.env` (pa's `parseSecretsEnv`, lazy `pa/dist` require; the server process does not load secrets.env); no domain docs (empty list, no error) when neither has it.
+else the same key read from `<PA_HOME>/secrets.env` (pa's `kbSourcesPath`, lazy `pa/dist` require, the same resolution operator `kb_note` writes use; the server process does not load secrets.env); no domain docs (empty list, no error) when neither has it.
 
 The parser drops agent-facing chrome
 (HTML comments, blockquote lines, `Other topics:` / `Central brain:` footers) so the

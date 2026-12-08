@@ -1377,6 +1377,14 @@ export interface ThreadClaimOptions {
    *  separately. A throw reads as undefined (fail-open — a resolver fault
    *  must never change what claims). */
   conversationKeyFor?: (rec: ThreadRecord) => string | undefined;
+  /** WP2c F2 (2026-12-07): session workers with an ACTIVE bench, resolved by
+   *  the async caller (claimThreadStarts, lazy dynamic import of rate-limits —
+   *  no module-cycle edge) with the fail-open posture (a thrown check reads
+   *  as not-cooling). A grouped record whose captured session's worker is in
+   *  the set contributes NO child-resume pointer to the composed batch goal —
+   *  the successor goes through fresh-dispatch routing, which honors benches.
+   *  Absent/empty ⇒ byte-identical composition. */
+  coolingSessionWorkers?: ReadonlySet<string>;
 }
 
 export interface ThreadClaimSelection {
@@ -1454,7 +1462,7 @@ export function selectThreadClaims(map: Map<string, ThreadRecord>, opts: ThreadC
       const group = startable.filter((r) => r !== rec && !taken.has(r.id) && conversationKeyOf(r) === convKey);
       if (group.length > 0) {
         const all = [rec, ...group];
-        rec.goal = composeBatchRecoveryGoal(all);
+        rec.goal = composeBatchRecoveryGoal(all, opts.coolingSessionWorkers !== undefined && opts.coolingSessionWorkers.size > 0 ? { coolingSessionWorkers: opts.coolingSessionWorkers } : undefined);
         rec.voiceTaskIds = [...new Set(all.flatMap((r) => r.voiceTaskIds ?? []))];
         if (rec.pwa !== undefined) {
           delete rec.pwa.decision;
@@ -1492,10 +1500,20 @@ export function selectThreadClaims(map: Map<string, ThreadRecord>, opts: ThreadC
  *  worker the three ruling behaviors the dispatch machinery already supports:
  *  per-task progress events, per-task completion (`task_complete.py --task`),
  *  and parallel-subagent-vs-sequential by independence — the worker decides
- *  by reading the tasks. Pure; exported for the claim pins. */
-export function composeBatchRecoveryGoal(all: readonly ThreadRecord[]): string {
+ *  by reading the tasks. Pure; exported for the claim pins.
+ *
+ *  WP2c F2 (2026-12-07): `coolingSessionWorkers` — session workers with an
+ *  ACTIVE bench (resolved fail-open by the async caller; this function stays
+ *  pure and sync). A record whose captured session's worker is in the set
+ *  contributes NO resume pointer: resuming would re-drive a benched CLI, and
+ *  the fresh dispatch (which honors benches) must own the pick. The record's
+ *  task block itself survives — the work is still queued, only the child-run
+ *  pointer is withheld. Absent/empty ⇒ byte-identical to the pre-WP2c goal
+ *  (pinned by lane-batch-recovery-cooling.test.ts BR-C2 beside S19). */
+export function composeBatchRecoveryGoal(all: readonly ThreadRecord[], opts?: { coolingSessionWorkers?: ReadonlySet<string> }): string {
+  const cooling = opts?.coolingSessionWorkers;
   const blocks = all.map((r, i) => {
-    const pointer = r.session !== undefined
+    const pointer = r.session !== undefined && cooling?.has(r.session.worker) !== true
       ? `\n(Recovery: this task's earlier run was captured mid-work as CLI session ${r.session.session_id} (${r.session.worker}) — if its work was already underway, resume that run as a child session (${r.session.worker} --resume ${r.session.session_id} "...") instead of starting over.)`
       : '';
     const ids = (r.voiceTaskIds ?? []).join(', ');
@@ -1542,11 +1560,46 @@ export async function claimThreadStarts(key: string, opts: { serial?: boolean; c
       }
       await persist(key, map);
     }
+    // WP2c F2 (2026-12-07): resolve the captured-session workers' bench state
+    // ONCE per claim, before composition. Lazy dynamic import — thread-store
+    // gains NO module-cycle edge (rate-limits never imports this file).
+    // Fail-open twice over: a failed import or a thrown per-worker check
+    // reads as not-cooling (byte-identical composition); a store fault INSIDE
+    // the seam reads as cooling, the seam's own fail-closed-per-worker
+    // posture — the same posture the fresh dispatch applies.
+    let coolingSessionWorkers: ReadonlySet<string> | undefined;
+    const sessionWorkers = new Set<string>();
+    for (const r of map.values()) {
+      if (r.session !== undefined) sessionWorkers.add(r.session.worker);
+    }
+    if (sessionWorkers.size > 0) {
+      const cooled = new Set<string>();
+      try {
+        const { isWorkerCoolingDown } = await import('../../rate-limits.js');
+        for (const w of sessionWorkers) {
+          try {
+            if (await isWorkerCoolingDown(w)) cooled.add(w);
+          } catch {
+            /* this worker reads not-cooling — byte-identical */
+          }
+        }
+      } catch {
+        /* rate-limits unavailable — every session reads not-cooling */
+      }
+      if (cooled.size > 0) {
+        coolingSessionWorkers = cooled;
+        logger.info('topic-threads', 'batch recovery: benched session worker(s) contribute no resume pointer (WP2c F2)', {
+          key,
+          workers: [...cooled],
+        });
+      }
+    }
     const sel = selectThreadClaims(map, {
       maxRunning: storeConfig.maxRunning,
       serial: opts.serial === true,
       nowMs: Date.now(),
       ...(opts.conversationKeyFor !== undefined ? { conversationKeyFor: opts.conversationKeyFor } : {}),
+      ...(coolingSessionWorkers !== undefined ? { coolingSessionWorkers } : {}),
     });
     if (sel.claimed.length > 0 || sel.folded.length > 0) await persist(key, map);
     return sel.claimed;

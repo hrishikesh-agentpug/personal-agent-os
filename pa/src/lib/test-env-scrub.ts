@@ -72,6 +72,9 @@ export const DEPLOYMENT_ENV_SCRUB: readonly string[] = [
   'PA_SESSION',        // claim.ts session fallback + bus session key
   'PA_WORKER_DISPATCH_ID', // claim.ts dispatchId/pid auto-fill
   'PA_TASK_ID',        // claim.ts taskId auto-fill
+  // task_telemetry.py touches this file on every call, and a lane reads its mtime
+  // as the run's liveness: a suite run inside a lane worker must not reach it.
+  'PA_LANE_HEARTBEAT_FILE',
 ];
 
 /** Return a copy of `env` with every deployment-config variable removed. */

@@ -5,7 +5,12 @@
  * vocabulary's ONE producer — the thirteen PA_ROUTING_* env keys after the
  * operator-select key (2026-11-13) the ledger's router_* columns read via
  * task_telemetry.py (WP-J, 2026-11-05, adds PA_ROUTING_TIER; the ledger has no
- * tier column — the key serves the worker-turn deferral seams). Closed
+ * tier column — the key serves the worker-turn deferral seams). The
+ * operator-select family is produced by its OWN single producers beside it —
+ * `operatorSelectEnv` (PA_ROUTING_OPERATOR_SELECT) and, since the
+ * 2026-12-06 prompt-model-steering wave, `modelSourceEnv`
+ * (PA_ROUTING_MODEL_SOURCE); ONE producer per word, and the realizer never
+ * spells either env key. Closed
  * vocabulary per key; an
  * optional fact is simply absent when it doesn't apply. NO turn text may ride
  * any field — ids only in `target` (a ledger conversation id), enum words
@@ -72,21 +77,47 @@ export type RoutingResumeWord = (typeof ROUTING_RESUME_WORDS)[number];
 
 /**
  * The closed operator-select honor vocabulary (operator model-select wave,
- * 2026-11-13, SPEC §1.3), in that exact order — how a serving hop answered an
- * operator's model pick. `operator` = every constrained level (worker, model,
- * effort) was honored on THAT hop; `overridden` = any level missed (all-or-
- * nothing — a cli honored but a drifted model is `overridden`). Produced by
- * `operatorSelectEnv` per hop; the lane executor spreads it beside the other
- * PA_ROUTING_* env so last-event-wins lands the SERVING hop's word
- * (PA_ROUTING_OPERATOR_SELECT, ledger column `router_operator_select`).
+ * 2026-11-13, SPEC §1.3; `unavailable` added 2026-12-06 prompt-model-steering
+ * §2.5), in that exact order — how a serving hop answered an operator's model
+ * pick. `operator` = every constrained level (worker, model, effort) was
+ * honored on THAT hop; `overridden` = any level missed (all-or-nothing — a
+ * cli honored but a drifted model is `overridden`); `unavailable` = a
+ * parseable pick existed on the governing task but did NOT resolve (ban,
+ * bench, prefs-disabled, catalog-less model) — the honest why-not, so the
+ * panel can say why the pick was not honored instead of stamping nothing.
+ * Produced by `operatorSelectEnv` per hop; the lane executor spreads it
+ * beside the other PA_ROUTING_* env so last-event-wins lands the SERVING
+ * hop's word (PA_ROUTING_OPERATOR_SELECT, ledger column
+ * `router_operator_select`).
  */
-export const ROUTING_OPERATOR_SELECT_WORDS = ['operator', 'overridden'] as const;
+export const ROUTING_OPERATOR_SELECT_WORDS = ['operator', 'overridden', 'unavailable'] as const;
 
 export type RoutingOperatorSelectWord = (typeof ROUTING_OPERATOR_SELECT_WORDS)[number];
 
+/**
+ * The closed model-source vocabulary (2026-12-06 prompt-model-steering §2.6),
+ * in that exact order — WHY a bare pick's model serves. `prefs-row` = an
+ * explicit non-false prefs row exists for the resolved id; `worker-default` =
+ * the worker's own default filled the pick (or the worker is catalog-less and
+ * the executor's config floor supplies the model). The word rides ONLY bare
+ * picks — a pick that names a model is its own source, covered by
+ * `router_operator_select`. Produced by `modelSourceEnv` (the ONE producer —
+ * the realizer never spells the env key, PA_ROUTING_MODEL_SOURCE, ledger
+ * column `tasks.router_model_source`).
+ */
+export const ROUTING_MODEL_SOURCE_WORDS = ['prefs-row', 'worker-default'] as const;
+
+export type RoutingModelSourceWord = (typeof ROUTING_MODEL_SOURCE_WORDS)[number];
+
+/** The per-hop env record for a bare pick's model-source word. source absent
+ *  => {} (no key — a named pick has no model source to stamp). Pure. */
+export function modelSourceEnv(source?: RoutingModelSourceWord): Record<string, string> {
+  return source !== undefined ? { PA_ROUTING_MODEL_SOURCE: source } : {};
+}
+
 import type { CapabilityTier } from '../types.js';
 import { SUFFIX_EFFORT_WORKERS, splitSuffixEffort } from './model-router/suffix-effort.js';
-import type { ManualSelectResolved } from './model-router/manual-select.js';
+import type { ManualSelectEnvelope, ManualSelectResolved } from './model-router/manual-select.js';
 
 /** What a serving turn knows about HOW it was routed. */
 export interface TurnRoutingMeta {
@@ -173,25 +204,43 @@ export function buildRoutingProvenanceEnv(m: TurnRoutingMeta): Record<string, st
 }
 
 /**
- * The serving-hop word + env record for the operator's model pick (SPEC §1.3).
- * The lane executor calls this PER HOP and spreads the result after the other
- * PA_ROUTING_* env — last-event-wins lands the SERVING hop's word, so a
- * failed hop-1 stamp cannot survive a serving hop-2. pick absent => {}
- * (no key — Auto is silent). The word is 'operator' iff EVERY constrained
- * level was honored on the hop: worker === resolved.cli; resolved.model
- * pinned => actual model === resolved.model; resolved.effort pinned => on a
- * SUFFIX_EFFORT_WORKERS worker, splitSuffixEffort(actualModel).effort ===
- * resolved.effort, else actualEffort === resolved.effort. Any miss =>
- * 'overridden'. All-or-nothing. Pure. The env-key literal exists ONLY here —
- * the executor spreads this record, it never spells the key.
+ * The serving-hop word + env record for the operator's model pick (SPEC §1.3;
+ * the optional `picked` arg is the 2026-12-06 prompt-model-steering §2.5
+ * honesty extension). The lane executor calls this PER HOP and spreads the
+ * result after the other PA_ROUTING_* env — last-event-wins lands the SERVING
+ * hop's word, so a failed hop-1 stamp cannot survive a serving hop-2. pick
+ * absent => {} (no key — Auto is silent) UNLESS the caller hands the raw
+ * governing envelope as `picked`: a parseable pick that did not RESOLVE
+ * (ban, bench, prefs-disabled, catalog-less model) stamps 'unavailable' —
+ * the honest why-not — instead of nothing. The word is 'operator' iff EVERY
+ * CONSTRAINED level was honored on the hop: worker === resolved.cli;
+ * resolved.model pinned — the OPERATOR named it (a DEFAULT-FILLED model,
+ * modelSource set, is not a pin and is never compared) — => actual model ===
+ * resolved.model; resolved.effort
+ * pinned => on a SUFFIX_EFFORT_WORKERS worker,
+ * splitSuffixEffort(actualModel).effort === resolved.effort, else
+ * actualEffort === resolved.effort. Any miss => 'overridden'. All-or-
+ * nothing. Pure. The env-key literal exists ONLY here — the executor spreads
+ * this record, it never spells the key.
  */
 export function operatorSelectEnv(
   pick: ManualSelectResolved | undefined,
   actual: { worker: string; model?: string; effort?: string },
+  picked?: ManualSelectEnvelope,
 ): Record<string, string> {
-  if (!pick || typeof pick.cli !== 'string' || pick.cli.length === 0) return {};
+  if (pick === undefined) {
+    // A parseable pick existed on the governing task but did not resolve =>
+    // 'unavailable' (§2.5). Both absent => today's silence (Auto).
+    return picked !== undefined ? { PA_ROUTING_OPERATOR_SELECT: 'unavailable' } : {};
+  }
+  if (typeof pick.cli !== 'string' || pick.cli.length === 0) return {};
   let honored = actual.worker === pick.cli;
-  if (honored && pick.model !== undefined) honored = actual.model === pick.model;
+  // The model level is constrained only when the OPERATOR named it: a
+  // DEFAULT-FILLED model (bare pick — modelSource set, §2.6 fill-when-missing)
+  // is not a pin, so comparing it would stamp `overridden` on a worker pick
+  // the operator made without naming a model (the incident's stamp lie).
+  const modelPinned = pick.model !== undefined && pick.modelSource === undefined;
+  if (honored && modelPinned) honored = actual.model === pick.model;
   if (honored && pick.effort !== undefined) {
     if (SUFFIX_EFFORT_WORKERS.has(pick.cli)) {
       honored = typeof actual.model === 'string' && splitSuffixEffort(actual.model).effort === pick.effort;

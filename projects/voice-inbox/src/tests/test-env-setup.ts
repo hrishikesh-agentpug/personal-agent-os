@@ -9,6 +9,9 @@ import { join } from 'node:path';
 
 const suiteHome = mkdtempSync(join(tmpdir(), 'vi-suite-'));
 process.env.PA_HOME = suiteHome;
+// Inherited from a lane worker shell, this names a live log that task_telemetry.py touches on
+// every call (the lane's liveness signal). Direct runs use this preload without the runner's scrub.
+delete process.env.PA_LANE_HEARTBEAT_FILE;
 
 // Bind the process-wide SQLite driver exactly as the server host does (server.ts), so the vi ledger
 // and the pa modules the E2E suites load share ONE better-sqlite3 image: two copies in one process

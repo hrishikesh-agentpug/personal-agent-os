@@ -163,7 +163,7 @@ describe('command palette endpoint', () => {
         ok: true,
         commands: [
           { name: 'commit', label: 'Commit pending changes' },
-          { name: 'push', label: 'Build, test and push' },
+          { name: 'push', label: 'Publish (merge now, main tonight)' },
           { name: 'push-public', label: 'Push the public mirror' },
           { name: 'investigate-flagged', label: 'Investigate flagged changes' },
         ],
@@ -467,7 +467,7 @@ describe('command palette unit', () => {
         ok: true,
         commands: [
           { name: 'commit', label: 'Commit pending changes' },
-          { name: 'push', label: 'Build, test and push' },
+          { name: 'push', label: 'Publish (merge now, main tonight)' },
           { name: 'push-public', label: 'Push the public mirror' },
           { name: 'investigate-flagged', label: 'Investigate flagged changes' },
         ],

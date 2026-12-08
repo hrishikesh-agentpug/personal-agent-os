@@ -1,6 +1,6 @@
 ---
 name: push
-description: Run the pa `push` skill (build+test gate, then push to origin/main, then wait on CI). Thin delegation — use whenever asked to push. NEVER run git push directly.
+description: Publish this machine's branch to the public merge branch through the flow (pa run push). The nightly release moves main.
 ---
 
 # /push — thin wrapper over the pa `push` skill
