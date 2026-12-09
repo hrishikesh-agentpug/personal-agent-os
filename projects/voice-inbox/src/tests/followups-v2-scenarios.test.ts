@@ -20,6 +20,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, appendFileSync, utimesSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -592,7 +593,9 @@ describe('follow-ups v2 — scenarios (fake CLIs + fake brain, everything else r
     try { db.close(); } catch { /* closed */ }
     if (PRIOR_PA_HOME === undefined) delete process.env.PA_HOME;
     else process.env.PA_HOME = PRIOR_PA_HOME;
-    rmSync(DIR, { recursive: true, force: true });
+    // Windows keeps ledger.sqlite locked for a moment after the last handle closes;
+    // only the async rm retries EBUSY (rmSync throws at once), so await it.
+    await rm(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   it('S1 After this: queued on the running record, the run is untouched, delivered to the SAME session at the turn boundary', async () => {

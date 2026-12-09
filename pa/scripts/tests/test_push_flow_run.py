@@ -425,6 +425,8 @@ class FlowCase(unittest.TestCase):
                         break
                     except ValueError:
                         time.sleep(0.1)
+                    except FileNotFoundError:
+                        break  # replaced or removed between glob and read
         return out
 
     def journal(self):
