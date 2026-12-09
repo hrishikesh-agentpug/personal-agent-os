@@ -441,8 +441,14 @@ export class World {
   async destroy(): Promise<void> {
     for (const l of this.loops) await l.stop().catch(() => undefined);
     for (const pid of this.detachedPids) killProcessTree(pid);
-    for (const c of this.children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
-    rmSync(this.root, { recursive: true, force: true });
+    for (const c of this.children) {
+      // Windows: kill() ends only the direct child; its node/git grandchildren keep a
+      // working directory under the world root and the delete below fails with EBUSY.
+      if (IS_WIN && c.pid && c.exitCode === null && c.signalCode === null) killProcessTree(c.pid);
+      else { try { c.kill('SIGKILL'); } catch { /* gone */ } }
+    }
+    // Windows releases handles of just-killed processes a moment later; rmSync retries EBUSY.
+    rmSync(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
