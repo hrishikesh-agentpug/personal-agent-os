@@ -705,7 +705,7 @@ function migrateLegacyChecks(db: Database.Database): void {
   db.transaction(() => {
     if (rebuildTasks) db.exec(TASKS_V2_REBUILD_SQL);
     if (rebuildEvents) db.exec(EVENTS_V2_REBUILD_SQL);
-  })();
+  }).immediate();
 }
 
 /** Write `user_version` only when the current value is lower — never demote. */
@@ -1231,7 +1231,7 @@ function stampPreV14Views(db: Database.Database, now: Date): void {
          WHERE conversation_id = ? AND tenant_id = ? AND viewed_at IS NULL`
       ).run(landedAt, thread.conversation_id, thread.tenant_id);
     }
-  })();
+  }).immediate();
 }
 
 /**
@@ -1275,7 +1275,7 @@ function migrateV9InputChecks(db: Database.Database): void {
   // SQLite DDL is transactional — a torn rebuild cannot exist.
   db.transaction(() => {
     db.exec(INPUTS_V9_REBUILD_SQL);
-  })();
+  }).immediate();
 }
 
 /**
@@ -1357,7 +1357,7 @@ function migrateV17TasksSource(db: Database.Database): void {
   try {
     db.transaction(() => {
       db.exec(TASKS_V17_REBUILD_SQL);
-    })();
+    }).immediate();
   } finally {
     if (fkWasOn) db.pragma('foreign_keys = ON');
   }
@@ -1837,7 +1837,7 @@ export function createTask(db: Database.Database, tenantId: string, input: Creat
       }
     }
   });
-  tx();
+  tx.immediate();
   return getTask(db, tenantId, taskId) as TaskRow;
 }
 
@@ -3370,7 +3370,7 @@ export function setConversationViewed(
     ).run(value, conversationId, tenantId);
     result = { changed: true, viewed_at: value };
   });
-  tx();
+  tx.immediate();
   return result;
 }
 
@@ -3417,7 +3417,7 @@ export function acknowledgeConversation(
       viewed_at: nowIso,
     };
   });
-  tx();
+  tx.immediate();
   return result;
 }
 
@@ -3475,7 +3475,7 @@ export function setConversationPinned(
     ).run(conversationId, tenantId);
     result = { changed: true, pinned_at: null };
   });
-  tx();
+  tx.immediate();
   return result;
 }
 
@@ -3836,7 +3836,7 @@ export function transitionTask(
       payload: input.eventPayload,
     });
   });
-  tx();
+  tx.immediate();
   return { task: getTask(db, tenantId, taskId) as TaskRow, event: event as LedgerEventRow };
 }
 
@@ -4052,7 +4052,7 @@ export function createInputRequest(
       JSON.stringify(request.params), ts);
     event = moved.event;
   });
-  tx();
+  tx.immediate();
   return {
     request: getInputRequest(db, tenantId, taskId, requestId) as InputRequestRow,
     task: getTask(db, tenantId, taskId) as TaskRow,
@@ -4174,7 +4174,7 @@ export function answerInputRequest(
     }
     event = moved.event;
   });
-  tx();
+  tx.immediate();
   return {
     request: getInputRequest(db, tenantId, taskId, requestId) as InputRequestRow,
     task: getTask(db, tenantId, taskId) as TaskRow,

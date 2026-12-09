@@ -127,7 +127,7 @@ function markLaneTasksRunningImpl(
           log?.('warn', `markLaneTasksRunning skipped ${taskId}: ${(err as Error).message}`, { taskId });
         }
       }
-    })();
+    }).immediate();
     return stamped;
   } catch (err) {
     // Whole-call failure (open, schema, transaction): nothing persisted —
@@ -209,7 +209,7 @@ export function markLaneTasksParked(
           log?.('warn', `markLaneTasksParked skipped ${taskId}: ${(err as Error).message}`, { taskId });
         }
       }
-    })();
+    }).immediate();
     return marked;
   } catch (err) {
     // Whole-call failure (open, schema, transaction): nothing persisted —
@@ -396,7 +396,7 @@ function markTasksFailedImpl(
           log?.('warn', `markTasksFailed skipped ${taskId}: ${(err as Error).message}`, { taskId });
         }
       }
-    })();
+    }).immediate();
     return marked;
   } catch (err) {
     log?.('warn', `markTasksFailed failed: ${(err as Error).message}`);

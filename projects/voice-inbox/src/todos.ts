@@ -85,7 +85,7 @@ export function createTodo(db: Database.Database, tenantId: string, text: unknow
       'DELETE FROM todos WHERE tenant_id = ? AND id NOT IN (SELECT id FROM todos WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)',
     ).run(tenantId, tenantId, TODO_MAX);
   });
-  tx();
+  tx.immediate();
   return {
     id,
     text: validText,

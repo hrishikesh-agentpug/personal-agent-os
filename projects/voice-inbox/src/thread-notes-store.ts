@@ -375,7 +375,7 @@ export function addNote(
     rebuildDigest(db, tenantId, conversationId, now);
     return getNote(db, tenantId, conversationId, noteId) as PublicNote;
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function editNote(
@@ -428,7 +428,7 @@ export function editNote(
     rebuildDigest(db, tenantId, conversationId, now);
     return getNote(db, tenantId, conversationId, noteId) as PublicNote;
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function deleteNote(
@@ -460,7 +460,7 @@ export function deleteNote(
     rebuildDigest(db, tenantId, conversationId, now);
     return { dismissed };
   });
-  return tx();
+  return tx.immediate();
 }
 
 function pruneDismissed(db: Db, tenantId: string, conversationId: string): void {
@@ -570,7 +570,7 @@ export function addHintNotes(
     if (added > 0) rebuildDigest(db, tenantId, conversationId, now);
     return added;
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function applyAutoOps(
@@ -657,7 +657,7 @@ export function applyAutoOps(
     rebuildDigest(db, tenantId, conversationId, now);
     return { applied, dropped };
   });
-  return tx();
+  return tx.immediate();
 }
 
 // --- Digest -----------------------------------------------------------------------
@@ -818,7 +818,7 @@ export function failRefresh(
     }
     return getNotesState(db, tenantId, conversationId);
   });
-  return tx();
+  return tx.immediate();
 }
 
 // --- Asks -------------------------------------------------------------------------
@@ -884,7 +884,7 @@ export function createAsk(
     ).run(tenantId, conversationId, tenantId, conversationId, ASKS_KEEP);
     return { ask: toAsk(askRow(db, tenantId, conversationId, askId) as AskRow), created: true };
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function recordBusyAsk(
@@ -928,7 +928,7 @@ export function recordBusyAsk(
     );
     return toAsk(askRow(db, tenantId, conversationId, askId) as AskRow);
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function getAsk(db: Db, tenantId: string, conversationId: string, askId: string): PublicAsk | undefined {
@@ -1036,7 +1036,7 @@ export function retryAsk(db: Db, tenantId: string, conversationId: string, askId
     ).run(askId, tenantId, conversationId);
     return toAsk(askRow(db, tenantId, conversationId, askId) as AskRow);
   });
-  return tx();
+  return tx.immediate();
 }
 
 export function priorQa(

@@ -103,7 +103,7 @@ export function createFollowup(
        VALUES (?, ?, ?, ?, ?, 'new', 1, 0, ?, ?)`
     ).run(input.taskId, input.tenantId, input.conversationId, seqRow.s + 1, input.requested, at, at);
   });
-  tx();
+  tx.immediate();
   return getFollowup(db, input.tenantId, input.taskId) as FollowupRow;
 }
 
