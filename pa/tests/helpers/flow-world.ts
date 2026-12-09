@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { stringify as yamlStringify } from 'yaml';
@@ -447,8 +448,9 @@ export class World {
       if (IS_WIN && c.pid && c.exitCode === null && c.signalCode === null) killProcessTree(c.pid);
       else { try { c.kill('SIGKILL'); } catch { /* gone */ } }
     }
-    // Windows releases handles of just-killed processes a moment later; rmSync retries EBUSY.
-    rmSync(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // Windows releases a just-killed process's working directory a moment later. Only the
+    // async rm retries EBUSY on a busy subfolder (rmSync throws at once), so await it.
+    await rm(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
