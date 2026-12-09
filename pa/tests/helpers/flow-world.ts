@@ -30,6 +30,10 @@ export const SCRIPTS = join(REPO_ROOT, 'pa', 'scripts');
 export const FIXTURES = join(REPO_ROOT, 'pa', 'tests', 'fixtures', 'flow');
 
 const IS_WIN = process.platform === 'win32';
+/** How long one release or publish run may take before the world kills it. A fix-loop night on a
+ *  Windows CI runner took 273 s (CI run 48295704522), past the old 240 s, so the run was killed
+ *  before its last line. 480 s still leaves room inside each test's 600 s limit. */
+const RUN_LIMIT_MS = 480_000;
 const NODE_DIR = dirname(process.execPath);
 
 function devNull(): string { return IS_WIN ? 'NUL' : '/dev/null'; }
@@ -274,7 +278,7 @@ export class World {
   runRelease(o: { env?: NodeJS.ProcessEnv; timeoutMs?: number; detached?: boolean } = {}):
     { child: ChildProcess; done: Promise<Run> } {
     return this.script(this.mac, 'push-flow-run.mjs', ['--flow', 'release'],
-      { env: { PA_PUSH_FLOW_HEARTBEAT_MS: '1000', ...o.env }, timeoutMs: o.timeoutMs ?? 240_000, detached: o.detached });
+      { env: { PA_PUSH_FLOW_HEARTBEAT_MS: '1000', ...o.env }, timeoutMs: o.timeoutMs ?? RUN_LIMIT_MS, detached: o.detached });
   }
 
   // ---------------------------------------------------------- scenarios ----
@@ -314,7 +318,7 @@ export class World {
   }
   /** `pa flow publish --approval <tag> --wait-min <n>` on the Mac. */
   publish(tag: string, waitMin = 0, env: NodeJS.ProcessEnv = {}): Promise<Run> {
-    return this.pa(this.mac, ['flow', 'publish', '--approval', tag, '--wait-min', String(waitMin)], { env, timeoutMs: 240_000 });
+    return this.pa(this.mac, ['flow', 'publish', '--approval', tag, '--wait-min', String(waitMin)], { env, timeoutMs: RUN_LIMIT_MS });
   }
   /** The verdict ref a machine writes for an approval tag. */
   verdictRef(scanner: MachineName, approvalTag: string): string {
