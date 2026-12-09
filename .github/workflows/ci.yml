@@ -94,6 +94,15 @@ jobs:
           cache-dependency-path: |
             pa/package-lock.json
 
+      # The flow E2E world resolves a real Python 3 interpreter at runtime
+      # (scanner stand-ins run pa/scripts/scan_verdict.py). Pin it explicitly on
+      # every OS instead of trusting whatever the runner image ships.
+      - name: Set up Python (flow E2E)
+        if: env.RUN_STEPS == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       # Order is load-bearing — do not parallelize into separate jobs: the
       # Build order is the dependency DAG (2026-10-05, two CI failures to get
       # here): pa BUILD first (vi's TS type-checks against ../../../pa/dist/src/
@@ -139,14 +148,14 @@ jobs:
       # (The "Build and test Telegram bot" + "npm audit (bot)" steps died with
       # projects/telegram-bot at WP-12.)
 
-  # Split out of the `test` job on 2026-08-04. Unlike the Node steps above,
-  # this suite has NO dependency on pa or the bot being installed/built
-  # (verified: no test_*.py references pa/dist, node_modules, or shells out
-  # to npm) — it was only ever sequential because it was easiest to write
-  # that way when it was added 2026-07-23. As its own matrix job it runs
-  # CONCURRENTLY with `test` instead of after it, cutting real wall-clock
-  # with no added risk. Do not merge it back into `test` "for simplicity" —
-  # that reintroduces the exact wait this split removes.
+  # Split out of the `test` job on 2026-08-04. At the time none of the
+  # test_*.py files touched pa/dist, so this suite could run without a Node
+  # build. That is no longer true (2026-12-08): push-flow-run.mjs imports the
+  # built flow libraries (pa/dist/src/lib/flow/nights.js, protected-paths.js)
+  # and test_push_flow_run.py executes it, so this job now installs Node 22
+  # and builds pa before running the suite. Keeping it a separate matrix job
+  # still runs it concurrently with `test`, preserving the wall-clock win.
+  # Do not merge it back into `test` "for simplicity".
   test-python:
     name: Python tests (${{ matrix.os }})
     needs: changes
@@ -174,6 +183,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: pa/package-lock.json
+
+      # push-flow-run.mjs reads built flow libs under pa/dist; build them here
+      # (same install+build the Node test job runs, no separate lockfile).
+      - name: Build pa (release-flow tests import pa/dist)
+        working-directory: pa
+        run: |
+          npm ci
+          npm run build
 
       # Python test dependencies are declared in pa/scripts/requirements.txt
       # (pinned to currently-installed versions; use pip show to query).

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { createWorld, World, waitFor, localIso, localDate } from './helpers/flow-world.js';
+import { createWorld, World, waitFor, localIso, localDate, killProcessTree } from './helpers/flow-world.js';
 
 const T = { timeout: 600_000 };
 const MSG = 'Add a file\n\nAdds one file.\n';
@@ -38,7 +38,7 @@ test('runner killed mid-gate resumes', T, () => world(async (w) => {
   const pid = run.child.pid!;
   assert.ok(await waitFor(() => existsSync(join(w.root, 'gate-started')), 90_000), 'the fake gate never started');
   assert.ok(journals(w).length > 0, 'no journal file while the runner is in the gate');
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* already gone */ }
+  killProcessTree(pid);
   await run.done;
   for (const j of journals(w)) {
     const doc = JSON.parse(readFileSync(j, 'utf8'));

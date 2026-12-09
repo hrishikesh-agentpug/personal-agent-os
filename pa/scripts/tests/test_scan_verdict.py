@@ -30,8 +30,43 @@ NODE = shutil.which("node") or "node"
 TOKEN = "ZZPRIVATEZZ"
 STAMP = "20261205T100000Z"
 APPROVAL = f"approval/mac/{STAMP}"
+IS_WIN = os.name == "nt"
 JSON_KEYS = {"schema", "scanner", "approval", "candidate", "content_id", "message_sha256",
              "lists", "tools", "result", "locations", "finished_at"}
+
+# Windows cannot deliver a handled SIGTERM (os.kill SIGTERM = TerminateProcess), so the
+# termination tests use CTRL_BREAK_EVENT and a tiny bootstrap that maps SIGBREAK onto the
+# script's own Terminated exception. POSIX keeps the real SIGTERM path unchanged.
+_WIN_BOOTSTRAP = (
+    "import importlib.util, signal, sys\n"
+    "spec = importlib.util.spec_from_file_location('scan_verdict_under_test', sys.argv[1])\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "def _break(_sig, _frm):\n"
+    "    raise mod.Terminated()\n"
+    "signal.signal(signal.SIGBREAK, _break)\n"
+    "sys.exit(mod.main(sys.argv[2:]))\n"
+)
+
+
+def popen_scan(args, env, **kwargs):
+    """Popen the real scan script; on Windows wrap it so CTRL_BREAK runs the cleanup path."""
+    if IS_WIN:
+        argv = [sys.executable, "-c", _WIN_BOOTSTRAP, SCRIPT, *args]
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        argv = [sys.executable, SCRIPT, *args]
+    return subprocess.Popen(argv, env=env, **kwargs)
+
+
+def terminate_scan(p):
+    if IS_WIN:
+        try:
+            p.send_signal(signal.CTRL_BREAK_EVENT)
+            return
+        except (ValueError, OSError):
+            pass
+    p.send_signal(signal.SIGTERM)
 
 
 class Base(unittest.TestCase):
@@ -48,14 +83,15 @@ class Base(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if k not in ("PA_HOME", "ZCLAUDE_CMD", "AGY_CMD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
                and not k.startswith("PA_PII_") and not k.startswith("PA_FLOW_")}
+        fakehome = os.path.join(self.tmp, "fakehome")
         env.update({
-            "PA_HOME": self.home, "HOME": os.path.join(self.tmp, "fakehome"),
+            "PA_HOME": self.home, "HOME": fakehome, "USERPROFILE": fakehome,
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@localhost",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@localhost",
             "PA_PII_STRICT_BACKOFF": "0,0,0", "PYTHONIOENCODING": "utf-8",
         })
-        os.makedirs(env["HOME"])
+        os.makedirs(fakehome)
         self.env = env
         self.git("init", "-q", "-b", "main", self.repo, cwd=self.tmp)
 
@@ -83,11 +119,32 @@ class Base(unittest.TestCase):
         self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def make_engine(self, delay, name="engine.sh"):
-        path = os.path.join(self.tmp, name)
-        self.write(path, f'#!/bin/sh\necho call >> "{self.calls}"\nsleep {delay}\n'
-                         f'exec "{NODE}" "{FAKE_ENGINE}" "$@"\n')
-        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+    def make_engine(self, delay, name="engine", pid_log=None):
+        """A per-platform launcher around a Node wrapper that logs the call, optionally logs
+        its pid, sleeps, then invokes the fake strict engine. `.cmd` on Windows, `.sh` elsewhere."""
+        base = os.path.splitext(name)[0]
+        wrapper = os.path.join(self.tmp, base + "-wrapper.mjs")
+        self.write(wrapper, (
+            "import { appendFileSync } from 'node:fs';\n"
+            "import { spawnSync } from 'node:child_process';\n"
+            "const [calls, delay, pids, node, fake, ...rest] = process.argv.slice(2);\n"
+            "appendFileSync(calls, 'call\\n');\n"
+            "if (pids) appendFileSync(pids, `${process.pid}\\n`);\n"
+            "const ms = Number(delay) * 1000;\n"
+            "if (ms > 0) await new Promise((r) => setTimeout(r, ms));\n"
+            "const r = spawnSync(node, [fake, ...rest], { stdio: 'inherit' });\n"
+            "process.exit(r.status ?? 0);\n"
+        ))
+        pid_arg = pid_log or ""
+        if IS_WIN:
+            path = os.path.join(self.tmp, base + ".cmd")
+            self.write(path, f'@echo off\r\n"{NODE}" "{wrapper}" "{self.calls}" {int(delay)} '
+                             f'"{pid_arg}" "{NODE}" "{FAKE_ENGINE}" %*\r\n')
+        else:
+            path = os.path.join(self.tmp, base + ".sh")
+            self.write(path, f'#!/bin/sh\nexec "{NODE}" "{wrapper}" "{self.calls}" {int(delay)} '
+                             f'"{pid_arg}" "{NODE}" "{FAKE_ENGINE}" "$@"\n')
+            os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         return path
 
     def engine_calls(self):
@@ -247,17 +304,17 @@ class TestScanVerdict(Base):
         self.assertEqual(self.leftover_snapshots(), [])
         # failure: the run is terminated while the slow engine is judging
         self.engine = self.make_engine(30, "slow.sh")
-        args = [sys.executable, SCRIPT, "--repo", self.repo, "--commit", "HEAD",
+        args = ["--repo", self.repo, "--commit", "HEAD",
                 "--message-file", self.message_file(), "--scanner", "mac", "--engine", "zclaude",
                 "--engine-cmd", self.engine, "--jobs", "1", "--state", os.path.join(self.tmp, "fresh.jsonl")]
-        p = subprocess.Popen(args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = popen_scan(args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(200):
                 if self.leftover_snapshots() and self.engine_calls() > 0:
                     break
                 time.sleep(0.1)
             self.assertTrue(self.leftover_snapshots(), "snapshot never appeared")
-            p.send_signal(signal.SIGTERM)
+            terminate_scan(p)
             out, _err = p.communicate(timeout=60)
         finally:
             if p.poll() is None:
@@ -477,11 +534,13 @@ class TestScanVerdictHardening(Base):
         cases = {
             "baseline": ({}, 0),
             "CRLF output (Windows) is still parsed": ({
-                "ci": "import sys\nsys.stdout.write('PII CI scan: 1 tracked path(s)\\r\\nOK: no findings.\\r\\n')\n",
-                "sep": "import sys\nsys.stdout.write('SCAN OK repo=x mode=published files=1 commits=1 violations=0\\r\\n')\n",
-                "guard": stub_guard(strict="sys.stdout.write('STRICT RESULT judged=2/2 violations=0 unjudged=0 "
-                                           "binary=0 verdict=CLEAN\\r\\n')",
-                                    regex="sys.stdout.write('PII audit: x\\r\\n\\u2713  clean\\r\\n')")}, 0),
+                # Write raw bytes so a genuine CRLF survives Windows stdout translation
+                # (text-mode '\\r\\n' becomes '\\r\\r\\n' there, a test artefact, not tool output).
+                "ci": "import sys\nsys.stdout.buffer.write(('PII CI scan: 1 tracked path(s)\\r\\nOK: no findings.\\r\\n').encode('utf-8'))\n",
+                "sep": "import sys\nsys.stdout.buffer.write(('SCAN OK repo=x mode=published files=1 commits=1 violations=0\\r\\n').encode('utf-8'))\n",
+                "guard": stub_guard(strict="sys.stdout.buffer.write(('STRICT RESULT judged=2/2 violations=0 unjudged=0 "
+                                           "binary=0 verdict=CLEAN\\r\\n').encode('utf-8'))",
+                                    regex="sys.stdout.buffer.write(('PII audit: x\\r\\n\\u2713  clean\\r\\n').encode('utf-8'))")}, 0),
             "ci silent exit 0": ({"ci": "pass\n"}, None),
             "ci unknown text exit 0": ({"ci": "print('weird')\n"}, None),
             "ci crash": ({"ci": "raise SystemExit(1)\n"}, None),
@@ -518,15 +577,13 @@ class TestScanVerdictHardening(Base):
         os.makedirs(tmpdir)
         pids = os.path.join(self.tmp, "engine-pids.log")
         self.commit({"README.md": "one\n", "d/a.txt": f"{TOKEN}\n", "e/b.txt": "two\n"})
-        engine = os.path.join(self.tmp, "slow-engine.sh")
-        self.write(engine, f'#!/bin/sh\necho call >> "{self.calls}"\necho $$ >> "{pids}"\nsleep 30\n'
-                           f'exec "{NODE}" "{FAKE_ENGINE}" "$@"\n')
-        os.chmod(engine, 0o755)
-        args = [sys.executable, SCRIPT, "--repo", self.repo, "--commit", "HEAD",
+        engine = self.make_engine(30, "slow-engine.sh", pid_log=pids)
+        args = ["--repo", self.repo, "--commit", "HEAD",
                 "--message-file", self.message_file(), "--scanner", "mac", "--engine", "zclaude",
                 "--engine-cmd", engine, "--jobs", "2"]
-        p = subprocess.Popen(args, env=dict(self.env, TMPDIR=tmpdir), stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        tmp_env = dict(self.env, TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
+        p = popen_scan(args, env=tmp_env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(300):
                 if self.engine_calls() >= 2:
@@ -534,7 +591,7 @@ class TestScanVerdictHardening(Base):
                 time.sleep(0.1)
             self.assertGreaterEqual(self.engine_calls(), 1, "the engine never started")
             time.sleep(0.3)
-            p.send_signal(signal.SIGTERM)
+            terminate_scan(p)
             out, err = p.communicate(timeout=60)
         finally:
             if p.poll() is None:

@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createWorld, World, PUBLIC_NAME, PUBLIC_EMAIL, FLOW_PY } from './helpers/flow-world.js';
 
@@ -13,6 +14,19 @@ const s: { msg1?: string; tag1?: string; p1?: string; c1?: string; q?: string; p
 
 before(async () => { w = await createWorld(); s.tips.push(w.S0); });
 after(async () => { await w.destroy(); });
+
+test('world helper is runner-portable', () => {
+  // Source guard for the three constructs that made CI red on runners without
+  // this Mac's private layout or a POSIX shell: a hardcoded runtime path, a
+  // hardcoded POSIX PATH, and /bin/echo as the power command.
+  const src = readFileSync(join(__dirname, 'helpers', 'flow-world.js'), 'utf8');
+  for (const banned of ['.local/pa-runtime', '/usr/bin:/bin', '/bin/echo']) {
+    assert.ok(!src.includes(banned), `flow-world.js still hardcodes ${banned}`);
+  }
+  const r = spawnSync(FLOW_PY, ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, `FLOW_PY is not runnable: ${r.stderr}`);
+  assert.equal((r.stdout ?? '').trim(), '3');
+});
 
 const sha12 = (x: string): string => x.slice(0, 12);
 

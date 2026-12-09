@@ -143,17 +143,27 @@ describe('provision ladder', () => {
 
   it('keys-only branch (D12b): keys present, zero CLIs → opencode harness offered and provisioned', async () => {
     const home = freshHome();
+    // The preserve ask probes `git remote get-url origin` at process.cwd(); run
+    // from a non-repo temp dir so the answer is the same on every machine
+    // (a CI checkout's own origin is the canonical framework repo).
+    const savedCwd = process.cwd();
     const io = makeIo(['yes', 'yes']); // harness? yes; preserve? yes
     const provisionedReasons: string[] = [];
-    const r = await runProvisionLadder({
-      io,
-      discovery: { clis: [], keys: ['OPENAI_API_KEY'] },
-      paHomeDir: home,
-      configure: async (cli, reason) => {
-        provisionedReasons.push(`${cli}:${reason}`);
-        return { ok: true, detail: 'registered' };
-      },
-    });
+    process.chdir(home);
+    let r: Awaited<ReturnType<typeof runProvisionLadder>>;
+    try {
+      r = await runProvisionLadder({
+        io,
+        discovery: { clis: [], keys: ['OPENAI_API_KEY'] },
+        paHomeDir: home,
+        configure: async (cli, reason) => {
+          provisionedReasons.push(`${cli}:${reason}`);
+          return { ok: true, detail: 'registered' };
+        },
+      });
+    } finally {
+      process.chdir(savedCwd);
+    }
     assert.equal(r.state, 'configured');
     assert.deepEqual(r.provisioned, ['opencode']);
     assert.ok(provisionedReasons.includes('opencode:keys-only'), 'keys-only entry reason recorded');

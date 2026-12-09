@@ -63,6 +63,20 @@ let root = '';
 let home = '';
 let dataFile = '';
 
+function writeFakeGh(auth = 0): string {
+  const program = FAKE_GH(dataFile, auth);
+  if (process.platform === 'win32') {
+    const jsPath = join(root, 'gh.js');
+    writeFileSync(jsPath, program);
+    const cmdPath = join(root, 'gh.cmd');
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`);
+    return cmdPath;
+  }
+  const ghPath = join(root, 'gh');
+  writeFileSync(ghPath, program);
+  chmodSync(ghPath, 0o755);
+  return ghPath;
+}
 function setLive(d: { rulesets: Json[]; keys: Json[] }): void { writeFileSync(dataFile, JSON.stringify(d)); }
 function check(): { status: number; last: string; stdout: string } {
   const r = spawnSync(process.execPath, [PA_JS, 'flow', 'ruleset-check'], {
@@ -79,9 +93,7 @@ describe('ruleset-check (2.13)', () => {
     home = join(root, 'home');
     mkdirSync(home, { recursive: true });
     dataFile = join(root, 'gh-data.json');
-    const gh = join(root, 'gh');
-    writeFileSync(gh, FAKE_GH(dataFile));
-    chmodSync(gh, 0o755);
+    const gh = writeFakeGh();
     writeFileSync(join(home, 'config.yaml'), yamlStringify({
       workers: [{ name: 'stand-in', command: 'true', args: [], check: 'true' }],
       git_workflow: { refs: REFS, flow: { role: 'publisher', public_repo: 'example-owner/personal-agent-os', gh_bin: gh, machines: ['mac', 'windows'], publisher_machine: 'mac' } },
@@ -144,13 +156,12 @@ describe('ruleset-check (2.13)', () => {
 
   it('an unreadable gh is cannot-check, never EQUAL', () => {
     setLive(LIVE());
-    const gh = join(root, 'gh');
-    writeFileSync(gh, FAKE_GH(dataFile, 1));
+    writeFakeGh(1);
     try {
       const r = check();
       assert.match(r.last, /^FLOW RULESETS CANNOT-CHECK/, r.stdout);
       assert.equal(r.status, 8);
-    } finally { writeFileSync(gh, FAKE_GH(dataFile)); chmodSync(gh, 0o755); }
+    } finally { writeFakeGh(); }
   });
 });
 

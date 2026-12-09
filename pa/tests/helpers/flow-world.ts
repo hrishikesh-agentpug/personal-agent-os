@@ -18,8 +18,8 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 import { stringify as yamlStringify } from 'yaml';
 
 const HERE = __dirname; // pa/dist/tests/helpers when compiled
@@ -27,7 +27,55 @@ export const REPO_ROOT = join(HERE, '..', '..', '..', '..');
 export const PA_JS = join(REPO_ROOT, 'pa', 'dist', 'bin', 'pa.js');
 export const SCRIPTS = join(REPO_ROOT, 'pa', 'scripts');
 export const FIXTURES = join(REPO_ROOT, 'pa', 'tests', 'fixtures', 'flow');
-export const FLOW_PY = join(homedir(), '.local', 'pa-runtime', 'pyvenv', 'bin', 'python');
+
+const IS_WIN = process.platform === 'win32';
+const NODE_DIR = dirname(process.execPath);
+
+function devNull(): string { return IS_WIN ? 'NUL' : '/dev/null'; }
+/** The outer PATH, with the running Node's directory prepended, joined with the platform delimiter.
+ *  Keeps git/Python/Git-bash reachable without hardcoding POSIX fragments. */
+function mergedPath(): string {
+  const outer = process.env.Path ?? process.env.PATH ?? '';
+  return [NODE_DIR, outer].filter((p) => p.length > 0).join(delimiter);
+}
+/** The OS environment bits a child needs on Windows (SystemRoot, ComSpec, PATHEXT, temp dirs). */
+function platformEnv(): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const k of ['SystemRoot', 'SystemDrive', 'windir', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
+    'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS']) {
+    const v = process.env[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+/** Resolve a real Python 3 interpreter by running it and using `sys.executable`; never a private layout. */
+function resolveFlowPython(): string {
+  for (const cmd of ['python3', 'python']) {
+    const r = spawnSync(cmd, ['-c', 'import sys; assert sys.version_info[0] == 3; print(sys.executable)'], {
+      encoding: 'utf8', windowsHide: true, env: { ...platformEnv(), PATH: mergedPath() },
+    });
+    const out = (r.stdout ?? '').trim();
+    if (r.status === 0 && out) return out;
+  }
+  throw new Error('flow E2E needs Python 3 on PATH (tried python3, python; set PATH or install Python)');
+}
+export const FLOW_PY = resolveFlowPython();
+
+/** Kill a process and every descendant, portably (taskkill /T on Windows, process group elsewhere). */
+export function killProcessTree(pid: number): void {
+  try {
+    if (IS_WIN) {
+      spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true });
+    } else {
+      process.kill(-pid, 'SIGKILL');
+    }
+  } catch { /* already gone */ }
+}
+
+/** The platform filename of a per-world launcher (`gh` / `gh.cmd`). */
+function launcherPath(dir: string, name: string): string {
+  return join(dir, IS_WIN ? `${name}.cmd` : name);
+}
 
 export const PUBLIC_NAME = 'example-owner';
 export const PUBLIC_EMAIL = '100000000+example-owner@users.noreply.github.com';
@@ -139,10 +187,11 @@ export class World {
   // ------------------------------------------------------------ process ----
   baseEnv(): NodeJS.ProcessEnv {
     return {
-      PATH: `${dirname(process.execPath)}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
+      ...platformEnv(),
+      PATH: mergedPath(),
       LANG: 'en_US.UTF-8',
       TMPDIR: process.env.TMPDIR ?? tmpdir(),
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_GLOBAL: devNull(),
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
       GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: 'dev@example.invalid',
@@ -157,6 +206,7 @@ export class World {
     return {
       ...this.baseEnv(),
       HOME: m.dir,
+      USERPROFILE: m.dir,
       PA_HOME: m.home,
       PA_FRAMEWORK_ROOT: m.trunk,
       PA_NOTIFY_DISABLED: '1',
@@ -164,9 +214,9 @@ export class World {
       PA_FLOW_DISK_FREE_GB: '100',
       PA_PUSH_FLOW_NOTIFY_CMD: notify,
       PA_PUSH_FLOW_PA_CMD: `${node} ${q(PA_JS)}`,
-      PA_PUSH_FLOW_GH_CMD: join(this.root, 'bin', 'gh'),
+      PA_PUSH_FLOW_GH_CMD: launcherPath(join(this.root, 'bin'), 'gh'),
       PA_PUSH_FLOW_GATE_CMD: `${node} ${q(join(FIXTURES, 'fake-gate.mjs'))} --world ${q(this.root)}`,
-      PA_PUSH_FLOW_POWER_CMD: `/bin/echo "Now drawing from 'AC Power'"`,
+      PA_PUSH_FLOW_POWER_CMD: q(launcherPath(join(this.root, 'bin'), 'power')),
       PA_PUSH_FLOW_REPO: m.trunk,
       PA_PUSH_FLOW_WT_ROOT: join(m.home, 'flow', 'wt'),
       PA_PUSH_FLOW_ENV_PIN: join(m.home, 'push-flow-env.json'),
@@ -186,7 +236,8 @@ export class World {
     child.stderr!.on('data', (d: Buffer) => { err += d.toString('utf8'); });
     const timer = setTimeout(() => {
       timedOut = true;
-      try { if (o.detached && child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { /* gone */ }
+      if (o.detached && child.pid) killProcessTree(child.pid);
+      else { try { child.kill('SIGKILL'); } catch { /* gone */ } }
     }, o.timeoutMs ?? 120_000);
     const done = new Promise<Run>((resolve) => {
       child.on('close', (code, signal) => {
@@ -389,7 +440,7 @@ export class World {
 
   async destroy(): Promise<void> {
     for (const l of this.loops) await l.stop().catch(() => undefined);
-    for (const pid of this.detachedPids) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } }
+    for (const pid of this.detachedPids) killProcessTree(pid);
     for (const c of this.children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
     rmSync(this.root, { recursive: true, force: true });
   }
@@ -399,7 +450,7 @@ export class World {
 function sh(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
   const r = spawnSync('git', args, {
     cwd: dir, encoding: 'utf8',
-    env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    env: { ...platformEnv(), PATH: mergedPath(), GIT_CONFIG_GLOBAL: devNull(), GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'Seed', GIT_AUTHOR_EMAIL: 'seed@example.invalid',
       GIT_COMMITTER_NAME: 'Seed', GIT_COMMITTER_EMAIL: 'seed@example.invalid', ...env },
   });
@@ -410,9 +461,16 @@ function put(root: string, rel: string, text: string): void {
   mkdirSync(dirname(join(root, rel)), { recursive: true });
   writeFileSync(join(root, rel), text);
 }
-function script(path: string, body: string): void {
-  writeFileSync(path, `#!/bin/sh\n${body}\n`);
-  chmodSync(path, 0o755);
+/** Write a per-world launcher in the platform's executable form and return its path. */
+function launcher(dir: string, name: string, posixBody: string, winBody: string): string {
+  const path = launcherPath(dir, name);
+  if (IS_WIN) {
+    writeFileSync(path, `@echo off\r\n${winBody}\r\n`);
+  } else {
+    writeFileSync(path, `#!/bin/sh\n${posixBody}\n`);
+    chmodSync(path, 0o755);
+  }
+  return path;
 }
 
 const SEED_FILES: Record<string, string> = {
@@ -450,7 +508,7 @@ function buildMachine(w: { root: string; pub: string; priv: string }, name: Mach
 }
 
 function writeConfig(w: World, m: Machine, role: 'publisher' | 'peer'): void {
-  const wrapperEngine = join(w.root, 'bin', 'strict-engine');
+  const wrapperEngine = launcherPath(join(w.root, 'bin'), 'strict-engine');
   const flow: Record<string, unknown> = {
     role,
     public_repo: 'example-owner/personal-agent-os',
@@ -466,7 +524,7 @@ function writeConfig(w: World, m: Machine, role: 'publisher' | 'peer'): void {
   if (role === 'publisher') {
     flow.publisher_clone = join(m.home, 'flow', 'publisher.git');
     flow.publisher_push_url = w.pub;
-    flow.gh_bin = join(w.root, 'bin', 'gh');
+    flow.gh_bin = launcherPath(join(w.root, 'bin'), 'gh');
   }
   const cfg = {
     workers: [{ name: 'stand-in', command: 'true', args: [], check: 'true' }],
@@ -507,8 +565,15 @@ export async function createWorld(): Promise<World> {
 
   mkdirSync(join(root, 'bin'));
   const node = process.execPath;
-  script(join(root, 'bin', 'gh'), `exec "${node}" "${join(FIXTURES, 'fake-gh.mjs')}" --world "${root}" "$@"`);
-  script(join(root, 'bin', 'strict-engine'), `exec "${node}" "${join(FIXTURES, 'fake-strict-engine.mjs')}" "$@"`);
+  launcher(join(root, 'bin'), 'gh',
+    `exec "${node}" "${join(FIXTURES, 'fake-gh.mjs')}" --world "${root}" "$@"`,
+    `"${node}" "${join(FIXTURES, 'fake-gh.mjs')}" --world "${root}" %*`);
+  launcher(join(root, 'bin'), 'strict-engine',
+    `exec "${node}" "${join(FIXTURES, 'fake-strict-engine.mjs')}" "$@"`,
+    `"${node}" "${join(FIXTURES, 'fake-strict-engine.mjs')}" %*`);
+  launcher(join(root, 'bin'), 'power',
+    `echo "Now drawing from 'AC Power'"`,
+    `echo Now drawing from 'AC Power'`);
 
   const mac = buildMachine({ root, pub, priv }, 'mac', 'mac', PRIVATE_TOKEN);
   const win = buildMachine({ root, pub, priv }, 'windows', 'windows', WIN_ONLY_TOKEN);

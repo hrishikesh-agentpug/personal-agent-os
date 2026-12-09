@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { readRecentFailures, buildFailurePrompt, analyzeFailurePatterns, checkForRollbacks, censusProposals, tracebackCodeTarget } from '../src/failure-analyzer.js';
 import type { FailureRecord, CensusProposalInput } from '../src/failure-analyzer.js';
 import type { runWithFailover } from '../src/workers.js';
@@ -1126,8 +1126,14 @@ describe('checkForRollbacks — recovery probe follows the ref map (WP-18)', () 
     const bin = join(dir, 'fakebin');
     const argvLog = join(dir, 'gh-argv.txt');
     await mkdir(bin, { recursive: true });
-    await writeFile(join(bin, 'gh'), `#!/bin/sh\necho "$@" >> "${argvLog}"\necho '[]'\n`, 'utf8');
-    await chmod(join(bin, 'gh'), 0o755);
+    const isWin = process.platform === 'win32';
+    const ghPath = join(bin, isWin ? 'gh.cmd' : 'gh');
+    if (isWin) {
+      await writeFile(ghPath, `@echo off\r\necho %* >> "${argvLog}"\r\necho []\r\n`, 'utf8');
+    } else {
+      await writeFile(ghPath, `#!/bin/sh\necho "$@" >> "${argvLog}"\necho '[]'\n`, 'utf8');
+      await chmod(ghPath, 0o755);
+    }
     await writeFile(join(dir, 'config.yaml'), stringify({
       workers: [{ name: 'w1', command: 'node', args: [], check: 'echo ok', priority: 1, rate_limit_patterns: [] }],
       git_workflow: {
@@ -1141,7 +1147,7 @@ describe('checkForRollbacks — recovery probe follows the ref map (WP-18)', () 
       reason: 'billing', commit_hash: 'refmap01', ci_probe: 'environmental',
     });
     const prevPath = process.env.PATH;
-    process.env.PATH = `${bin}:${prevPath}`;
+    process.env.PATH = `${bin}${delimiter}${prevPath}`;
     try {
       await checkForRollbacks();
     } finally {
