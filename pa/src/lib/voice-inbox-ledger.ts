@@ -859,15 +859,16 @@ export function voiceInboxConversationIdle(conversationId: string): boolean {
     db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
     db.pragma('busy_timeout = 3000');
     const staleCutoff = new Date(Date.now() - VOICE_INBOX_ADMISSION_STALE_MS).toISOString();
+    const liveStates = [...VOICE_INBOX_LIVE_STATES];
     const busy = db
       .prepare(
         `SELECT 1 FROM tasks
-         WHERE conversation_id = ? AND state IN ('received', 'transcribing', 'routed', 'running', 'awaiting_input')
+         WHERE conversation_id = ? AND state IN (${liveStates.map(() => '?').join(', ')})
            AND (state = 'awaiting_input'
                 OR NOT (julianday(updated_at) IS NOT NULL AND julianday(updated_at) <= julianday(?)))
          LIMIT 1`
       )
-      .get(conversationId, staleCutoff);
+      .get(conversationId, ...liveStates, staleCutoff);
     return busy === undefined;
   } catch (err) {
     logger.warn('voice-inbox-ledger', 'failed to read whether the conversation is idle; treating it as busy', {

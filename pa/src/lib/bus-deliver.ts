@@ -332,7 +332,10 @@ async function deliverCardsForAddress(
       body,
       destination: kind === 'lane' ? { conversation: address.slice('lane:'.length) } : undefined,
       opts: {
-        skillName: 'pa-bus',
+        // A turn-opening lane card is the conversation the turn runs in, so it must
+        // be minted: the card writer's machine-noise gate drops every 'pa-bus'
+        // card and acks without a task_id (2026-12-10 peer-turn incident).
+        skillName: opensTurn ? 'pa-bus-turn' : 'pa-bus',
         quiet: true,
         dedupKey: `bus-card:${env.id}`,
         ...(kind === 'conversation' ? { originTask: root } : {}),
