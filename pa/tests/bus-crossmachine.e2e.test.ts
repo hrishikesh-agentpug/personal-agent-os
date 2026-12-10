@@ -448,6 +448,7 @@ describe('cross-machine link, two installs over a loopback sshd (P8)', { skip: S
     // B's launcher record, so the real hook launcher finds the checked-out scripts.
     mkdirSync(join(B.home, 'bus'), { recursive: true });
     writeFileSync(join(B.home, 'bus', 'hooks-dir'), `${HOOKS_DIR}\n`, 'utf8');
+    writeFileSync(join(B.home, 'bus', 'pairs.json'), JSON.stringify({ version: 1, rows: [{ peer: 'mac', local: 'vi-0123456789ab', remote: 'me@r#1', openedBy: 'bus-000000000001', lastIn: null, recentOut: [], lastActive: new Date().toISOString() }], convs: {}, events: [] }), 'utf8');
     const send = pa(A, ['bus', 'send', `win/${CONV}`, '--from', 'me@r#1', '--body', 'please look at this card']);
     const r = await ingestWhile(B, send);
     assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);

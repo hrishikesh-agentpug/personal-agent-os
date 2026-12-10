@@ -363,6 +363,8 @@ describe('runBusIngest: the inbound gate', () => {
     ins.run('vi-0123456789ab', 'x', 't-op', 'r', 'vi-0123456789ab');
     ins.run('vi-fedcba987654', 'x', 't-mem', 'r', 'vi-fedcba987654');
     db.close();
+    await mkdir(join(home, 'bus'), { recursive: true });
+    await writeFile(join(home, 'bus', 'pairs.json'), JSON.stringify({ version: 1, rows: [{ peer: 'win', local: 'vi-0123456789ab', remote: 'claude@pa-framework#123', openedBy: 'bus-000000000001', lastIn: null, recentOut: [], lastActive: new Date().toISOString() }], convs: {}, events: [] }));
     const s = spy();
     // no addresseeExistsFn: the real probe runs
     delete s.deps.addresseeExistsFn;
@@ -730,6 +732,8 @@ describe('reconcile, limit notices, link health', () => {
     await writeMachines();
     const s = spy();
     const id = await drop(wire());
+    await mkdir(join(home, 'bus'), { recursive: true });
+    await writeFile(join(home, 'bus', 'pairs.json'), JSON.stringify({ version: 1, rows: [{ peer: 'win', local: 'vi-0123456789ab', remote: 'claude@pa-framework#123', openedBy: 'bus-000000000001', lastIn: null, recentOut: [], lastActive: new Date().toISOString() }], convs: {}, events: [] }));
     const cid = await drop(wire({ to: 'mac/conv:vi-0123456789ab' }));
     await m.runBusIngest(CTX(), s.deps);
     await markBusRead('claude@pa-framework#456', id, 'someone@else#1');

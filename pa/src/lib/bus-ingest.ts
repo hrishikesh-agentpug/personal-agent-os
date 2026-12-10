@@ -41,13 +41,14 @@ import {
   readLedger,
   type BusLedgerRecord,
 } from './bus-acks.js';
-import { deliverToMachineSpool, deliverToLocalSpool, type BusSshDelivery, type BusSshDeps, type BusSshTarget } from './bus-deliver.js';
+import { deliverToMachineSpool, deliverToLocalSpool, type BusLocalDelivery, type BusSshDelivery, type BusSshDeps, type BusSshTarget } from './bus-deliver.js';
 import {
   BUS_XM_MAX_BODY_CHARS,
   BUS_XM_MAX_BYTES,
   checkBusFence,
   type BusRefusalCode,
 } from './bus-fence.js';
+import { BUS_DOOR_ADDRESS, gatePairing, isTurnProfile } from './bus-pairs.js';
 import {
   busLinkHealthPath,
   busOutboxPath,
@@ -83,6 +84,7 @@ import { notifyUser } from './notify.js';
 import { redactSecrets } from './redact.js';
 import { safeLockOptions } from './safe-lock.js';
 import { voiceInboxLedgerPath, voiceInboxTaskRow, voiceInboxTenantRole } from './voice-inbox-ledger.js';
+import { TOPIC_KEY_RE, readVoiceInboxRoutingFileConfig } from './voice-inbox-routing-config.js';
 import { BUS_LIMIT_NOTICE_MS, sendSenderNotice } from './maintenance/jobs/bus-drain.js';
 import type { MaintenanceJobContext, MaintenanceJobResult } from './maintenance/types.js';
 
@@ -138,6 +140,8 @@ export interface BusIngestDeps {
   notifyFn?: typeof notifyUser;
   addresseeExistsFn?: (local: string, kind: BusAddressKind) => Promise<boolean>;
   senderProfileFn?: () => BusSenderProfile | undefined;
+  /** The `lane:<key>` the door alias stands for (default: the configured inbox topic). */
+  doorLaneFn?: () => string | undefined;
   sleepFn?: (ms: number) => Promise<void>;
 }
 
@@ -185,7 +189,7 @@ const acceptWaitMs = (): number => envPositiveInt('PA_BUS_ACCEPT_WAIT_MS', BUS_X
 const receiptBackoffBaseMs = (): number => envPositiveInt('PA_BUS_RECEIPT_BACKOFF_MS', BUS_RECEIPT_BACKOFF_BASE_MS);
 const limitNoticeMs = (): number => envPositiveInt('PA_BUS_LIMIT_MS', BUS_LIMIT_NOTICE_MS);
 
-const newBusId = (): string => `bus-${randomBytes(6).toString('hex')}`;
+export const newBusId = (): string => `bus-${randomBytes(6).toString('hex')}`;
 
 // ---------------------------------------------------------------------------
 // Locking
@@ -486,11 +490,56 @@ function busContentHash(to: string, body: unknown, replyTo: string | null): stri
   return createHash('sha256').update(`${to}|${JSON.stringify(body)}|${replyTo}`).digest('hex').slice(0, 16);
 }
 
+/** The wire envelope of one peer message (the only place it is built). */
+export function buildPeerWire(a: {
+  id: string;
+  selfName: string;
+  wireTo: string;
+  from: string;
+  body: string;
+  replyTo: string | null;
+  profile: BusSenderProfile;
+  cls: BusMessageClass;
+  ts: string;
+  fresh?: boolean;
+}) {
+  return {
+    id: a.id,
+    from: `${a.selfName}/${a.from}`,
+    to: a.wireTo,
+    ts: a.ts,
+    hops: 0,
+    reply_to: a.replyTo,
+    body: a.body,
+    hash: busContentHash(a.wireTo, a.body, a.replyTo),
+    sender_profile: a.profile,
+    class: a.cls,
+    kind: 'message' as const,
+    ...(a.fresh ? { fresh: true as const } : {}),
+  };
+}
+
+/**
+ * Send one message to a peer, over ssh or (for a `transport: "local"` profile
+ * peer on this machine) as a directory drop. By default it then waits for the
+ * peer's receipt; `wait: false` returns once the message is spooled.
+ * `beforeSpool` runs after every local check has passed.
+ */
 export async function sendCrossMachine(
-  input: { to: string; from: string; body: string; replyTo?: string | null; class?: BusMessageClass },
+  input: {
+    to: string;
+    from: string;
+    body: string;
+    replyTo?: string | null;
+    class?: BusMessageClass;
+    fresh?: boolean;
+    id?: string;
+    beforeSpool?: (id: string) => Promise<void>;
+  },
   deps?: BusIngestDeps,
+  opts?: { wait?: boolean },
 ): Promise<CrossMachineSendResult> {
-  const id = newBusId();
+  const id = input.id ?? newBusId();
   const fail = (code: BusSendFailure, detail: string, extra?: Partial<CrossMachineSendResult>): CrossMachineSendResult => ({
     ok: false,
     id,
@@ -498,6 +547,7 @@ export async function sendCrossMachine(
     detail,
     ...extra,
   });
+  if (!BUS_ID_RE.test(id)) return fail('bad-address', 'the message id is not a bus id');
 
   // 1. The §3.8 sender checks, in order, with no ledger writes.
   const parsed = parseBusAddress(input.to);
@@ -506,7 +556,7 @@ export async function sendCrossMachine(
   }
   const peerName = parsed.machine;
   const local = parsed.session;
-  if (!validateAddress(local).ok || !BUS_XM_KINDS.includes(busAddressKind(local))) {
+  if (local !== BUS_DOOR_ADDRESS && (!validateAddress(local).ok || !BUS_XM_KINDS.includes(busAddressKind(local)))) {
     return fail('bad-address', `"${local}" is not an address a message can cross machines to`);
   }
   if (typeof input.from !== 'string' || input.from.includes('/') || !validateAddress(input.from).ok) {
@@ -520,7 +570,12 @@ export async function sendCrossMachine(
   if (!peer) return fail('unknown-machine', `no machine named "${peerName}" in the machine list`);
   if (!topo.self) return fail('no-self', 'the machine list does not name exactly one self machine');
   if (peer.self) return fail('bad-address', `"${peerName}" is this machine`);
-  if (!peer.route) return fail('no-route', `the machine list has no route to "${peerName}"`);
+  const localHome = peer.transport === 'local' ? peer.paHome : undefined;
+  const route = peer.transport === 'local' ? undefined : peer.route;
+  if (peer.transport === 'local' && !localHome) {
+    return fail('no-route', `the machine list has no local home for "${peerName}"`);
+  }
+  if (peer.transport !== 'local' && !route) return fail('no-route', `the machine list has no route to "${peerName}"`);
   if (process.env.PA_WORKER_TENANT_ROLE === 'member') {
     return fail('member-context', 'a member context cannot send across machines');
   }
@@ -530,21 +585,18 @@ export async function sendCrossMachine(
   if (!(BUS_MESSAGE_CLASSES as readonly string[]).includes(cls) || cls !== 'coordination') {
     return fail('class-denied', 'only the coordination class crosses machines');
   }
-  const replyTo = input.replyTo ?? null;
-  const wireTo = `${peerName}/${local}`;
-  const wire = {
+  const wire = buildPeerWire({
     id,
-    from: `${topo.self.name}/${input.from}`,
-    to: wireTo,
-    ts: iso(nowOf(deps)),
-    hops: 0,
-    reply_to: replyTo,
+    selfName: topo.self.name,
+    wireTo: `${peerName}/${local}`,
+    from: input.from,
     body: input.body,
-    hash: busContentHash(wireTo, input.body, replyTo),
-    sender_profile: profile,
-    class: cls,
-    kind: 'message',
-  };
+    replyTo: input.replyTo ?? null,
+    profile,
+    cls,
+    ts: iso(nowOf(deps)),
+    fresh: input.fresh,
+  });
   const json = JSON.stringify(wire);
   if (input.body.length > BUS_XM_MAX_BODY_CHARS || Buffer.byteLength(json, 'utf8') > BUS_XM_MAX_BYTES) {
     return fail('oversize', `a cross-machine message is at most ${BUS_XM_MAX_BODY_CHARS} characters and ${BUS_XM_MAX_BYTES} bytes on the wire`);
@@ -552,20 +604,22 @@ export async function sendCrossMachine(
   if (redactSecrets(input.body) !== input.body) {
     return fail('secret-pattern', 'the body matches a secret pattern');
   }
+  await input.beforeSpool?.(id);
 
-  // 3. Spool it on the peer.
-  const sent: BusSshDelivery = await deliverToMachineSpool(sshTarget(peer.route), id, json, {
-    deps: { sshRunFn: deps?.sshRunFn },
-  });
+  // 3. Spool it on the peer. A local peer keeps no link health.
+  const sent: BusSshDelivery | BusLocalDelivery = localHome
+    ? await deliverToLocalSpool(localHome, topo.self.name, id, json)
+    : await deliverToMachineSpool(sshTarget(route!), id, json, { deps: { sshRunFn: deps?.sshRunFn } });
   const sentAt = nowOf(deps);
   const ledgerBase = { id, dir: 'out' as const, peer: peerName, to: local, from: wire.from };
   if (!sent.ok) {
     await appendLedger({ ...ledgerBase, state: 'failed', reason: 'transport-failed', ts: iso(sentAt) });
-    await updateHealth(peerName, sentAt, 'fail', 'transport-failed');
+    if (!localHome) await updateHealth(peerName, sentAt, 'fail', 'transport-failed');
     return fail('transport-failed', sent.reason, { peer: peerName });
   }
   await appendLedger({ ...ledgerBase, state: 'spooled', reason: null, ts: iso(sentAt) });
-  await updateHealth(peerName, sentAt, 'ok');
+  if (!localHome) await updateHealth(peerName, sentAt, 'ok');
+  if (opts?.wait === false) return { ok: true, id, peer: peerName };
 
   // 6. Wait for the peer's receipt.
   const sleep = deps?.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -650,6 +704,17 @@ async function refuseInbound(args: {
 /** appendBusMessage's strict ts form (bus-queue.ts isStrictIso). */
 const STORABLE_TS_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,3})?Z$/;
 
+/** The lane this install's door alias stands for: the configured inbox topic. */
+function defaultDoorLane(): string | undefined {
+  const key = readVoiceInboxRoutingFileConfig().inboxTopic?.trim();
+  return key && TOPIC_KEY_RE.test(key) ? `lane:${key}` : undefined;
+}
+
+const PAIRING_REFUSALS = {
+  unpaired: 'ingest: no pairing links this conversation to the sender',
+  'reply-mismatch': 'ingest: reply_to names a message sent from another conversation',
+} as const;
+
 const ownerReader = (address: string, kind: BusAddressKind): string =>
   kind === 'conversation' || kind === 'lane' ? BUS_CARD_READER : address;
 
@@ -669,6 +734,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
     const peers = topo.peers.filter((p) => p.profile !== undefined);
     const outbox = await readOutbox();
     const exists = deps?.addresseeExistsFn ?? defaultAddresseeExists;
+    const doorLane = deps?.doorLaneFn?.() ?? defaultDoorLane();
 
     // 1. The spool of each peer, oldest first.
     for (const peer of peers) {
@@ -716,6 +782,7 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
             peerProfile: peer.profile,
             selfMachine: self.name,
             addresseeExists: async (local, kind) => exists(local, kind),
+            doorLane,
           });
           if (!verdict.allowed) {
             await refuseInbound({ self, peer, id, envelope: parsed, code: verdict.code, reason: verdict.reason, nowMs, outbox, quota, deps });
@@ -746,7 +813,40 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
             await unlink(f.path).catch(() => {});
             continue;
           }
-          const origin: BusOrigin = { machine: peer.name, profile: peer.profile as BusSenderProfile, acceptedAt: iso(nowMs) };
+          // The pairing check: conversation and lane mail from one of the
+          // operator's own profiles. Every other peer's mail skips it.
+          let target = verdict.local;
+          let targetKind = verdict.kind;
+          const turnMail = isTurnProfile(peer.profile) && (verdict.kind === 'conversation' || verdict.kind === 'lane');
+          if (turnMail) {
+            const decision = await gatePairing({
+              peer: peer.name,
+              kind: verdict.kind as 'conversation' | 'lane',
+              local: verdict.local,
+              fromLocal: (env.from as string).split('/')[1],
+              replyTo: (env.reply_to ?? null) as string | null,
+              fresh: env.fresh === true,
+              id,
+              nowMs,
+              conversationExists: (a) => exists(a, 'conversation'),
+            });
+            if (decision.action === 'refuse') {
+              await refuseInbound({ self, peer, id, envelope: parsed, code: decision.code, reason: PAIRING_REFUSALS[decision.code], nowMs, outbox, quota, deps });
+              detail.refused++;
+              await unlink(f.path).catch(() => {});
+              continue;
+            }
+            if (decision.action === 'retarget') {
+              target = `conv:${decision.local}`;
+              targetKind = 'conversation';
+            }
+          }
+          const origin: BusOrigin = {
+            machine: peer.name,
+            profile: peer.profile as BusSenderProfile,
+            acceptedAt: iso(nowMs),
+            ...(turnMail ? { turn: true as const } : {}),
+          };
           const common = {
             from: env.from as string,
             body: env.body as string,
@@ -759,16 +859,16 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
             origin,
           };
           let deliveredTo: string;
-          if (verdict.kind === 'mailbox') {
-            const r = await deliverBusMessage({ ...common, to: verdict.local });
-            deliveredTo = (r.delivered && r.delivered.length > 0 ? r.delivered : [verdict.local]).join(',');
+          if (targetKind === 'mailbox') {
+            const r = await deliverBusMessage({ ...common, to: target });
+            deliveredTo = (r.delivered && r.delivered.length > 0 ? r.delivered : [target]).join(',');
           } else {
-            await appendBusMessage({ ...common, to: verdict.local });
-            deliveredTo = verdict.local;
+            await appendBusMessage({ ...common, to: target, fresh: targetKind === 'lane' && env.fresh === true });
+            deliveredTo = target;
           }
           await appendLedger({
             id, dir: 'in', peer: peer.name, state: 'accepted', reason: null, ts: iso(nowMs),
-            to: verdict.local, from: common.from, deliveredTo,
+            to: target, from: common.from, deliveredTo,
           });
           queueReceipt(outbox, peer.name, makeReceipt(self, id, 'accepted', null, null, nowMs), nowMs);
           intake++;

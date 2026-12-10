@@ -16,7 +16,8 @@
  * nor surfaced within BUS_WATCH_GRACE_MS is injected through the pipe where
  * the platform has one, else paged to the operator once. Conversation and
  * lane queues have no session: the card arm delivers each envelope as a pwa
- * card through the operator-output door.
+ * card through the operator-output door, then starts a turn for mail from the
+ * operator's other profile (bus-peer-turn.ts).
  *
  * Declared as the `bus-deliver` maintenance job
  * (`./maintenance/jobs/bus-deliver.ts`); runs on the catchup lane tick.
@@ -38,6 +39,7 @@ import { BUS_MACHINE_RE } from './bus-addresses.js';
 import { paHome } from '../paths.js';
 import {
   BUS_CARD_READER,
+  BUS_TURN_READER,
   listBusMessages,
   markBusDelivered,
   markBusNotified,
@@ -59,6 +61,7 @@ import { log } from './log.js';
 import { notifyUser } from './notify.js';
 import { deliverOperatorOutput } from './operator-output.js';
 import { busAddressKind } from './bus-addresses.js';
+import { conversationTurnStep, laneMintGate, startLaneTurn, type PeerTurnDeps } from './bus-peer-turn.js';
 import type { BusDeliveryConfig, PaConfig } from '../types.js';
 
 const MODULE = 'bus-deliver';
@@ -127,6 +130,10 @@ export interface BusDeliverDeps {
   deliverOutputFn?: typeof deliverOperatorOutput;
   /** cursor seam (the notified ring) — default readBusCursor. */
   cursorFn?: typeof readBusCursor;
+  /** peer-turn seams — defaults live in bus-peer-turn.ts. */
+  followUpFn?: PeerTurnDeps['followUpFn'];
+  idleFn?: PeerTurnDeps['idleFn'];
+  lastOperatorAtFn?: PeerTurnDeps['lastOperatorAtFn'];
 }
 
 /** One unverified injection endpoint. `auth` is a full "Basic …" header value. */
@@ -290,19 +297,29 @@ function envelopeBirthMs(env: BusEnvelope): number {
 
 /** Card arm (conversation and lane queues): one pwa card per envelope through
  *  the operator-output door, stamped read by `pa:card` after a confirmed
- *  delivery. Never spawns, never starts a turn. Returns envelopes carded. */
+ *  delivery. Never spawns; starts turns only for turn envelopes, through
+ *  bus-peer-turn.ts. Returns envelopes carded plus turns started. */
 async function deliverCardsForAddress(
   address: string,
   kind: 'conversation' | 'lane',
-  deliverOutput: typeof deliverOperatorOutput,
-  markRead: typeof markBusRead,
+  turnDeps: PeerTurnDeps,
+  skipped: Record<string, string>,
   failed: Record<string, string>,
 ): Promise<number> {
+  const { deliverOutput, markRead } = turnDeps;
+  const nowFn = turnDeps.nowFn ?? Date.now;
   const pending = (await listBusMessages(address))
     .filter((e) => !(e.readBy ?? []).includes(BUS_CARD_READER))
     .slice(0, BUS_DELIVER_BATCH_MAX);
   let touched = 0;
   for (const env of pending) {
+    // Lane mail that will open a conversation and start a turn there.
+    const opensTurn = kind === 'lane' && env.origin?.turn === true;
+    if (opensTurn && (await laneMintGate(env, nowFn())) === 'hold') {
+      skipped[address] = 'peer-new-conversation-cap';
+      log('info', MODULE, `bus-deliver: ${env.id} at ${address} waits — the peer reached its hourly cap`);
+      continue;
+    }
     const fromLabel = env.from + (env.origin ? ` on ${env.origin.machine} (${env.origin.profile})` : '');
     const full = typeof env.body === 'string' ? env.body : JSON.stringify(env.body);
     const shown = full.length > BUS_CARD_BODY_CHARS
@@ -329,7 +346,15 @@ async function deliverCardsForAddress(
     await markRead(address, env.id, BUS_CARD_READER);
     touched++;
     log('info', MODULE, `bus-deliver: carded ${env.id} for ${address}`);
+    if (!opensTurn) continue;
+    if (!result.taskId) {
+      log('warn', MODULE, `bus-deliver: the card for ${env.id} reported no conversation (${result.reason}) — no turn`);
+      await markRead(address, env.id, BUS_TURN_READER);
+      continue;
+    }
+    touched += await startLaneTurn(env, address, result.taskId, turnDeps);
   }
+  if (kind === 'conversation') touched += await conversationTurnStep(address, turnDeps);
   return touched;
 }
 
@@ -354,6 +379,15 @@ export async function runBusDeliver(
   const deliverOutput = deps?.deliverOutputFn ?? deliverOperatorOutput;
   const cursorFn = deps?.cursorFn ?? readBusCursor;
   const nowFn = deps?.nowFn ?? Date.now;
+  const turnDeps: PeerTurnDeps = {
+    deliverOutput,
+    markRead,
+    notifyFn: notify,
+    nowFn,
+    followUpFn: deps?.followUpFn,
+    idleFn: deps?.idleFn,
+    lastOperatorAtFn: deps?.lastOperatorAtFn,
+  };
 
   // Delivery is always on; config only supplies opencode.endpoint_pins.
   const cfg = (await loadCfg()).bus_delivery ?? {};
@@ -381,7 +415,7 @@ export async function runBusDeliver(
       // into, so it is checked before the registry lookup.
       const kind = busAddressKind(address);
       if (kind === 'conversation' || kind === 'lane') {
-        touched += await deliverCardsForAddress(address, kind, deliverOutput, markRead, failed);
+        touched += await deliverCardsForAddress(address, kind, turnDeps, skipped, failed);
         continue;
       }
 

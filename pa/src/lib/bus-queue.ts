@@ -40,6 +40,10 @@ export type BusAddress = string;
 export const BUS_SYSTEM_ADDRESS = 'pa:bus';
 /** readBy stamp of the card arm (conversation and lane queues' owner reader). */
 export const BUS_CARD_READER = 'pa:card';
+/** Receipt: the arm is done deciding this turn envelope's turn. */
+export const BUS_TURN_READER = 'pa:turn';
+/** Receipt: the operator was told this turn envelope is held. */
+export const BUS_HELD_READER = 'pa:held';
 /** Repo slug used when no git root is found for the session's directory. */
 export const BUS_NEUTRAL_REPO = 'no-repo';
 /** How many ids the cursor's `notified` ring keeps. */
@@ -107,6 +111,8 @@ export interface BusEnvelope {
   hops: number;
   /** Correlation id of the envelope this replies to, else null. */
   reply_to?: string | null;
+  /** The sender asked for a new conversation (lane door mail only). */
+  fresh?: true;
   body: unknown;
   /** sha256("<to>|<json(body)>|<reply_to>"), first 16 hex — dedup key. */
   hash: string;
@@ -132,6 +138,9 @@ export interface BusOrigin {
   profile: BusSenderProfile;
   /** ISO 8601. */
   acceptedAt: string;
+  /** A turn envelope: conversation or lane mail from one of the operator's own
+   *  profiles. Written only by the ingest gate. */
+  turn?: true;
 }
 
 export interface BusCursor {
@@ -404,6 +413,8 @@ export async function appendBusMessage(input: {
   to: BusAddress;
   body: unknown;
   reply_to?: string | null;
+  /** Stored only when true — cross-machine ingest only. */
+  fresh?: boolean;
   hops?: number;
   /** U-B3 provenance tag; validated when present (an invalid value refuses
    *  loudly — a wrong tag is worse than an absent one, which the receiver
@@ -488,6 +499,7 @@ export async function appendBusMessage(input: {
       ...(input.sender_profile !== undefined ? { sender_profile: input.sender_profile } : {}),
       ...(input.class !== undefined ? { class: input.class } : {}),
       ...(replyTo !== null ? { reply_to: replyTo } : {}),
+      ...(input.fresh === true ? { fresh: true as const } : {}),
       body: input.body,
       hash,
     };

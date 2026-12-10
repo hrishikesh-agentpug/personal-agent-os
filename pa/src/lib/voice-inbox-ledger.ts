@@ -847,6 +847,88 @@ export function voiceInboxConversationAdmission(
   }
 }
 
+/** True when no task of the conversation is in received, transcribing, routed, running or
+ *  awaiting_input. Rows provably stale past VOICE_INBOX_ADMISSION_STALE_MS (same julianday rule
+ *  as voiceInboxConversationAdmission) are excluded, except awaiting_input: an operator question
+ *  legitimately waits for days, and a turn landing in the conversation would cancel it.
+ *  Any read failure → false (fail closed). */
+export function voiceInboxConversationIdle(conversationId: string): boolean {
+  if (!VALID_TASK_ID_RE.test(conversationId)) return false;
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const staleCutoff = new Date(Date.now() - VOICE_INBOX_ADMISSION_STALE_MS).toISOString();
+    const busy = db
+      .prepare(
+        `SELECT 1 FROM tasks
+         WHERE conversation_id = ? AND state IN ('received', 'transcribing', 'routed', 'running', 'awaiting_input')
+           AND (state = 'awaiting_input'
+                OR NOT (julianday(updated_at) IS NOT NULL AND julianday(updated_at) <= julianday(?)))
+         LIMIT 1`
+      )
+      .get(conversationId, staleCutoff);
+    return busy === undefined;
+  } catch (err) {
+    logger.warn('voice-inbox-ledger', 'failed to read whether the conversation is idle; treating it as busy', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never successfully opened */
+    }
+  }
+}
+
+/** created_at of the newest operator-authored task of the conversation: source IN ('voice','text')
+ *  and its task.received payload_json has no "origin" key (parsed in JS, never json_extract; a
+ *  malformed payload counts as machine-authored). null when none or on any failure. */
+export function voiceInboxLastOperatorTurnAt(conversationId: string): string | null {
+  if (!VALID_TASK_ID_RE.test(conversationId)) return null;
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(voiceInboxLedgerPath(), { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const rows = db
+      .prepare(
+        `SELECT t.created_at AS created_at,
+                (SELECT e.payload_json FROM events e
+                  WHERE e.task_id = t.task_id AND e.kind = 'task.received'
+                  ORDER BY e.event_id LIMIT 1) AS payload_json
+         FROM tasks t
+         WHERE t.conversation_id = ? AND t.source IN ('voice', 'text')
+         ORDER BY julianday(t.created_at) DESC`
+      )
+      .all(conversationId) as Array<{ created_at: string | null; payload_json: string | null }>;
+    for (const r of rows) {
+      if (!r.created_at || !r.payload_json) continue;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(r.payload_json);
+      } catch {
+        continue;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || 'origin' in payload) continue;
+      return r.created_at;
+    }
+    return null;
+  } catch (err) {
+    logger.warn('voice-inbox-ledger', 'failed to read the last operator turn of the conversation', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never successfully opened */
+    }
+  }
+}
+
 /** One task row's routing+bcarrier fields, read read-only from the
  *  voice-inbox ledger. Used by the route-queue drain's carrier self-heal (F1
  *  repair, brief-04 WP-F): when a routed marker gives up after its bounded

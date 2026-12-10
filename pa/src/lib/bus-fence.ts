@@ -10,7 +10,9 @@
  *   1 bad-shape (not an object; `kind` present and not `message`)
  *   2 bad-origin  3 profile-mismatch  4 missing-tags  5 bad-shape (fields)
  *   6 oversize  7 class-denied  8 unknown-addressee  9 secret-pattern
- * Check 10, `rate-limited`, is applied by ingest after the fence allows.
+ * Check 10, `rate-limited`, is applied by ingest after the fence allows; so are
+ * checks 11 and 12, `unpaired` and `reply-mismatch` (the pairing check on
+ * conversation mail from one of the operator's own profiles, bus-pairs.ts).
  *
  * A refusal `reason` is a short fixed sentence: it never quotes the body.
  * Addressee existence is injected (`ctx.addresseeExists`): the fence decides
@@ -21,6 +23,7 @@ import {
   busAddressKind,
   type BusAddressKind,
 } from './bus-addresses.js';
+import { BUS_DOOR_ADDRESS } from './bus-pairs.js';
 import {
   BUS_ID_RE,
   BUS_MAX_HOPS,
@@ -45,7 +48,9 @@ export type BusRefusalCode =
   | 'class-denied'
   | 'unknown-addressee'
   | 'secret-pattern'
-  | 'rate-limited';
+  | 'rate-limited'
+  | 'unpaired'
+  | 'reply-mismatch';
 
 export interface BusFenceContext {
   /** The authenticated peer: the owner of the spool directory. */
@@ -57,6 +62,9 @@ export interface BusFenceContext {
   /** Does this local address exist here? Called only for a kind in
    *  BUS_XM_KINDS. A member conversation must read as `false`. */
   addresseeExists: (local: string, kind: BusAddressKind) => Promise<boolean>;
+  /** The `lane:<key>` address the door alias (`lane:inbox`) stands for here;
+   *  undefined = this machine has no door. */
+  doorLane?: string;
 }
 
 export type BusFenceVerdict =
@@ -122,6 +130,7 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
   if (e.reply_to !== undefined && e.reply_to !== null && typeof e.reply_to !== 'string') {
     return refuse('bad-shape', 'fence: reply_to is not null or a string');
   }
+  if (e.fresh !== undefined && e.fresh !== null && typeof e.fresh !== 'boolean') return refuse('bad-shape', 'fence: fresh is not a boolean');
 
   // 6. oversize.
   if (e.body.length > BUS_XM_MAX_BODY_CHARS) {
@@ -140,7 +149,11 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
   const unknown = (): BusFenceVerdict => refuse('unknown-addressee', 'fence: no such addressee on this machine');
   const toParts = e.to.split('/');
   if (toParts.length !== 2 || toParts[0] !== ctx.selfMachine) return unknown();
-  const local = toParts[1];
+  let local = toParts[1];
+  if (local === BUS_DOOR_ADDRESS) {
+    if (ctx.doorLane === undefined) return unknown();
+    local = ctx.doorLane;
+  }
   if (!validateAddress(local).ok) return unknown();
   const kind = busAddressKind(local);
   if (!BUS_XM_KINDS.includes(kind)) return unknown();

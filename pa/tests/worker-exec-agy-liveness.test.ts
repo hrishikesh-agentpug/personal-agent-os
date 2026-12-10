@@ -8,6 +8,7 @@ import { tmpdir } from 'os';
 import { createTempPaHome, createTempSecrets, cleanup } from './helpers.js';
 import { executeWorker } from '../src/workers.js';
 import * as workerExec from '../src/worker-exec.js';
+import { _setLadderLivenessForTest } from '../src/worker-exec.js';
 import type { WorkerConfig } from '../src/types.js';
 
 /**
@@ -316,10 +317,20 @@ describe('agy step-advancement free extension (E2E, spec matrix 5–7)', () => {
       await writeFile(path, content, 'utf8');
       const worker = makeWorker({ command: `"${process.execPath}"`, args: [path] });
 
-      const result = await executeWorker(worker, 'test prompt', {
-        timeout: 30,
-        idleTimeout: 30,
-      });
+      // The paid ladder's process-tree check is injected as "alive" so the
+      // assertion pins the cap, not a race: on a loaded macOS CI runner the
+      // real fresh query missed the stub's grandchild and the no-liveness arm
+      // killed before the cap (public CI run 48512323877). Same seam as WP10.
+      _setLadderLivenessForTest({ hasChildProcesses: async () => true });
+      let result: Awaited<ReturnType<typeof executeWorker>>;
+      try {
+        result = await executeWorker(worker, 'test prompt', {
+          timeout: 30,
+          idleTimeout: 30,
+        });
+      } finally {
+        _setLadderLivenessForTest(null);
+      }
 
       assert.equal(result.success, false);
       assert.match(result.error ?? '', /agy-no-progress/, `a frozen stream must still die, got: ${result.error}`);
