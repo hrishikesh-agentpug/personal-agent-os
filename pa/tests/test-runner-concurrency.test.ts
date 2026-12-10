@@ -84,7 +84,15 @@ describe('run-tests per-test timeout chooser', () => {
         assert.equal(choose()({ PA_TEST_TIMEOUT: '0' }), DEFAULT_MS, 'no disable path');
         assert.equal(choose()({ PA_TEST_TIMEOUT: '-5' }), DEFAULT_MS);
         assert.equal(choose()({ PA_TEST_TIMEOUT: '2.5' }), DEFAULT_MS);
-        assert.equal(choose()(), DEFAULT_MS);
+        // The no-argument call reads process.env, and CI sets PA_TEST_TIMEOUT
+        // for the whole step, so clear it here to test the real default.
+        const saved = process.env.PA_TEST_TIMEOUT;
+        delete process.env.PA_TEST_TIMEOUT;
+        try {
+          assert.equal(choose()(), DEFAULT_MS);
+        } finally {
+          if (saved !== undefined) process.env.PA_TEST_TIMEOUT = saved;
+        }
       });
 
       it('PA_TEST_TIMEOUT positive integer ms wins', () => {

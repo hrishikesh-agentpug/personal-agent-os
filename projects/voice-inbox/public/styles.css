@@ -3393,4 +3393,25 @@ button.turn-timing {
 .timing-row .timing-stamp { flex: none; font-variant-numeric: tabular-nums; }
 .timing-row .timing-gap { color: var(--faint); font-variant-numeric: tabular-nums; }
 
+/* Quick answer card, v2 (2026-12-10): reads like the final answer's IN SHORT
+   card — raised fill, no box border; a small-caps violet "YOU ASKED" tag over
+   the question at reading size; the timing and source lines sit together at
+   the foot; clear space above so it parts from the work log. */
+.turn-parts { margin-top: 14px; }
+.turn-part.ask-card {
+  border: 0; border-radius: var(--r-md);
+  background: var(--raised);
+  padding: 14px 16px; gap: 10px;
+}
+.turn-part.ask-card .ask-card-q {
+  flex-direction: column; align-items: stretch; gap: 4px;
+  font-size: 15px; line-height: 1.45;
+}
+.turn-part.ask-card .ask-card-q .label {
+  font-size: var(--text-xs); letter-spacing: 0.04em; text-transform: uppercase;
+}
+.turn-part.ask-card .ask-card-q .question { color: var(--dim); font-weight: 400; }
+.turn-part.ask-card .ask-card-rule { margin: 2px 0; }
+.turn-part.ask-card .part-timing { order: 10; margin: 2px 0 0; }
+.turn-part.ask-card .ask-card-foot { order: 11; margin: -6px 0 0; }
 .chip-flash { background-color: var(--accent-tint-hover); }

@@ -521,7 +521,8 @@
 // v321: the phone app's place-keeping is sturdier - a reload from the bottom of a conversation comes back on the newest turn even if the page got shorter, the desktop split reloads as before, Settings and the Notes/Ask tabs remember their scroll place, and signing out forgets it (app.js, sw.js).
 // v322: a button or a form on an answer now sends its request as the next turn of that conversation; it used to be marked as feedback, so the assistant investigated instead of doing the work (app.js, sw.js).
 // v323: conversations can be forked and renamed, a fork shows where it came from, and stopping a delayed conversation cancels it and clears overdue scheduled follow-ups (built on Windows, merged 2026-12-09) (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v323';
+// v324: the quick-answer card reads like the final answer - a plain raised card with no box border, a small-caps "YOU ASKED" tag over the question at reading size (no longer tiny and bold), the time and source lines together at the foot, and clear space above it (styles.css, app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v324';
 
 const SHELL_ASSETS = [
   './',
