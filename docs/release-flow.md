@@ -98,7 +98,7 @@ The nightly release moves `main` to the current tip of `merge`. It runs between 
 | pullback | runs `pa update --from release` on the trunk and records `pullback=<done\|overlap\|conflict>` |
 | report | writes the `terminal` night row, sends any page and releases the lock |
 
-A red gate or red CI starts the fix loop, at most two attempts. Each attempt runs only while its own caps fit before the deadline minus ten minutes, and an attempt edits inside its own worktree under the `release-fix` skill. A fix never touches a protected path and never weakens a test.
+A red gate or red CI starts the fix loop, at most two attempts. Each attempt runs only while its own caps fit before the deadline minus ten minutes, and an attempt edits inside its own worktree under the `release-fix` skill. A fix never touches a protected path and never weakens a test. A repaired commit gets its own privacy read (`fixprivacy`) before promotion, so the one read gates every move to `main`. An attempt is admitted only when its caps plus that read's cap fit, so a worst-case night may have no room for a repair.
 
 The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEASE FIXED-PROMOTED`, `RELEASE STOPPED reason=<key>` or `RELEASE DEFERRED reason=<key>`. The backup flow, which pushes a machine branch to the private repository with no build and no tests, ends with `BACKUP LANDED repo=<id> ref=<b> tip=<sha40>`.
 

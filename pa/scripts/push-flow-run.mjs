@@ -868,7 +868,7 @@ async function gateWithRerun(fl) {
   }
 }
 
-async function stepPrivacy(fl) {
+async function stepPrivacy(fl, commit = fl.target) {
   if (fl.degenerate) {
     const msg = fl.git(['log', '-1', '--format=%B', fl.target]);
     const dir = join(fl.s.journalDir, `${fl.doc.runId}-privacy`);
@@ -884,7 +884,7 @@ async function stepPrivacy(fl) {
     if (r.code === 1) throw new End('STOPPED', 'major', 'privacy-hit', { marker: '⚠️ push: privacy scan found a hit — NOT pushed.' });
     throw new Error(`scan_verdict failed (exit ${r.code})`);
   }
-  const r = await fl.pa(['flow', 'privacy-check', '--commit', fl.target, '--since', fl.relTip], { capMs: fl.cap('privacy') });
+  const r = await fl.pa(['flow', 'privacy-check', '--commit', commit, '--since', fl.relTip], { capMs: fl.cap('privacy') });
   const last = r.output.split(/\r?\n/).filter((l) => l.trim()).pop() || '';
   if (/^FLOW PRIVACY CLEAN/.test(last)) return { verdict: 'clean' };
   if (/^FLOW PRIVACY HIT/.test(last)) throw new End('STOPPED', 'major', 'privacy-hit');
@@ -1186,7 +1186,8 @@ async function fixAttempt(fl, n, failure) {
 }
 
 async function fixLoop(fl, failure) {
-  const fixSumMs = Object.keys(FIX_CAPS_MIN).reduce((a, k) => a + fl.s.caps[k], 0);
+  // An admitted attempt must also leave room for the privacy read of the fixed commit before promotion.
+  const fixSumMs = Object.keys(FIX_CAPS_MIN).reduce((a, k) => a + fl.s.caps[k], 0) + fl.s.caps.privacy;
   const startNow = fl.now() - (Date.now() - fl.doc.startedAtMs);
   const deadline = nightlyDeadlineMs(startNow, fl.flowCfg.nightly);
   let rejected = fl.doc.fix.rejected || 0;
@@ -1374,6 +1375,9 @@ async function flowRelease(fl, resuming) {
       finalSha = await fixLoop(fl, failure);
       fl.doc.finalSha = finalSha;
       fl.save();
+      // The one privacy read gates every move to main (operator decision 2026-12-10), a repaired night
+      // included: a red gate never reached the base privacy step, and a red CI read the pre-fix commit only.
+      await runStep(fl, 'fixprivacy', () => stepPrivacy(fl, finalSha));
     }
     await runStep(fl, 'promote', () => stepPromote(fl, finalSha));
   }

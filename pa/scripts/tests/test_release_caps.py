@@ -1,8 +1,12 @@
 """Caps arithmetic of the nightly release flow (branch-merge-flow WP-16, 2026-12-05).
 
-Spec 2.8 / 10.1: the base path and the base path plus one fix attempt must fit the
-410-minute wall cap, and a fix attempt is admitted only when the sum of its step caps
-ends before the deadline minus 10 minutes. The numbers come from
+Spec 2.8 / 10.1: the base path must fit the 410-minute wall cap, and a fix attempt is
+admitted only when the sum of its step caps ends before the deadline minus 10 minutes.
+Since 2026-12-10 the one privacy read before main has a 120-minute cap and also runs on a
+repaired commit, so a worst-case night (base 333 + fix 177 + read 120 = 630 min) no longer
+guarantees room for a repair: the runner admits one only when the time actually left covers
+the fix caps plus the read (push-flow-run fixLoop). The old "base + one fix fits" invariant
+was retired with that decision; the admission tests below are the contract now. The numbers come from
 `node pa/scripts/push-flow-run.mjs --print-caps` (JSON, minutes); the admission rule is
 the runner's exported `admitFixAttempt`, called through node so the real function runs.
 
@@ -63,10 +67,6 @@ class ReleaseCapsTest(unittest.TestCase):
     def test_base_path_fits_the_wall_cap(self):
         c = self.caps()
         self.assertLessEqual(sum(c['base'].values()), c['wallCapMin'])
-
-    def test_base_path_plus_one_fix_attempt_fits_the_wall_cap(self):
-        c = self.caps()
-        self.assertLessEqual(sum(c['base'].values()) + sum(c['fix'].values()), c['wallCapMin'])
 
     def test_the_old_gate_cap_that_equalled_the_wall_cap_is_gone(self):
         c = self.caps()

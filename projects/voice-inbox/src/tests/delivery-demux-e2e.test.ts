@@ -341,10 +341,12 @@ describe('delivery demux E2E (W3 WP-6, gate G6.1)', () => {
     try {
       writeRegistry(fx);
       writeConfig(fx, PWA_ON);
+      // The inbox machine-noise gate (machine_noise.py OPERATOR_KEEP) drops pa-notify cards
+      // whose title is off the keep list, so the subject uses the kept 'Release flow ' family.
       const r = await new Promise<{ code: number; stdout: string; stderr: string }>((res) => {
         execFile(
           process.execPath,
-          [PA_BIN, 'notify', '--subject', 'E2E notify', '--body', 'arm d body — pa notify over the demux', '--topic-thread', '0_5'],
+          [PA_BIN, 'notify', '--subject', 'Release flow E2E notify', '--body', 'arm d body — pa notify over the demux', '--topic-thread', '0_5'],
           { env: { ...process.env }, timeout: 120_000 },
           (err, stdout, stderr) => {
             const code = err === null ? 0 : typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1;
@@ -361,7 +363,7 @@ describe('delivery demux E2E (W3 WP-6, gate G6.1)', () => {
       assert.equal(rows.length, 1, 'the notify produced exactly one card');
       assert.equal(rows[0].skill, 'pa-notify', 'pa notify passes skillName pa-notify');
       assert.equal(rows[0].routed_to, '0_5');
-      assert.equal(rows[0].request_text, 'E2E notify');
+      assert.equal(rows[0].request_text, 'Release flow E2E notify');
       assert.equal(rows[0].state, 'done');
     } finally {
       restore();

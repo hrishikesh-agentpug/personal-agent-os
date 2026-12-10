@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { createWorld, World, localIso } from './helpers/flow-world.js';
+import { createWorld, World, localIso, PRIVATE_TOKEN } from './helpers/flow-world.js';
 
 const T = { timeout: 600_000 };
 const BROKEN_SUM = "export const tag = 'seed';\nexport function sum(a, b) {\n  return a - b;\n}\n";
@@ -53,6 +53,21 @@ test('mechanical red is fixed, published and promoted', T, () => world(async (w)
     assert.ok(r.last.startsWith(`RELEASE FIXED-PROMOTED release=${sha12(w.S0)}..${sha12(f)} fix=${sha12(f)} pullback=`), r.stdout + r.stderr);
     assert.equal(w.bare(w.pub, ['rev-list', '--parents', '-n', '1', f]), `${f} ${m}`);
     assert.equal(w.pages().length, 0, JSON.stringify(w.pages()));
+  } finally { await loop.stop(); }
+}));
+
+// The one privacy read gates every move to main, a repaired night included (operator decision 2026-12-10).
+// Before 2026-12-10 the fix path promoted F with no read at all: a red gate skipped the privacy step and the
+// fix loop never ran one, so a private string merged on a red night reached main.
+test('a repaired night still runs the privacy read before main', T, () => world(async (w) => {
+  w.outsiderMerge({ 'lib/sum.mjs': BROKEN_SUM, 'lib/leak.txt': `value ${PRIVATE_TOKEN}\n` }, 25);
+  w.setFixerMode('repair');
+  const loop = w.startPeerLoop(2_000);
+  try {
+    const r = await w.runRelease(NIGHT()).done;
+    assert.equal(w.fixerCalls(), 1, 'the red gate is repaired first');
+    assert.equal(r.last, 'RELEASE STOPPED reason=privacy-hit', r.stdout + r.stderr);
+    assert.equal(w.publicTip('main'), w.S0, 'main must not move when the read of the fixed commit finds a hit');
   } finally { await loop.stop(); }
 }));
 
