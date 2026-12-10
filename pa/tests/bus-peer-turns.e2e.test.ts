@@ -349,7 +349,12 @@ function T(id: string, kind: string, n: number, queueAddress: string, conv: stri
 
 const CASE = { timeout: 240_000 };
 
-describe('cross-profile turns, black-box over local transport', () => {
+// The fake python is a #!/bin/sh script, which Windows cannot spawn: every card and turn
+// call fails there and each case sees zero turns (public CI run 48522108726). Skipped on
+// win32 like the sibling cross-machine E2E; the code under test is platform-neutral.
+const SKIP: string | false = process.platform === 'win32' ? 'the fake python harness is POSIX only' : false;
+
+describe('cross-profile turns, black-box over local transport', { skip: SKIP }, () => {
   beforeEach(setup);
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
