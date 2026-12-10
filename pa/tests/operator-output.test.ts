@@ -731,6 +731,34 @@ describe('defaultPwaCardTransport — §1.4/§1.5', () => {
     assert.equal(bare.calls[0].argv.includes('--origin-task'), false, 'origin-less argv is unchanged');
   });
 
+  it('failed:true → the writer\'s --failed form: skill/title/--failed/--reason (collapsed, ≤300)/--home-topic, never --quiet/--short/--long', async () => {
+    const repo = await makeScratchRepo();
+    const spawn = fakeSpawn(() => ({ code: 0, stdout: '{"ok":true,"task_id":"vi-0123456789ab","state":"failed"}' }));
+    const long = 'Check: off-host\nNight: 2026-12-10\n' + 'x'.repeat(400);
+    const res = await defaultPwaCardTransport(
+      { skill: 'pa-notify', title: 'Release flow alarm: off-host not-started', body: long, short: 'S', quiet: false, failed: true, homeTopic: '0_0' },
+      { repoRoot: repo, paHomeDir: tempDir, pythonFn: spawn.fn },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.taskId, 'vi-0123456789ab');
+    const argv = spawn.calls[0].argv.slice(1);
+    const reason = long.replace(/\s+/g, ' ').trim().slice(0, 300);
+    assert.deepEqual(argv, ['--create', '--skill', 'pa-notify', '--title', 'Release flow alarm: off-host not-started', '--failed', '--reason', reason, '--home-topic', '0_0']);
+  });
+
+  it('deliverOperatorOutput failed:true hands the transport a failed, non-quiet card', async () => {
+    const card = cardSpy({ ok: true, taskId: 'vi-0123456789ab' });
+    const res = await deliverOperatorOutput({
+      subject: 'Release flow alarm: x', body: 'b',
+      destination: { conversation: '0_0' },
+      opts: { failed: true, cardFn: card.fn, loadConfigFn: configFn({ pwa: { enabled: true } }), readSecretsFn: NO_SECRETS, quietLog: true },
+    });
+    assert.equal(res.delivered, true);
+    const sent: CardInput = card.calls[0].card;
+    assert.equal(sent.failed, true);
+    assert.equal(sent.quiet, false);
+  });
+
   it('quiet:false omits --quiet', async () => {
     const repo = await makeScratchRepo();
     const spawn = fakeSpawn(() => ({ code: 0, stdout: '{"ok":true,"task_id":"vi-1"}' }));

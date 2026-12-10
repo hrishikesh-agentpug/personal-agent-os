@@ -28,6 +28,7 @@ public final class NotificationPlannerTest {
     copyHelpers();
     missingNextActionFallback();
     newConversationAppearingDoesNotNotify();
+    newConversationArrivingFailedRings();
     aggregateSingleKeepsItsOwnCard();
     aggregateSeveralCoalesce();
     aggregateBoundedNewestFirst();
@@ -149,6 +150,29 @@ public final class NotificationPlannerTest {
     NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
     check("a conversation first seen mid-flight only seeds", plan.notices.isEmpty());
     check("but it is in the map for next time", plan.seen.containsKey("vi-2"));
+  }
+
+  private static void newConversationArrivingFailedRings() {
+    // 2026-12-10: an alarm card is born failed in a new conversation; it must
+    // ring (needs_you channel), while a new done card still only seeds.
+    Map<String, NotificationPlanner.Seen> prev = new HashMap<>();
+    prev.put("vi-1", new NotificationPlanner.Seen("running", 0));
+    List<NotificationPlanner.Conv> convs = Arrays.asList(
+        conv("vi-1", "running", 0, "Weekly report", "do the report", null,
+             "",
+             "", ""),
+        conv("vi-3", "failed", 0, "Release flow alarm: off-host not-started", "alarm", null, "",
+             "", ""),
+        conv("vi-4", "done", 0, "Nightly report", "report", null, "",
+             "", ""));
+    NotificationPlanner.Plan plan = NotificationPlanner.plan(prev, convs, true);
+    check("a new conversation arriving failed rings once", plan.notices.size() == 1);
+    check("on the needs-you channel", plan.notices.size() == 1
+        && NotificationPlanner.CHANNEL_NEEDS_YOU.equals(plan.notices.get(0).channel)
+        && "vi-3".equals(plan.notices.get(0).conversationId));
+    check("a new done conversation still only seeds", plan.seen.containsKey("vi-4"));
+    NotificationPlanner.Plan first = NotificationPlanner.plan(new HashMap<>(), convs, false);
+    check("the very first scan still emits nothing", first.notices.isEmpty());
   }
 
   // --- isViewedCurrent predicate tests (vi-d5d46b60498a, 2026-10-27) ---

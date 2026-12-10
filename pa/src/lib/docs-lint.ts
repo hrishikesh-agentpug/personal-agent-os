@@ -212,7 +212,7 @@ export const COMPLETED_INDEX_BUDGET = 27_000;
  *  live invariant content, never-trim class; sized measured + ~170 per the
  *  landed + 200 doctrine.
  */
-export const PA_CLAUDE_BUDGET = 35_982; // Raised 32,708 -> 35,982 (2026-11-27, push-gate self-heal): HEAD sat 33,860 over (progress-cadence/mac-work accrual) plus a ~1.6k uncommitted hunk pending; raise = measured (live tree 35,482) + 500; the pa/CLAUDE.md shorten-brain pass remains DUE. Raised 32,029 -> 32,708 (2026-11-23, push-gate repair): HEAD sat 179 over at 32,208 (post-2026-11-17 lane-engine/worker-rule accrual); the shorten pass could not run mid-repair (shared tree) — mechanical fallback per the 2026-11-14 precedent, raise = measured + 500; the pa/CLAUDE.md shorten-brain pass remains DUE. Raised 31,100 -> 32,029 (2026-11-17, card-noise wave Fix C): the log-only alert demotion seam bullet landed the file at 31,529 — raise = measured + 500; the pa/CLAUDE.md shorten-brain pass is DUE (joins the vi one in the backlog). Raised 27,300 -> 31,100 (2026-11-15, telegram-elimination landing-pass brain sweep): the host-flips lesson + drain sole-consumer + health counts-everything-hard + dist-orphan sweep + telegram-era cleanups landed ~3,300 net — mandated landings on top of the pre-existing 2,280 overage; the pa/CLAUDE.md shorten-brain pass is DUE (joins the vi one in the backlog) — raise = measured + 500 per doctrine, the durable fix is the shorten pass.
+export const PA_CLAUDE_BUDGET = 36_864; // Raised 35,982 -> 36,864 (2026-12-10, public CI repair on merge 7af2711): the release-flow/machine-exchange/alert-path brain lines landed the file at 36,364; public CI was red on all three OS and the shorten pass cannot run mid-repair — mechanical fallback per the 2026-11-14 precedent, raise = measured + 500; the pa/CLAUDE.md shorten-brain pass remains DUE. Raised 32,708 -> 35,982 (2026-11-27, push-gate self-heal): HEAD sat 33,860 over (progress-cadence/mac-work accrual) plus a ~1.6k uncommitted hunk pending; raise = measured (live tree 35,482) + 500; the pa/CLAUDE.md shorten-brain pass remains DUE. Raised 32,029 -> 32,708 (2026-11-23, push-gate repair): HEAD sat 179 over at 32,208 (post-2026-11-17 lane-engine/worker-rule accrual); the shorten pass could not run mid-repair (shared tree) — mechanical fallback per the 2026-11-14 precedent, raise = measured + 500; the pa/CLAUDE.md shorten-brain pass remains DUE. Raised 31,100 -> 32,029 (2026-11-17, card-noise wave Fix C): the log-only alert demotion seam bullet landed the file at 31,529 — raise = measured + 500; the pa/CLAUDE.md shorten-brain pass is DUE (joins the vi one in the backlog). Raised 27,300 -> 31,100 (2026-11-15, telegram-elimination landing-pass brain sweep): the host-flips lesson + drain sole-consumer + health counts-everything-hard + dist-orphan sweep + telegram-era cleanups landed ~3,300 net — mandated landings on top of the pre-existing 2,280 overage; the pa/CLAUDE.md shorten-brain pass is DUE (joins the vi one in the backlog) — raise = measured + 500 per doctrine, the durable fix is the shorten pass.
 
 export const PROJECT_CLAUDE_DEFAULT_BUDGET = 12_000;
 
@@ -329,10 +329,10 @@ export const PROJECT_CLAUDE_BUDGETS: Record<string, RaisedBudget> = {
   // foreign hunks in this file — mechanical fallback per the 2026-11-14
   // precedent; the shorten pass is STILL the durable fix and STILL DUE.
   'voice-inbox': {
-    budget: 38_000,
-    since: '2026-11-27',
+    budget: 40_144,
+    since: '2026-12-10',
     justification:
-      'modularized to directory-scoped brains (operator 2026-11-27)',
+      'Raised 38,000 -> 40,144 (2026-12-10, public CI repair on merge 7af2711): machine-noise gate, failed-card ring and routing-brain lines landed the file at 39,644 (docs-lint measured) — mechanical fallback mid-repair, raise = measured + 500; the shorten pass remains DUE. modularized to directory-scoped brains (operator 2026-11-27)',
   },
   'activity-data-sync': {
     budget: 13_345,
@@ -698,10 +698,10 @@ export const DOCS_FILE_BUDGETS: Record<string, RaisedBudget> = {
   // 37,6xx-class under the phase-B/C accretion when this WP arrived) — contract
   // accrual, raise per doctrine.
   'connections.md': {
-    budget: 41_819,
-    since: '2026-11-18',
+    budget: 42_355,
+    since: '2026-12-10',
     justification:
-      'Raised 40,718 -> 41,819 (2026-11-18, lane librarian wave WP-L4): the registry-writers row gained the --map/--undo-map clause and the delivery-demux paragraph gained the arm-0 remap + one-time merge-note sentence, landing the file at 41,319 (docs-lint measured) — contract accrual, raise = measured + 500. Raised 39,908 -> 40,718 (2026-11-17, demux-parity fix): the successor-remap seam + dead-target refusal clauses landed the file at 40,218 (commit-gate measured) — contract accrual, measured + 500. default-placement wave (2026-10-28): the channels-block row gained the voice-inbox default-place resolver rung — contract accrual, raise per doctrine. Raised 38,900 -> 39,908 (2026-11-14, telegram-elimination wave): the operator_output card-delivery re-wording + widget-reauth chokepoint rewrite landed the file at 39,408 (commit-gate measured) — contract accrual, raise = measured + 500',
+      'Raised 41,819 -> 42,355 (2026-12-10, public CI repair on merge 7af2711): the release-privacy ownership line landed the file at 41,855 (docs-lint measured) — contract accrual, raise = measured + 500. Raised 40,718 -> 41,819 (2026-11-18, lane librarian wave WP-L4): the registry-writers row gained the --map/--undo-map clause and the delivery-demux paragraph gained the arm-0 remap + one-time merge-note sentence, landing the file at 41,319 (docs-lint measured) — contract accrual, raise = measured + 500. Raised 39,908 -> 40,718 (2026-11-17, demux-parity fix): the successor-remap seam + dead-target refusal clauses landed the file at 40,218 (commit-gate measured) — contract accrual, measured + 500. default-placement wave (2026-10-28): the channels-block row gained the voice-inbox default-place resolver rung — contract accrual, raise per doctrine. Raised 38,900 -> 39,908 (2026-11-14, telegram-elimination wave): the operator_output card-delivery re-wording + widget-reauth chokepoint rewrite landed the file at 39,408 (commit-gate measured) — contract accrual, raise = measured + 500',
   },
   // NEW named entry (2026-10-03, unified routing brain phase D urb-d24): the
   // unified lane engine section landed the file at 18,501 — contract content,

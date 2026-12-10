@@ -273,6 +273,9 @@ interface NotifyOpts {
    *  cannot be overridden through this bag. */
   delivery?: DeliveryCallOpts;
   severity?: 'info' | 'warn' | 'error';
+  /** 2026-12-10: mint the pwa card failed (DeliveryCallOpts.failed) — the one
+   *  shape the phone apps ring for on a brand-new conversation. `pa notify --failed`. */
+  failed?: boolean;
   runbook?: string; // Optional runbook slug to append as "Runbook: <slug>"
   /** Default true. Set false to opt out of the escalating-window behavior for
    *  this call: the dedup window stays flat at dedupWindowMs and count stays
@@ -604,7 +607,8 @@ export async function notifyUser(
       opts: {
         ...(opts?.delivery ?? {}),
         skillName: opts?.skillName ?? opts?.delivery?.skillName ?? 'pa-delivery',
-        quiet: true,
+        quiet: !opts?.failed,
+        ...(opts?.failed ? { failed: true } : {}),
         refId: extractStampedRef(textWithRunbook),
         cardFn,
         // WP-01: the demux hands this to the card transport as --origin-task.

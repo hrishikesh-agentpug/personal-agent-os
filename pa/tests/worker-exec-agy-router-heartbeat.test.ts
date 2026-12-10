@@ -255,7 +255,8 @@ const AGY_ROUTER_SCRIPT = join(__dirname, '..', '..', 'scripts', 'agy-pool-route
 /** Write a fake shim pair (.cmd entry + node script). The router dispatches on
  *  the pinned model: `gemini-*` runs the geminiBranch body verbatim, anything
  *  else runs the fallbackBranch body (the router's quota fallback rewrites the
- *  model to the other pool's default, claude-sonnet-4-6 — not gemini-*). */
+ *  model to the other pool's first live catalog model, claude-sonnet-4-6 in
+ *  seedAgyCatalog — not gemini-*). */
 async function writeRouterShim(name: string, geminiBranch: string, fallbackBranch: string): Promise<string> {
   const script = join(scriptDir, `${name}.mjs`);
   const cmd = join(scriptDir, process.platform === 'win32' ? `${name}.cmd` : `${name}.sh`);
@@ -285,6 +286,18 @@ function runRouter(args: string[], env: Record<string, string>, timeoutMs = 3000
   });
 }
 
+/** The router takes each pool's fallback model from the LIVE roster in
+ *  <PA_HOME>/model-catalog.json (2026-12-04: no hardcoded fallback name). A
+ *  scratch home without a catalog leaves the other pool with no model, so the
+ *  fallthrough cases seed one live model per pool. */
+async function seedAgyCatalog(paHome: string): Promise<void> {
+  await writeFile(join(paHome, 'model-catalog.json'), JSON.stringify({
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    workers: { agy: { live: ['gemini-3.8-flash-high', 'claude-sonnet-4-6'] } },
+  }), 'utf8');
+}
+
 function readHealthFile(paHome: string): any {
   return JSON.parse(readFileSync(join(paHome, 'agy-model-health.json'), 'utf8'));
 }
@@ -299,7 +312,8 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
       "setTimeout(() => process.exit(0), 60000); setInterval(() => {}, 1000);",
       "process.stdout.write('fallback-ok-stream\\n'); process.exit(0);",
     );
-    return shimPromise.then((shim) => {
+    return shimPromise.then(async (shim) => {
+      await seedAgyCatalog(tempDir);
       const t0 = Date.now();
       const res = runRouter(['--model', 'gemini-3.8-flash-high', 'test prompt'], {
         PA_HOME: tempDir,
@@ -332,6 +346,7 @@ describe('pool-router zero-byte fail-fast + losing-attempt error snippet (2026-1
       "process.stdout.write('fallback-ok-stream\\n'); process.exit(0);",
     );
     return shimPromise.then(async (shim) => {
+      await seedAgyCatalog(tempDir);
       // Seed the OLD health shape (no lastErrorText field) to prove the
       // rebuild-style tolerant parser round-trips pre-existing entries.
       await writeFile(join(tempDir, 'agy-model-health.json'), JSON.stringify({

@@ -189,6 +189,8 @@ describe('release-nightly (2.9)', () => {
     assert.equal(diskPages.length, 1, JSON.stringify(pages.read()));
     assert.equal(diskPages[0].subject, 'Release flow alarm: disk below 8 GiB on mac');
     assert.equal(diskPages[0].severity, 'error');
+    // An error page is minted as a failed card (2026-12-10): the only new card the phone rings for.
+    assert.equal((diskPages[0] as { failed?: boolean }).failed, true, 'an error page passes --failed');
 
     // Can-fail: the same pass with a healthy disk dispatches (the floor check is
     // what stopped it above, not the window or the ledger).

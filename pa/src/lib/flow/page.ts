@@ -23,7 +23,10 @@ export function page(a: PageArgs): boolean {
     dir = mkdtempSync(join(tmpdir(), 'flow-page-'));
     const bodyFile = join(dir, 'body.txt');
     writeFileSync(bodyFile, a.body);
-    const tail = ['--subject', a.subject, '--body-file', bodyFile, '--severity', a.severity ?? 'error', '--dedup-key', a.dedupKey];
+    const severity = a.severity ?? 'error';
+    const tail = ['--subject', a.subject, '--body-file', bodyFile, '--severity', severity, '--dedup-key', a.dedupKey];
+    // An error page is minted as a failed card: the only kind of new card the phone rings for.
+    if (severity === 'error') tail.push('--failed');
     const custom = process.env.PA_FLOW_NOTIFY_CMD;
     let r;
     if (custom && custom.trim() !== '') {

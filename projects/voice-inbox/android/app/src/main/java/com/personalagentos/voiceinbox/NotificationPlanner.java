@@ -241,7 +241,13 @@ public final class NotificationPlanner {
         next.put(c.id, new Seen(c.state == null ? "" : c.state, c.pending));
         if (!emit) continue;
         Seen prev = previous == null ? null : previous.get(c.id);
-        if (prev == null) continue; // first appearance seeds only
+        if (prev == null) {
+          // A first appearance seeds only — except a conversation that arrives
+          // already failed (2026-12-10): an alarm card (release-flow pages)
+          // has no earlier state to change from, and must still ring.
+          if (!"failed".equals(c.state)) continue;
+          prev = new Seen("", c.pending);
+        }
         if (needsYou(c, prev)) {
           notices.add(new Notice(
               CHANNEL_NEEDS_YOU,

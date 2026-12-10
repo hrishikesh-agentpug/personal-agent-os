@@ -82,8 +82,6 @@ export const TIMER_ALLOWLIST: TimerAllowlistEntry[] = [
     reason: 'NOT a timer: readModelHealth reads the producer-owned `nextOkAt` field out of `~/.pa/opencode-model-health.json` (pa/scripts/opencode-free-models.js owns the write — the name matches the field on the wire, not a next-due schedule); the value only feeds a per-row `limitedUntil` display map, no state is mutated or scheduled.' },
   { file: 'projects/voice-inbox/src/ledger.ts', pattern: 'next-at-idiom', count: 3,
     reason: 'NOT a timer (scheduled-visibility S2, 2d47d53): the scheduled-marker scan reads the producer-owned `next_check_at` field off a stored scheduled_callback payload into the local `nextCheckAt` (3 matches: the declaration plus its two uses in the Date.parse ternary) and feeds `input.scheduled.next_check_ms` — a wire-field name echoed into a summary row, never a schedule this file arms or checks; the reminder timer itself lives in the reminders pipeline, outside this scan.' },
-  { file: 'pa/src/lib/flow/publish.ts', pattern: 'due-check', count: 1,
-    reason: 'NOT a schedule (branch-merge-flow, 2026-12-07): the `Date.now() >= deadline` in publish() is the bounded wait for the OTHER machines\' verdict tags inside ONE `pa flow publish --wait-min` call (build spec 2.5.1); on the deadline it returns FLOW PUBLISH QUEUED and arms nothing.' },
 ];
 
 function walk(dir: string, out: string[]): void {

@@ -147,7 +147,7 @@ describe('getFleetSnapshot', () => {
     assert.equal(snap.profiles.lookup('wa', 'ma').strengths.coding, undefined);
   });
 
-  it('FS2 getCachedAvailability reads no quota or profile file (zero extra IO for the availability path)', async () => {
+  it('FS2 getCachedAvailability reads no profile file and ONE quota read of its own (2026-12-04 trusting rule)', async () => {
     setAvailabilityIoForTests(fleetIo({ quota: { wa: quotaFile('wa', 40) } }));
     await getFleetSnapshot(FLEET);
     const afterSnapshot = { quotaReads, profileReads, profileCfgReads, loadConfigReads, cooldownReads };
@@ -156,8 +156,8 @@ describe('getFleetSnapshot', () => {
     assert.equal(cooldownReads, 1, 'ONE cooldown snapshot per availability refresh');
     assert.deepEqual(
       { quotaReads, profileReads, profileCfgReads },
-      { quotaReads: afterSnapshot.quotaReads, profileReads: afterSnapshot.profileReads, profileCfgReads: afterSnapshot.profileCfgReads },
-      'the availability path must never read quota or profile files',
+      { quotaReads: afterSnapshot.quotaReads + 1, profileReads: afterSnapshot.profileReads, profileCfgReads: afterSnapshot.profileCfgReads },
+      'the availability path never reads profile files and does exactly ONE quota read of its own (a fresh spent window benches a worker)',
     );
   });
 

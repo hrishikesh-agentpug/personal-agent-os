@@ -69,7 +69,8 @@ let cache: CacheEntry | undefined;
 let inflight: Promise<CacheEntry> | undefined;
 /** The fleet slot (SPEC §2.11): its own cache and its own in-flight promise,
  *  resolved on the SAME TTL as the availability cache. Two slots, so
- *  `getCachedAvailability` never triggers a quota or profile read. */
+ *  `getCachedAvailability` never triggers a profile read; its only quota
+ *  read is its own ONE per refresh (the 2026-12-04 trusting rule). */
 let fleetCache: FleetSnapshot | undefined;
 let fleetInflight: Promise<FleetSnapshot> | undefined;
 let ttlFromConfig: number | undefined;

@@ -2054,8 +2054,14 @@ function maybeNotify(conversations) {
   } else if (notificationsOn() && document.hidden && !pushSubscribed) {
     const fired = [];
     for (const c of conversations) {
-      const prev = notifSeen.get(c.conversation_id);
-      if (!prev) continue;
+      let prev = notifSeen.get(c.conversation_id);
+      if (!prev) {
+        // A first appearance seeds only — except a conversation that arrives
+        // already failed (2026-12-10): an alarm card has no earlier state to
+        // change from and must still notify (twin of NotificationPlanner.plan).
+        if (c.state !== 'failed') continue;
+        prev = { state: '', pending: c.pending_input_count || 0 };
+      }
       const tag = 'pa-' + c.conversation_id;
       if ((c.state === 'awaiting_input' && prev.state !== 'awaiting_input') ||
           ((c.pending_input_count || 0) > prev.pending)) {

@@ -41,6 +41,8 @@ export async function notifyCommand(args: string[] = process.argv.slice(2), deps
   const dedupKeyIdx = args.indexOf('--dedup-key');
   const topicThreadIdx = args.indexOf('--topic-thread');
   const severityIdx = args.indexOf('--severity');
+  // --failed (2026-12-10): the card arrives failed, so the phone rings for it (release-flow pages).
+  const failed = args.includes('--failed');
 
   if (subjectIdx === -1 || !args[subjectIdx + 1]) {
     console.error('Error: --subject <s> is required');
@@ -116,6 +118,7 @@ export async function notifyCommand(args: string[] = process.argv.slice(2), deps
     ...(topic ? { topic } : {}),
     ...(conversation !== undefined ? { conversation } : {}),
     skillName: 'pa-notify',
+    ...(failed ? { failed: true } : {}),
     ...(deps?.delivery ? { delivery: deps.delivery } : {}),
     severity,
   });

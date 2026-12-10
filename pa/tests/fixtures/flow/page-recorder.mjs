@@ -15,6 +15,7 @@ appendFileSync(pagesFile, `${JSON.stringify({
   at: new Date().toISOString(),
   subject: opt('--subject') ?? '',
   severity: opt('--severity') ?? '',
+  failed: args.includes('--failed'),
   dedupKey: opt('--dedup-key') ?? '',
   body,
 })}\n`);

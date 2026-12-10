@@ -138,6 +138,11 @@ export interface DeliveryCallOpts {
    *  stamped on the card's task.received payload. Only meaningful WITH
    *  machineTurn (the writer refuses it otherwise); absent ⇒ argv unchanged. */
   triggerSummary?: string;
+  /** 2026-12-10: mint the card in the failed state (the writer's `--create --failed` form:
+   *  skill, title, reason, home topic only; it always pages, so quiet does not apply). The
+   *  phone apps ring for a brand-new conversation only when it arrives failed, so this is
+   *  how an alarm with no conversation of its own reaches the phone (release-flow pages). */
+  failed?: boolean;
   /** Card-door dedup (Fix B, 2026-11-17): when present, the card mint
    *  consults the shared alert-state store (lib/alert-dedup.ts — the notify
    *  leg's store, format and escalation ladder). A repeat within the
@@ -189,6 +194,9 @@ export interface CardTransport {
 export interface CardInput {
   skill: string; title: string; body: string; short: string;
   homeTopic?: string; quiet: boolean; attach?: string[];
+  /** Mint the card failed (see DeliveryCallOpts.failed); the body becomes the
+   *  writer's --reason (whitespace-collapsed, at most 300 chars). */
+  failed?: boolean;
   /** Conversation task to attach to (`vi-<12 hex>`) — see
    *  DeliveryCallOpts.originTask. Absent ⇒ the writer mints its own. */
   originTask?: string;
@@ -490,6 +498,14 @@ export const defaultPwaCardTransport: CardTransport = async (card, opts) => {
   const taskCompletePath = join(opts.repoRoot, 'projects', 'voice-inbox', 'scripts', 'task_complete.py');
 
   const attempt = async (body: string): Promise<SubprocessResult> => {
+    if (card.failed) {
+      // The writer's failed form takes only skill/title/reason/home-topic (its
+      // --reason is capped at 300 chars) and always pages.
+      const reason = (body.replace(/\s+/g, ' ').trim() || card.short || card.title).slice(0, 300);
+      const fargv: string[] = [taskCompletePath, '--create', '--skill', card.skill, '--title', card.title, '--failed', '--reason', reason];
+      if (card.homeTopic) fargv.push('--home-topic', card.homeTopic);
+      return await runCardSubprocess(pythonFn, python, fargv);
+    }
     const argv: string[] = [
       taskCompletePath,
       '--create',
@@ -842,7 +858,8 @@ export async function deliverOperatorOutput(input: {
       body,
       short,
       ...(deliverKey ? { homeTopic: deliverKey } : {}),
-      quiet: o.quiet ?? true,
+      quiet: o.failed ? false : (o.quiet ?? true),
+      ...(o.failed ? { failed: true } : {}),
       ...(o.originTask ? { originTask: o.originTask } : {}),
       ...(o.machineTurn ? { machineTurn: o.machineTurn } : {}),
       ...(o.machineTurn && o.triggerSummary ? { triggerSummary: o.triggerSummary } : {}),
