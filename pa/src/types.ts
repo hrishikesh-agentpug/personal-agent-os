@@ -326,6 +326,9 @@ export interface FlowConfig {
   publisher_push_url?: string;
   public_identity?: { name: string; email: string };
   machines?: string[];
+  /** Machines whose nightly backup the morning check expects (default: every machine). A machine left out
+   *  shares its branch through the 15-minute exchange only, with no nightly push of its own. */
+  backup_machines?: string[];
   publisher_machine?: string;
   scan?: { engine?: 'agy' | 'zclaude'; engine_cmd?: string; jobs?: number };
   disk_floor_gb?: number;

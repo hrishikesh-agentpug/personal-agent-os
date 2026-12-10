@@ -196,10 +196,10 @@ export async function saveFaultStreaks(state: FaultStreakState): Promise<void> {
 
 // ── Model-granularity benches (devin quota hotfix, operator-directed
 // 2026-11-12) ────────────────────────────────────────────────────────────────
-// A classified exhaustion benches at BOTH cli and model granularity: the
-// worker-name key (existing shape) makes runWithFailover skip the worker; a
-// `<cli>::<model>` key lets the router's candidate pool (resolveHopModel)
-// drop the refused model. The write happens in recordRateLimit (the ONE
+// A classified exhaustion benches the worker-name key and usually the claimed
+// `<cli>::<model>` key. Devin is the exception: a positively-paid credit
+// refusal benches the shared paid-model pool key instead of the worker, so
+// free rows stay dispatchable while paid rows leave the router pool. The write happens in recordRateLimit (the ONE
 // cooldown writer); reads go through getModelCooldown (async) and
 // peekActiveBenches (sync, fail-open — the router seam). Keys containing
 // `::` are model benches and are invisible to every worker-name reader
@@ -209,6 +209,18 @@ export async function saveFaultStreaks(state: FaultStreakState): Promise<void> {
 /** The state-file key for a model-granularity bench. */
 export function modelCooldownKey(cli: string, model: string): string {
   return `${cli}::${model}`;
+}
+
+/** Devin's paid allowance is shared by every paid model. A positive paid-model
+ *  exhaustion therefore benches this pool key, never the whole CLI: free SWE
+ *  rows remain dispatchable while every positively-paid catalog row drops. */
+export const PAID_MODEL_BENCH_TOKEN = '__paid__';
+export function paidModelCooldownKey(cli: string): string {
+  return modelCooldownKey(cli, PAID_MODEL_BENCH_TOKEN);
+}
+/** The governor-tag spelling `peekActiveBenches` derives for the paid pool. */
+export function paidModelBenchTag(cli: string): string {
+  return `${cli}-${PAID_MODEL_BENCH_TOKEN}`;
 }
 
 /**

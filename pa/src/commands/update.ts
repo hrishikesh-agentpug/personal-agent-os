@@ -10,7 +10,9 @@
  * Every git call routes through one injectable seam (UpdateDeps.gitFn) so the
  * abort paths are provable against canned producer output without a real repo
  * (same VerifyInstallIo pattern as commands/verify-install.ts). */
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { paHome } from '../paths.js';
 import type { ChildProcess, SpawnOptions } from 'child_process';
 import { join } from 'path';
 import { repoRootFromModule } from '../lib/git-root.js';
@@ -20,10 +22,13 @@ import { loadConfig } from '../config.js';
 import { resolveTrunkRefs, isDegenerate } from '../lib/git-cadence.js';
 import type { GitWorkflowConfig } from '../types.js';
 import { exclusiveLockKey } from './run.js';
+import { page, type PageArgs } from '../lib/flow/page.js';
 
 const UPDATE_USAGE =
-  'Usage: pa update [--dry-run] [--from <merge|release> [--continue <worktree> | --abort <worktree>]]\n' +
+  'Usage: pa update [--dry-run] [--from <merge|release|peers> [--continue <worktree> | --abort <worktree>]]\n' +
   '  --from takes the public branch through sync-in (build-spec 2.6.1); a single-remote\n' +
+  '  --from peers brings in the other machines\' branches from the private repo and shares\n' +
+  '  this machine\'s branch there (the exchange between machines, apart from publication).\n' +
   '  install (degenerate ref map) keeps the plain merge of origin/main.\n' +
   '  Fetch framework updates, merge (aborting on conflict), rebuild, verify the install.\n' +
   '  Exit 0 = updated (or dry-run report). Exit 1 = aborted (conflict, dirty\n' +
@@ -64,6 +69,10 @@ export interface UpdateDeps {
   /** `--from`: git-workflow lock seams (default: blackboard on exclusiveLockKey('git-workflow')). */
   acquireLockFn?: (key: string, agent: string, pid: number, waitMs: number) => Promise<boolean>;
   releaseLockFn?: (key: string, agent: string) => Promise<unknown>;
+  /** `--from peers`: push the machine branch to the private remote (default: plain `git push`, never forced). */
+  shareFn?: (trunk: string, remote: string, branch: string) => { ok: boolean; tip: string; err: string };
+  /** `--from peers`: the conflict page (default: the flow's page function). */
+  pageFn?: (a: PageArgs) => boolean;
 }
 
 const FROM_LOCK_AGENT = 'pa-update-from';
@@ -125,7 +134,7 @@ function makeDefaultBuildFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['s
 function makeDefaultSyncFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['spawnFn']>): () => Promise<number> {
   return () =>
     new Promise<number>((resolve) => {
-      const paJs = join(__dirname, '..', '..', '..', 'bin', 'pa.js');
+      const paJs = join(__dirname, '..', '..', 'bin', 'pa.js'); // dist/src/commands -> dist/bin, as verify-install.ts
       let child: ChildProcess;
       try {
         child = doSpawn(process.execPath, [paJs, 'integration', 'sync'], {
@@ -198,7 +207,7 @@ function makeDefaultSyncInFn(repoRoot: string, doSpawn: NonNullable<UpdateDeps['
 const FROM_WORD: Record<number, string> = { 3: 'CONFLICT', 5: 'REFUSED-OVERLAP', 6: 'NO-RECORDS', 7: 'MOVED' };
 
 interface FromArgs {
-  from: 'merge' | 'release';
+  from: 'merge' | 'release' | 'peers';
   refs: ReturnType<typeof resolveTrunkRefs>;
   dryRun: boolean;
   continueWt?: string;
@@ -248,26 +257,157 @@ async function updateFromSyncIn(a: FromArgs): Promise<number> {
     }
     if (word !== undefined) console.log(`UPDATE FROM ${from} ${word}`);
     if (res.code !== 0 || merged === 0 || a.dryRun) return res.code;
-
-    const buildCode = await (deps.buildFn ?? makeDefaultBuildFn(a.repoRoot, a.doSpawn))();
-    if (buildCode !== 0) {
-      console.error('pa update: the merge landed but the build failed — fix or revert');
-      return 1;
-    }
-    const v = await (deps.verifyFn ?? defaultVerifyFn)();
-    if (v.verdict === 'DEGRADED' || v.verdict === 'FAIL') {
-      console.error('pa update: verify-install reported problems above');
-      return 1;
-    }
-    try {
-      const syncCode = await (deps.syncFn ?? makeDefaultSyncFn(a.repoRoot, a.doSpawn))();
-      if (syncCode !== 0) console.error('pa update: integration sync failed — run it manually');
-    } catch (err) {
-      console.error(`pa update: integration sync failed — run it manually (${String(err)})`);
-    }
-    return 0;
+    return await rebuildAfterMerge(a);
   } finally {
     if (!held) await release(lockKey, FROM_LOCK_AGENT).catch(() => {});
+  }
+}
+
+/** The rebuild + verify-install + integrations of today's path, after a sync-in that merged commits. */
+async function rebuildAfterMerge(a: FromArgs): Promise<number> {
+  const { deps } = a;
+  const buildCode = await (deps.buildFn ?? makeDefaultBuildFn(a.repoRoot, a.doSpawn))();
+  if (buildCode !== 0) {
+    console.error('pa update: the merge landed but the build failed — fix or revert');
+    return 1;
+  }
+  const v = await (deps.verifyFn ?? defaultVerifyFn)();
+  if (v.verdict === 'DEGRADED' || v.verdict === 'FAIL') {
+    console.error('pa update: verify-install reported problems above');
+    return 1;
+  }
+  try {
+    const syncCode = await (deps.syncFn ?? makeDefaultSyncFn(a.repoRoot, a.doSpawn))();
+    if (syncCode !== 0) console.error('pa update: integration sync failed — run it manually');
+  } catch (err) {
+    console.error(`pa update: integration sync failed — run it manually (${String(err)})`);
+  }
+  return 0;
+}
+
+/** <PA_HOME>/flow/exchange-state.json: the last exchange's outcome, and since when exchanges have failed without a
+ *  full success in between (brought every peer in and shared this branch). The flow-exchange job pages when that
+ *  failing stretch grows old. Never throws. */
+export function exchangeStatePath(): string { return join(paHome(), 'flow', 'exchange-state.json'); }
+function recordExchange(ok: boolean, word: string, shared: boolean): void {
+  try {
+    const p = exchangeStatePath();
+    let prev: { failingSince?: string | null } = {};
+    try { prev = JSON.parse(readFileSync(p, 'utf8')) as { failingSince?: string | null }; } catch { /* first run */ }
+    const at = new Date().toISOString();
+    mkdirSync(join(paHome(), 'flow'), { recursive: true });
+    const failingSince = ok ? null : (prev.failingSince ?? at);
+    writeFileSync(p, `${JSON.stringify({ v: 1, at, ok, word, shared, failingSince })}\n`);
+  } catch { /* the state is advisory */ }
+}
+
+/** Default share seam: a plain fast-forward push of the machine branch to the private remote. */
+function defaultShareFn(trunk: string, remote: string, branch: string): { ok: boolean; tip: string; err: string } {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const tip = spawnSync('git', ['rev-parse', `refs/heads/${branch}`], { cwd: trunk, env, encoding: 'utf8', windowsHide: true });
+  const sha = (tip.stdout ?? '').trim();
+  if (tip.status !== 0 || !/^[0-9a-f]{40}$/.test(sha)) return { ok: false, tip: '', err: (tip.stderr ?? '').trim() || 'no local branch' };
+  const r = spawnSync('git', ['push', '--quiet', remote, `refs/heads/${branch}:refs/heads/${branch}`],
+    { cwd: trunk, env, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+  return { ok: r.status === 0, tip: sha, err: ((r.stderr ?? '') || (r.error?.message ?? '')).trim() };
+}
+
+/** `pa update --from peers`: the machines exchange their framework changes through the private repo, apart
+ *  from publication. Each other machine's branch is brought in through sync-in (the same walk, overlap check
+ *  and scratch-worktree merge as `--from merge`), then this machine's branch is pushed to the private repo so
+ *  the others get it. A conflict is never left behind: the scratch worktree is aborted, the trunk stays as it
+ *  was, and one page names the files; the next exchange tries again. */
+async function updateFromPeers(a: FromArgs, peers: string[]): Promise<number> {
+  const { refs, deps } = a;
+  const acquire = deps.acquireLockFn ?? ((key, agent, pid, waitMs) => blackboard.acquireLock(key, agent, pid, waitMs));
+  const release = deps.releaseLockFn ?? ((key, agent) => blackboard.releaseLock(key, agent, undefined, { pid: process.pid }));
+  const lockKey = exclusiveLockKey('git-workflow');
+  const held = process.env.PA_GIT_WORKFLOW_LOCK_HELD === '1';
+  if (!held) {
+    const got = await acquire(lockKey, FROM_LOCK_AGENT, process.pid, FROM_LOCK_WAIT_MS);
+    if (!got) {
+      console.log('UPDATE FROM peers LOCK-BUSY');
+      if (!a.dryRun) recordExchange(false, 'LOCK-BUSY', false);
+      return 9;
+    }
+  }
+  try {
+    return await exchangeOnce(a, peers);
+  } catch (err) {
+    if (!a.dryRun) recordExchange(false, 'FAILED', false);
+    throw err;
+  } finally {
+    if (!held) await release(lockKey, FROM_LOCK_AGENT).catch(() => {});
+  }
+}
+
+async function exchangeOnce(a: FromArgs, peers: string[]): Promise<number> {
+  const { refs, deps } = a;
+  {
+    const trunk = await (deps.trunkFn ?? (() => defaultTrunk(a.repoRoot)))();
+    const syncIn = deps.syncInFn ?? makeDefaultSyncInFn(a.repoRoot, a.doSpawn);
+    let code = 0;
+    let merged = 0;
+    let word = 'UP-TO-DATE';
+    for (const peer of peers) {
+      const argv = [
+        '--trunk', trunk, '--branch', refs.machine_branch, '--public-remote', refs.private_remote,
+        '--public-branch', peer, '--private-remote', refs.private_remote, '--machine', refs.machine, '--peer',
+      ];
+      if (a.dryRun) argv.push('--dry-run');
+      const res = await syncIn(argv);
+      const terminal = [...res.lines].reverse().find((l) => l.startsWith('SYNC-IN ')) ?? '';
+      if (res.code !== 0) {
+        if (code === 0) { code = res.code; word = FROM_WORD[res.code] ?? 'FAILED'; } // the first trouble names the run
+        const c = /^SYNC-IN CONFLICT worktree=(.+) files=\d+$/.exec(terminal);
+        if (res.code === 3 && c) {
+          const wt = c[1];
+          let files: string[] = [];
+          try { files = (JSON.parse(readFileSync(join(wt, '.sync-in-conflict.json'), 'utf8')).files ?? []) as string[]; } catch { /* listed as unknown */ }
+          await syncIn(['--abort', wt, '--trunk', trunk]);
+          (deps.pageFn ?? page)({
+            subject: `Machine exchange paused: ${refs.machine} and ${peer} changed the same lines`,
+            body: `check: machine exchange (pa update --from peers) on ${refs.machine}\n` +
+              `reason: conflict with ${peer}\nfiles: ${files.length > 0 ? files.join(', ') : 'unknown'}\n` +
+              'state: the trunk is unchanged and no merge was left behind; each exchange tries again until the lines are reconciled\n',
+            severity: 'warn',
+            dedupKey: `flow-exchange-conflict:${refs.machine}`,
+          });
+        }
+        continue; // one machine's trouble never holds back the others
+      }
+      const m = /^SYNC-IN DONE .* merged=(\d+)$/.exec(terminal);
+      const n = m ? Number(m[1]) : 0;
+      merged += n;
+      if (terminal.startsWith('SYNC-IN DONE') && code === 0) word = 'DONE';
+    }
+    console.log(`UPDATE FROM peers ${word}`);
+    if (a.dryRun) return code;
+    const shared = (deps.shareFn ?? defaultShareFn)(trunk, refs.private_remote, refs.machine_branch);
+    if (shared.ok) console.log(`UPDATE FROM peers SHARED ${refs.machine_branch} tip=${shared.tip}`);
+    else {
+      console.log(`UPDATE FROM peers SHARE-FAILED ${refs.machine_branch}`);
+      console.error(`pa update: could not push ${refs.machine_branch} to ${refs.private_remote}: ${shared.err.split('\n')[0]}`);
+    }
+    // New code from any machine is rebuilt, even when another machine's branch could not come in this round.
+    let built = 0;
+    if (merged > 0) {
+      built = await rebuildAfterMerge(a);
+      if (built !== 0) {
+        // The next round finds nothing new to merge, so it would never rebuild again: say it now.
+        (deps.pageFn ?? page)({
+          subject: `Machine exchange: rebuild failed on ${refs.machine}`,
+          body: `check: machine exchange (pa update --from peers) on ${refs.machine}\nreason: the merged code did not build or verify-install failed\n` +
+            'state: the trunk holds the new code; the running install is older until a rebuild passes\n',
+          severity: 'warn',
+          dedupKey: `flow-exchange-build:${refs.machine}`,
+        });
+      }
+    }
+    recordExchange(code === 0 && shared.ok && built === 0, built !== 0 ? 'BUILD-FAILED' : word, shared.ok);
+    if (code !== 0) return code;
+    if (built !== 0) return built;
+    return shared.ok ? 0 : 1;
   }
 }
 
@@ -278,7 +418,7 @@ function lines(stdout: string): string[] {
 export async function updateCommand(args: string[] = [], deps: UpdateDeps = {}): Promise<number> {
   // Arg parse — usage exit 2 for anything that is not a known option.
   let dryRun = false;
-  let from: 'merge' | 'release' | undefined;
+  let from: 'merge' | 'release' | 'peers' | undefined;
   let continueWt: string | undefined;
   let abortWt: string | undefined;
   for (let i = 0; i < args.length; i++) {
@@ -294,9 +434,9 @@ export async function updateCommand(args: string[] = [], deps: UpdateDeps = {}):
       }
       i++;
       if (arg === '--from') {
-        if (v !== 'merge' && v !== 'release') {
+        if (v !== 'merge' && v !== 'release' && v !== 'peers') {
           console.error(UPDATE_USAGE);
-          console.error(`--from takes merge or release (got ${v})`);
+          console.error(`--from takes merge, release or peers (got ${v})`);
           return 2;
         }
         from = v;
@@ -312,6 +452,12 @@ export async function updateCommand(args: string[] = [], deps: UpdateDeps = {}):
   if ((continueWt !== undefined || abortWt !== undefined) && from === undefined) {
     console.error(UPDATE_USAGE);
     console.error('--continue and --abort need --from');
+    return 2;
+  }
+  if (from === 'peers' && (continueWt !== undefined || abortWt !== undefined)) {
+    // A peer conflict is aborted at once (never left as a worktree), so there is nothing to continue.
+    console.error(UPDATE_USAGE);
+    console.error('--continue and --abort take --from merge or release');
     return 2;
   }
   if (continueWt !== undefined && abortWt !== undefined) {
@@ -335,6 +481,15 @@ export async function updateCommand(args: string[] = [], deps: UpdateDeps = {}):
   if (from !== undefined) {
     const gw = await (deps.gitWorkflowFn ?? (async () => (await loadConfig()).git_workflow))();
     const refs = resolveTrunkRefs(gw);
+    if (from === 'peers') {
+      if (isDegenerate(refs)) {
+        console.error('pa update: --from peers needs a flow ref map (git_workflow.refs); this install has none');
+        return 2;
+      }
+      const peers = (gw?.flow?.machines ?? []).filter((m) => m !== refs.machine);
+      if (peers.length === 0) { console.log('UPDATE FROM peers NO-PEERS'); return 0; }
+      return updateFromPeers({ from, refs, dryRun, repoRoot, doSpawn, deps }, peers);
+    }
     if (!isDegenerate(refs)) {
       return updateFromSyncIn({ from, refs, dryRun, continueWt, abortWt, repoRoot, doSpawn, deps });
     }

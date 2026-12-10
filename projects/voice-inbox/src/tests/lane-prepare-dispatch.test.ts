@@ -404,6 +404,53 @@ describe('operator model select: prepareLaneDispatch wiring (SPEC §1.10)', () =
     }
   });
 
+  it('MS2b: every operator pick is exact — including a pick that resolution marked unavailable', async () => {
+    const fx = makeFixture();
+    try {
+      const ordinaryPa = makeMsPa(
+        { decision: 'rule', preferredWorker: 'pickw', manualSelect: MS_PICK, reason: 'no-block' },
+        {
+          loadDispatchConfig: (async () => ({
+            workers: [{ name: 'pickw' }, { name: 'other' }],
+          })) as LaneExecutorPa['loadDispatchConfig'],
+        },
+      );
+      const strict = await prepareLaneDispatch(MS_JOB, makeMsDeps(fx, ordinaryPa), noopLog);
+      assert.equal(strict.options.preferredWorker, 'pickw', 'the picked worker still heads the dispatch');
+      assert.equal(strict.options.noFallback, true,
+        'an operator pick must not silently serve the turn on another assistant');
+
+      // The Rohit/Devin incident shape: resolution rejected the pick because
+      // the worker was cooling, so decision.manualSelect is absent and the
+      // chain contains only other workers. The raw pick still makes the turn
+      // exact; failover must not answer it on zclaude instead.
+      const unavailablePa = makeMsPa(
+        {
+          decision: 'router',
+          bag: { candidateOrder: ['other'], hops: [{ worker: 'other' }] },
+          manualSelectUnavailable: true,
+          reason: 'dispatch-live',
+        },
+        {
+          firstManualSelect,
+          loadDispatchConfig: (async () => ({
+            workers: [{ name: 'pickw' }, { name: 'other' }],
+          })) as LaneExecutorPa['loadDispatchConfig'],
+        },
+      );
+      const unavailable = await prepareLaneDispatch(MS_JOB, makeMsDeps(fx, unavailablePa), noopLog);
+      assert.equal(unavailable.options.preferredWorker, 'pickw',
+        'even an unresolved-but-configured pick still names its worker as the dispatch head');
+      assert.equal(unavailable.options.noFallback, true,
+        'cooling/unavailability must surface, not silently fail over');
+      const getExtraArgs = unavailable.options.getExtraArgs as (w: { name: string }) => string[] | undefined;
+      assert.deepEqual(getExtraArgs({ name: 'pickw' }), ['--model', 'pickm', '--effort', 'high'],
+        'the raw pick still reaches the exact worker argv — never the worker default');
+    } finally {
+        fx.cleanup();
+    }
+  });
+
   it('MS3: the word flips to overridden when the serving model differs from the pick (all-or-nothing)', async () => {
     const fx = makeFixture();
     try {

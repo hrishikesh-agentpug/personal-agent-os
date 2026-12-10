@@ -46,11 +46,13 @@ describe('topic CLI', () => {
   beforeEach(async () => {
     dir = await createTempPaHome();
     _resetTopicTasksForTest();
+    delete process.env.PA_TASK_ID;
   });
 
   afterEach(async () => {
     _resetTopicTasksForTest();
     await cleanup(dir);
+    delete process.env.PA_TASK_ID;
   });
 
   describe('pa topic-task', () => {
@@ -109,6 +111,67 @@ describe('topic CLI', () => {
       assert.equal(spy.delivered.length, 0);
       assert.deepEqual(spy.resumed, [['vi-0123456789ab', 'Do it.', undefined, 'T']]);
       assert.deepEqual(cap.out, ['Started a follow-up turn in conversation vi-0123456789ab']);
+    });
+
+    it('continues the voice task that queued it when PA_TASK_ID is a vi id', async () => {
+      process.env.PA_TASK_ID = 'vi-bbbbbbbbbbbb';
+      const spy = makeSpy({ delivered: true, reason: 'sent' });
+      const cap = captureConsole();
+      let code: number;
+      try {
+        code = await topicTaskCommand(['add', '123_310', '--title', 'T', '--prompt', 'Follow up.'], deps(spy));
+      } finally {
+        cap.restore();
+      }
+      assert.equal(code, 0);
+      assert.equal(spy.delivered.length, 0);
+      assert.deepEqual(spy.resumed, [['vi-bbbbbbbbbbbb', 'Follow up.', undefined, 'T']]);
+      assert.deepEqual(cap.out, ['Started a follow-up turn in conversation vi-bbbbbbbbbbbb']);
+      assert.ok(cap.err.join('\n').includes('Note: continuing this conversation'));
+    });
+
+    it('--new-conversation starts a separate conversation even inside a voice task', async () => {
+      process.env.PA_TASK_ID = 'vi-bbbbbbbbbbbb';
+      const spy = makeSpy({ delivered: true, reason: 'sent', taskId: 'vi-aaaaaaaaaaaa' });
+      const cap = captureConsole();
+      let code: number;
+      try {
+        code = await topicTaskCommand(['add', '123_310', '--title', 'T', '--prompt', 'P', '--new-conversation'], deps(spy));
+      } finally {
+        cap.restore();
+      }
+      assert.equal(code, 0);
+      assert.equal(spy.delivered.length, 1);
+      assert.deepEqual(spy.resumed, [['vi-aaaaaaaaaaaa', 'P', undefined, 'T']]);
+      assert.ok(!cap.err.join('\n').includes('continuing this conversation'));
+    });
+
+    it('ignores a non-vi PA_TASK_ID with a note', async () => {
+      process.env.PA_TASK_ID = 't-1234';
+      const spy = makeSpy({ delivered: true, reason: 'sent', taskId: 'vi-aaaaaaaaaaaa' });
+      const cap = captureConsole();
+      let code: number;
+      try {
+        code = await topicTaskCommand(['add', '123_310', '--title', 'T', '--prompt', 'P'], deps(spy));
+      } finally {
+        cap.restore();
+      }
+      assert.equal(code, 0);
+      assert.equal(spy.delivered.length, 1);
+      assert.ok(cap.err.join('\n').includes('Note: ignoring PA_TASK_ID=t-1234'));
+    });
+
+    it('rejects --new-conversation together with --origin-task', async () => {
+      const spy = makeSpy({ delivered: true, reason: 'sent' });
+      const cap = captureConsole();
+      let code: number;
+      try {
+        code = await topicTaskCommand(['add', '123_310', '--title', 'T', '--prompt', 'P', '--origin-task', 'vi-0123456789ab', '--new-conversation'], deps(spy));
+      } finally {
+        cap.restore();
+      }
+      assert.equal(code, 2);
+      assert.ok(cap.err.join('\n').includes('--new-conversation and --origin-task cannot be combined'));
     });
 
     it('topic-task add --worker prints the ignored Note', async () => {

@@ -7,9 +7,11 @@
  *     queues the message locally or quarantines it. The spool directory name
  *     proves the peer; nothing in an envelope can claim a different one.
  *   - RECEIPTS: every inbound message gets a receipt (accepted / refused /
- *     consumed / expired) that goes back over the same ssh transport from a
- *     durable outbox with backoff. A receipt is spooled under its own id, is
- *     never written to a queue, and carries a state and a code, never a body.
+ *     consumed / expired) that goes back over the peer's transport — the ssh
+ *     spool, or the same local directory drop the send path uses for a
+ *     `transport: "local"` profile peer — from a durable outbox with backoff.
+ *     A receipt is spooled under its own id, is never written to a queue, and
+ *     carries a state and a code, never a body.
  *   - the OUTBOUND SEND (`sendCrossMachine`): checks, builds the wire envelope,
  *     spools it on the peer and waits for the peer's receipt. It never touches
  *     a queue file.
@@ -39,7 +41,7 @@ import {
   readLedger,
   type BusLedgerRecord,
 } from './bus-acks.js';
-import { deliverToMachineSpool, type BusSshDelivery, type BusSshDeps, type BusSshTarget } from './bus-deliver.js';
+import { deliverToMachineSpool, deliverToLocalSpool, type BusSshDelivery, type BusSshDeps, type BusSshTarget } from './bus-deliver.js';
 import {
   BUS_XM_MAX_BODY_CHARS,
   BUS_XM_MAX_BYTES,
@@ -420,6 +422,10 @@ async function spoolFiles(peer: string): Promise<Array<{ name: string; path: str
   }
   const out: Array<{ name: string; path: string; mtimeMs: number; size: number }> = [];
   for (const name of names) {
+    // Exact `bus-<12 lowercase hex>` only (BUS_ID_RE is anchored). A
+    // local-transport writer lands a hidden `.bus-<id>.tmp` and renames it into
+    // place, so dotfiles, `.tmp` siblings and strays are skipped here — never
+    // read, never unlinked, so the gate cannot race a half-written file.
     if (!BUS_ID_RE.test(name)) continue;
     try {
       const st = await stat(join(dir, name));
@@ -843,7 +849,12 @@ export async function runBusIngest(ctx: MaintenanceJobContext, deps?: BusIngestD
       }
       const target = peers.find((p) => p.name === entry.peer);
       let ok = false;
-      if (target?.route) {
+      if (target && target.transport === 'local') {
+        // A profile peer on this machine: the same local drop the send path
+        // uses, into the peer install's own spool. No ssh is involved.
+        const res = await deliverToLocalSpool(target.paHome ?? '', self.name, entry.receipt.id, JSON.stringify(entry.receipt));
+        ok = res.ok;
+      } else if (target?.route) {
         const res = await deliverToMachineSpool(sshTarget(target.route), entry.receipt.id, JSON.stringify(entry.receipt), {
           deps: { sshRunFn: deps?.sshRunFn },
         });

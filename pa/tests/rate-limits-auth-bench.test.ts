@@ -16,6 +16,7 @@ import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'fs/promises';
+import { readFileSync } from 'fs';
 import { join } from 'path';
 import { createTempPaHome, createTempConfig, cleanup } from './helpers.js';
 import {
@@ -231,5 +232,115 @@ describe('runWithFailover — auth-failure auto-bench', () => {
     assert.equal(await isWorkerCoolingDown('codex'), false);
     const status = await getCooldownStatus();
     assert.equal(status['codex'], undefined, 'expired bench entry is evicted, not kept');
+  });
+});
+
+describe('runWithFailover — opencode provider-auth refusal benches the MODEL only (2026-12-08)', () => {
+  const OC_MODEL = 'google-vertex/deepseek-ai/deepseek-v4.1-flash-maas';
+  const OC_BILLING_STDERR = readFileSync(join(__dirname, '..', '..', 'tests', 'fixtures', 'opencode-billing-403.stderr.txt'), 'utf8');
+
+  it('benches opencode::<model> and leaves the opencode helper available', async () => {
+    const script = await writeScript(
+      'oc-billing.js',
+      `process.stderr.write(${JSON.stringify(OC_BILLING_STDERR)}); process.exit(1);`,
+    );
+    const backupScript = await writeScript('oc-backup.js', 'process.stdout.write("backup ok");');
+    await createTempConfig(tempDir, [
+      {
+        name: 'opencode',
+        command: 'node',
+        args: [script, '--model', OC_MODEL],
+        check: 'echo ok',
+        priority: 1,
+        rate_limit_patterns: ['free usage limit'],
+        auth_patterns: ['provider.auth'],
+        tunables: { model: { args: ['--model', '{value}'] } },
+      },
+      { name: 'backup', command: 'node', args: [backupScript], check: 'echo ok', priority: 2 },
+    ]);
+
+    const { result, worker } = await runWithFailover('unused', { timeout: 10 });
+    assert.equal(result.success, true, 'dispatch should survive via failover');
+    assert.equal(worker, 'backup');
+
+    const state = await readCooldownState();
+    const modelKeys = Object.keys(state).filter((k) => k.startsWith('opencode::'));
+    assert.equal(modelKeys.length, 1, `exactly one model bench expected, got ${JSON.stringify(Object.keys(state))}`);
+    assert.ok(modelKeys[0].includes('deepseek-v4.1-flash-maas'));
+    assert.equal(state[modelKeys[0]].classification, 'auth-error');
+    assert.ok(new Date(state[modelKeys[0]].cooldown_until) > new Date());
+    assert.equal(state['opencode'], undefined, 'helper-wide key must NOT be written');
+    assert.equal(await isWorkerCoolingDown('opencode'), false, 'the helper itself stays usable');
+  });
+
+  it('rate-limit path (no auth_patterns, quota pattern): model-only classification still benches ONLY the model', async () => {
+    const script = await writeScript(
+      'oc-quota403.js',
+      `process.stderr.write('HTTP 403: PERMISSION_DENIED — Your quota project requires billing; quota exceeded'); process.exit(1);`,
+    );
+    const backupScript = await writeScript('oc-backup2.js', 'process.stdout.write("backup ok");');
+    await createTempConfig(tempDir, [
+      {
+        name: 'opencode',
+        command: 'node',
+        args: [script, '--model', OC_MODEL],
+        check: 'echo ok',
+        priority: 1,
+        rate_limit_patterns: ['quota'],
+        tunables: { model: { args: ['--model', '{value}'] } },
+      },
+      { name: 'backup', command: 'node', args: [backupScript], check: 'echo ok', priority: 2 },
+    ]);
+    const { result, worker } = await runWithFailover('unused', { timeout: 10 });
+    assert.equal(result.success, true);
+    assert.equal(worker, 'backup');
+    const state = await readCooldownState();
+    assert.deepEqual(Object.keys(state).filter((k) => k.startsWith('opencode')), ['opencode::google-vertex_deepseek-ai_deepseek-v4.1-flash-maas'], JSON.stringify(Object.keys(state)));
+    assert.equal(state['opencode'], undefined, 'helper-wide key must NOT be written');
+    assert.equal(await isWorkerCoolingDown('opencode'), false);
+  });
+
+  it('production shape: stdout {"type":"error"} event, only error.message survives, live auth_patterns', async () => {
+    // worker-exec keeps only event.error.message for opencode (kiloStreamError), so the
+    // literal "type":"provider.auth" never reaches auth_patterns; BILLING_DISABLED does.
+    const script = await writeScript(
+      'oc-prod.js',
+      `process.stdout.write(${JSON.stringify(OC_BILLING_STDERR.trim())} + '\\n'); process.exit(1);`,
+    );
+    const backupScript = await writeScript('oc-backup3.js', 'process.stdout.write("backup ok");');
+    await createTempConfig(tempDir, [
+      {
+        name: 'opencode',
+        command: 'node',
+        args: [script, '--model', OC_MODEL],
+        check: 'echo ok',
+        priority: 1,
+        rate_limit_patterns: ['free usage limit'],
+        auth_patterns: ['provider.auth', 'BILLING_DISABLED'],
+        output_format: 'stream-json',
+        tunables: { model: { args: ['--model', '{value}'] } },
+      },
+      { name: 'backup', command: 'node', args: [backupScript], check: 'echo ok', priority: 2 },
+    ]);
+    const { result, worker } = await runWithFailover('unused', { timeout: 10 });
+    assert.equal(result.success, true);
+    assert.equal(worker, 'backup');
+    assert.ok(!(result as any).error?.includes('"type":"provider.auth"'));
+    const state = await readCooldownState();
+    assert.deepEqual(Object.keys(state), ['opencode::google-vertex_deepseek-ai_deepseek-v4.1-flash-maas'], JSON.stringify(Object.keys(state)));
+    assert.equal(state['opencode::google-vertex_deepseek-ai_deepseek-v4.1-flash-maas'].classification, 'auth-error');
+    assert.equal(await isWorkerCoolingDown('opencode'), false);
+  });
+
+  it('direct recordRateLimit model-only write: model key only, no helper key', async () => {
+    await recordRateLimit('opencode', 1440, '[auth-error] seeded', 'auth-error', 'opencode-google-vertex_deepseek-ai_deepseek-v4.1-flash-maas', { modelOnly: true });
+    const state = await readCooldownState();
+    assert.deepEqual(Object.keys(state), ['opencode::google-vertex_deepseek-ai_deepseek-v4.1-flash-maas']);
+    assert.equal(await isWorkerCoolingDown('opencode'), false);
+  });
+
+  it('model-only with no claimed model writes nothing', async () => {
+    await recordRateLimit('opencode', 1440, '[auth-error] seeded', 'auth-error', undefined, { modelOnly: true });
+    assert.deepEqual(Object.keys(await readCooldownState()), []);
   });
 });

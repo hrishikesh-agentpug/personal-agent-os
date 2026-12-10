@@ -103,10 +103,11 @@ export function classifyDevinError(stderr: string): RateLimitParseResult | null 
  * target is paid). Devin's "weekly usage quota has been exhausted" is the
  * credit pool paid models draw from: Free models kept answering while it was
  * spent (live probe, 2026-11-07, swe-2-high -> OK). Benching the whole worker
- * for 6 h on a paid-model refusal therefore also locked out the free models.
- * The caller records NO worker-wide cooldown for such a refusal and just fails
- * over for that dispatch. Unknown model / no catalog / `default` tag =>
- * false, i.e. the old bench-the-worker behaviour (no positive evidence).
+ * for 4 h on a paid-model refusal therefore also locked out the free models.
+ * The caller records the shared paid-model pool cooldown instead — never the
+ * retired no-bench exemption — so paid rows leave the router pool while Free
+ * rows stay dispatchable. Unknown model / no catalog / `default` tag => false,
+ * i.e. the bench-the-worker behaviour (no positive evidence).
  *
  * `capTag` is the dispatch's `CommandResult.modelCapTag` (`modelTag(cli, model)`).
  */

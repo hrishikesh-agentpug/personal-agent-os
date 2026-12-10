@@ -3,6 +3,10 @@
 // gemini-3.8 verified 2026-09-04 — rates identical to 3.7 through 2026-12-31.
 // ESTIMATES ONLY (subscription CLIs are rated at list API prices); override per
 // deployment via config.yaml `model_pricing:` (merged key-by-key over these).
+// RECORD LOOKUP, NOT A ROSTER (2026-12-04). These keys price usage records
+// that name a model; they never decide which model runs. Retired ids
+// (claude-sonnet-4-6, gemini-3.6-flash, glm-4.7, ...) stay so that past runs
+// keep their cost. Live lineups come only from ~/.pa/model-catalog.json.
 
 export interface ModelPrice {
   input: number;

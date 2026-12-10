@@ -316,6 +316,10 @@ function devinBenchCatalog(): ModelCatalogFile {
         probed: true,
         default: 'claude-fable-5-2-high',
         aliases: [],
+        details: {
+          'swe-2-flash-medium': { label: 'SWE-2 Flash Medium', family: 'SWE-2 Flash', free: true },
+          'claude-fable-5-2-high': { label: 'Claude Fable 5.2 High', family: 'Claude Fable 5.2', free: false },
+        },
       },
     },
     deprecated: {},
@@ -354,6 +358,14 @@ describe('resolveHopModel — bench-aware candidate pool', () => {
     // Bench the FREE model instead: strong turns keep the paid pick (drop is per-model, not cascade).
     const freeBenched = benchDeps({ cli: new Set(), models: new Set(['devin-swe-2-flash-medium']) });
     assert.equal(resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, freeBenched).model, 'claude-fable-5-2-high');
+  });
+
+  it('MB2b: the paid-pool bench drops paid rows but never Free rows', () => {
+    const deps = benchDeps({ cli: new Set(), models: new Set(['devin-__paid__']) });
+    assert.equal(resolveHopModel('devin', { tier: 'deep_reasoning', score: 5 }, deps).model, 'swe-2-flash-medium');
+    assert.deepEqual(resolveHopModel('devin', { tier: 'quick_lookup', score: 2 }, deps).candidates, ['swe-2-flash-medium']);
+    assert.equal(deps.catalog!.workers.devin!.details!['swe-2-flash-medium']!.free, true, 'fixture keeps a positive Free row');
+    assert.equal(deps.catalog!.workers.devin!.details!['claude-fable-5-2-high']!.free, false, 'fixture keeps a positive paid row');
   });
 
   it('MB3: an empty/unreadable benches seam (deps without benches) behaves byte-identically to today', () => {

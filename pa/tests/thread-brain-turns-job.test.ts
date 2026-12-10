@@ -178,7 +178,7 @@ describe('thread-brain-turns job (WP-B retarget 2026-11-17)', () => {
     }
   });
 
-  it('funnel skips: no-brain-file / folded-into / covered / lane-turn-in-flight / thread-active — and a quiet lane still dispatches', async () => {
+  it('funnel skips: folded-into / covered / lane-turn-in-flight / thread-active — a quiet lane dispatches; a brainless lane is SEEDED and dispatches FIRST (coversMs 0)', async () => {
     const QUIET_TURN = '2026-11-07T09:00:00.000Z'; // 3 h old → quiet
     await seedLaneBrain('0_41', stampFirstLine('2026-11-01T00:00:00.000Z')); // stale → dispatches (control)
     await seedLaneStore('0_41', [{ id: 't-1', updatedAt: QUIET_TURN }]);
@@ -199,20 +199,31 @@ describe('thread-brain-turns job (WP-B retarget 2026-11-17)', () => {
     const h = makeHarness();
     const res = await runThreadBrainTurns(makeCtx(), h.deps);
 
+    // Candidate order is coversMs ascending; a brainless lane is coversMs 0,
+    // so `0_42` (0) sorts BEFORE `0_41` (2026-11-01).
     assert.deepEqual(
       h.calls.map((c) => c.key),
-      ['0_41'],
-      'exactly the stale, unfolded, quiet, settled lane dispatches',
+      ['0_42', '0_41'],
+      'the seeded brainless lane dispatches, oldest covers first',
     );
+    // The brainless lane's `0_42` BRAIN.md now exists with the seeded shape.
+    const seededBrain = await readFile(join(dir, 'topic-brains', '0_42', 'BRAIN.md'), 'utf8');
+    assert.equal(seededBrain.split('\n')[0], '# Conversation 42');
+    assert.equal(
+      seededBrain.split('\n')[1],
+      `<!-- topic-brain: consolidated=${new Date(NOW).toISOString()} covers=1970-01-01T00:00:00.000Z -->`,
+    );
+    assert.equal(seededBrain.endsWith('\n'), true, 'one trailing newline');
+    assert.deepEqual(res.detail?.seeded, ['0_42']);
     const skipped = res.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
     assert.ok(Array.isArray(skipped), `expected skippedThreads, got ${JSON.stringify(res.detail)}`);
     const byThread = new Map(skipped.map((s) => [s.threadId, s.reason]));
-    assert.equal(byThread.get('42'), 'no-brain-file');
+    assert.equal(byThread.get('42'), undefined, 'a brainless lane is no longer no-brain-file');
     assert.match(String(byThread.get('43')), /^folded-into:/);
     assert.equal(byThread.get('44'), 'covered');
     assert.equal(byThread.get('45'), 'lane-turn-in-flight');
     assert.equal(byThread.get('46'), 'thread-active');
-    assert.equal(res.detail?.items, 1);
+    assert.equal(res.detail?.items, 2);
   });
 
   it('T9b: a lane whose newest turn is EXACTLY the quiet window old is eligible', async () => {
@@ -237,23 +248,190 @@ describe('thread-brain-turns job (WP-B retarget 2026-11-17)', () => {
     assert.equal(res.detail?.items, 1);
   });
 
-  it('T10 (guard A): a brainless lane is skipped as no-brain-file — and the brain read happens BEFORE the lane read', async () => {
-    // Loop guard A (2026-11-13): the hidden-turn contract forbids seeding a
-    // brain, so a brainless lane would otherwise candidate forever. The brain
-    // read ALSO precedes the lane read (WP-A's ordering lesson carried into
-    // the funnel): a brainless thread must never even touch its lane file.
+  it('T10 (guard A reworked 2026-12-05): a brainless lane with a quiet, settled store is SEEDED and dispatched', async () => {
+    // The trigger seeds a minimal brain on the first quiet pass because no
+    // other path creates a lane brain (nightly consolidation ignores lane
+    // turns); the seed happens only after EVERY funnel gate passes.
+    await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true }); // no BRAIN.md
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]); // quiet + settled
+
+    const h = makeHarness({
+      readRegistryFn: () => [
+        { chatId: '0', threadId: 9, key: '0_9', name: 'Fixture topic', legacyString: false },
+      ],
+    });
+    const res = await runThreadBrainTurns(makeCtx(), h.deps);
+
+    // seeded title from the registry; stamp second; one trailing newline
+    const brainPath = join(dir, 'topic-brains', '0_9', 'BRAIN.md');
+    const raw = await readFile(brainPath, 'utf8');
+    const lines = raw.split('\n');
+    assert.equal(lines[0], '# Fixture topic', 'first line is the seeded H1 title');
+    assert.equal(
+      lines[1],
+      `<!-- topic-brain: consolidated=${new Date(NOW).toISOString()} covers=1970-01-01T00:00:00.000Z -->`,
+      'second line is the stamp with covers at epoch',
+    );
+    assert.equal(raw.endsWith('\n'), true, 'one trailing newline');
+    // the dispatch call carries coversMs: 0 (a seeded candidate re-covers from the start)
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].coversMs, 0);
+    assert.equal(h.calls[0].key, '0_9');
+    assert.deepEqual(res.detail?.seeded, ['0_9']);
+    assert.equal(res.detail?.items, 1);
+  });
+
+  it('New: corrupt store, no seed — a brainless lane with unparseable turns warns, records lane-turns-unparseable, dispatches nothing, leaves NO BRAIN.md', async () => {
     await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true }); // no BRAIN.md
     const storeDir = join(dir, 'voice-inbox', 'lane-threads');
     await mkdir(storeDir, { recursive: true });
-    await writeFile(join(storeDir, '0_9.json'), '{not json', 'utf8'); // corrupt too
+    await writeFile(join(storeDir, '0_9.json'), '{not json', 'utf8'); // corrupt store
 
     const h = makeHarness();
     const res = await runThreadBrainTurns(makeCtx(), h.deps);
 
-    assert.equal(h.calls.length, 0, 'a brainless lane must never dispatch');
+    assert.equal(h.calls.length, 0, 'nothing dispatches');
+    const warnings = res.detail?.warnings as string[];
+    assert.ok(Array.isArray(warnings) && warnings.length > 0, `expected a warning, got ${JSON.stringify(res.detail)}`);
     const skipped = res.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
-    assert.deepEqual(skipped, [{ threadId: '9', reason: 'no-brain-file' }]);
-    assert.equal(res.detail?.items, 0);
+    assert.ok(skipped.some((s) => s.threadId === '9' && s.reason === 'lane-turns-unparseable'), JSON.stringify(skipped));
+    assert.deepEqual(res.detail?.seeded, []);
+    // no seed: BRAIN.md was never written
+    await assert.rejects(readFile(join(dir, 'topic-brains', '0_9', 'BRAIN.md'), 'utf8'));
+  });
+
+  it('New: active / in-flight, no seed — a brainless lane not past every gate leaves NO BRAIN.md', async () => {
+    // 5-minute-old turn → thread-active
+    await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true });
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T11:55:00.000Z' }]); // 5 min old
+    // a `running` record → lane-turn-in-flight
+    await mkdir(join(dir, 'topic-brains', '0_10'), { recursive: true });
+    await seedLaneStore('0_10', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z', status: 'running' }]);
+
+    const h = makeHarness();
+    const res = await runThreadBrainTurns(makeCtx(), h.deps);
+
+    assert.equal(h.calls.length, 0, 'nothing dispatches');
+    const skipped = res.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
+    assert.ok(skipped.some((s) => s.threadId === '9' && s.reason === 'thread-active'), JSON.stringify(skipped));
+    assert.ok(skipped.some((s) => s.threadId === '10' && s.reason === 'lane-turn-in-flight'), JSON.stringify(skipped));
+    assert.deepEqual(res.detail?.seeded, []);
+    await assert.rejects(readFile(join(dir, 'topic-brains', '0_9', 'BRAIN.md'), 'utf8'), 'no seed for thread-active');
+    await assert.rejects(readFile(join(dir, 'topic-brains', '0_10', 'BRAIN.md'), 'utf8'), 'no seed for lane-turn-in-flight');
+  });
+
+  it('New: member lane title fence — member key 0_9.t-123 seeds `Conversation 9`; the registry is NOT called for the member key', async () => {
+    await mkdir(join(dir, 'topic-brains', '0_9.t-123'), { recursive: true }); // no BRAIN.md
+    await seedLaneStore('0_9.t-123', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]);
+
+    const registryCalls: string[] = [];
+    const h = makeHarness({
+      readRegistryFn: () => {
+        registryCalls.push('called');
+        return [{ chatId: '0', threadId: 9, key: '0_9', name: 'Operator Secret Area', legacyString: false }];
+      },
+    });
+    const res = await runThreadBrainTurns(makeCtx(), h.deps);
+
+    const raw = await readFile(join(dir, 'topic-brains', '0_9.t-123', 'BRAIN.md'), 'utf8');
+    assert.equal(raw.split('\n')[0], '# Conversation 9', 'member lane title, never the registry');
+    assert.ok(!raw.includes('Operator Secret Area'), 'operator registry name must not surface in a member lane');
+    assert.deepEqual(registryCalls, [], 'the fake registry must NOT be called for the member key');
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(res.detail?.seeded, ['0_9.t-123']);
+  });
+
+  it('New: merged-into skip — a brainless operator lane the registry says was merged away is not seeded nor dispatched', async () => {
+    await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true }); // no BRAIN.md
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]);
+
+    const h = makeHarness({
+      readRegistryFn: () => [
+        { chatId: '0', threadId: 9, key: '0_9', name: 'X', mergedInto: '0_4', legacyString: false },
+      ],
+    });
+    const res = await runThreadBrainTurns(makeCtx(), h.deps);
+
+    assert.equal(h.calls.length, 0, 'no dispatch for a merged-away lane');
+    const skipped = res.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
+    assert.ok(skipped.some((s) => s.threadId === '9' && s.reason === 'merged-into:0_4'), JSON.stringify(skipped));
+    assert.deepEqual(res.detail?.seeded, []);
+    await assert.rejects(readFile(join(dir, 'topic-brains', '0_9', 'BRAIN.md'), 'utf8'), 'no seed for a merged lane');
+  });
+
+  it('New: seed write failure — a non-EEXIST write error skips with seed-write-failed, no dispatch, NO attempt spent; the next pass retries', async () => {
+    await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true }); // no BRAIN.md
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]);
+
+    const ctx = makeCtx();
+    // pass 1: writeSeedFn throws EACCES
+    const fail = makeHarness({
+      writeSeedFn: async () => {
+        const e = new Error('permission denied') as NodeJS.ErrnoException;
+        e.code = 'EACCES';
+        throw e;
+      },
+    });
+    const r1 = await runThreadBrainTurns(ctx, fail.deps);
+    assert.equal(fail.calls.length, 0, 'no dispatch when the seed write fails');
+    assert.equal(r1.detail?.items, 0, 'items: 0');
+    const skipped1 = r1.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
+    assert.ok(skipped1.some((s) => s.threadId === '9' && s.reason === 'seed-write-failed'), JSON.stringify(skipped1));
+    assert.deepEqual(r1.detail?.seeded, []);
+
+    // pass 2: working writeSeedFn dispatches — no attempt was spent on pass 1
+    const ok = makeHarness();
+    const r2 = await runThreadBrainTurns(ctx, ok.deps);
+    assert.equal(ok.calls.length, 1, 'the next pass dispatches — nothing was attempted on pass 1');
+    assert.equal(r2.detail?.items, 1);
+  });
+
+  it('New: EEXIST is not a failure — a writeSeedFn rejection with code EEXIST still dispatches', async () => {
+    await mkdir(join(dir, 'topic-brains', '0_9'), { recursive: true }); // no BRAIN.md
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]);
+
+    const h = makeHarness({
+      writeSeedFn: async () => {
+        const e = new Error('file already exists') as NodeJS.ErrnoException;
+        e.code = 'EEXIST';
+        throw e;
+      },
+    });
+    const res = await runThreadBrainTurns(makeCtx(), h.deps);
+
+    assert.equal(h.calls.length, 1, 'the candidate still dispatches on EEXIST');
+    const skipped = (res.detail?.skippedThreads ?? []) as Array<{ reason: string }>;
+    assert.ok(!skipped.some((s) => s.reason === 'seed-write-failed'), 'EEXIST is not seed-write-failed');
+    // nothing was seeded by us (the racing writer owns the file); dispatch still ran
+    assert.deepEqual(res.detail?.seeded, []);
+    assert.equal(res.detail?.items, 1);
+  });
+
+  it('New: stall visibility — an ok dispatch that does not advance covers warns, lists `stalled`, still spends an attempt', async () => {
+    await seedLaneBrain('0_9', stampFirstLine('2026-11-01T00:00:00.000Z'));
+    await seedLaneStore('0_9', [{ id: 't-1', updatedAt: '2026-11-07T09:00:00.000Z' }]);
+    // outcome mode:'fresh', ok:true, coversAfterMs === coversBeforeMs (no advance)
+    const h = makeHarness({}, (call) => ({ coversAfterMs: call.coversMs }));
+    const ctx = makeCtx();
+
+    const r1 = await runThreadBrainTurns(ctx, h.deps);
+    assert.equal(h.calls.length, 1, 'pass 1 dispatches');
+    assert.deepEqual(r1.detail?.stalled, ['0_9'], 'detail.stalled lists the non-advancing key');
+    const warnings1 = r1.detail?.warnings as string[];
+    assert.ok(
+      Array.isArray(warnings1) && warnings1.some((w) => /brain turn finished without advancing the covers stamp/.test(w)),
+      `expected a stall warning, got ${JSON.stringify(r1.detail)}`,
+    );
+    assert.equal(r1.detail?.items, 1, 'a stalled dispatch still counts as dispatched');
+
+    const r2 = await runThreadBrainTurns(ctx, h.deps);
+    assert.equal(h.calls.length, 2, 'a second pass is the second attempt (the attempt still counts)');
+    assert.deepEqual(r2.detail?.stalled, ['0_9']);
+
+    const r3 = await runThreadBrainTurns(ctx, h.deps);
+    assert.equal(h.calls.length, 2, 'a third pass is retry-cap');
+    const skipped3 = r3.detail?.skippedThreads as Array<{ threadId: string; reason: string }>;
+    assert.ok(skipped3.some((s) => s.reason === 'retry-cap'), JSON.stringify(skipped3));
   });
 
   it('T6 (production layout): the stamp under the H1 title is read, so a covered lane stays skipped', async () => {

@@ -317,6 +317,38 @@ describe('runBusIngest: the inbound gate', () => {
     assert.equal((await listBusMessages('claude@pa-framework')).length, 1);
   });
 
+  it('local transport: a spooled local-peer file flows through one pass; dotfile/.tmp strays are ignored, not deleted', async () => {
+    const m = await ingest();
+    await writeMachines({
+      version: 2,
+      machines: {
+        mac: { profile: 'work', self: true },
+        win: { profile: 'personal', transport: 'local', paHome: home },
+      },
+    });
+    const { registerBusAddress } = await import('../src/lib/bus-queue.js');
+    await registerBusAddress('claude@pa-framework#456', { capabilities: ['hooks'], pid: process.pid });
+    const s = spy();
+    delete s.deps.addresseeExistsFn;
+    const env = wire();
+    const id = await drop(env);
+    const dir = join(home, 'bus', 'spool', 'win');
+    // What a local-transport writer (and a stray) may leave beside the real file.
+    await writeFile(join(dir, `.${id}.tmp`), '{"partial":', 'utf8');
+    await writeFile(join(dir, 'bus-zzzzzzzzzzzz'), '{"stray":true}', 'utf8');
+    await writeFile(join(dir, 'notes.txt'), 'stray', 'utf8');
+    await m.runBusIngest(CTX(), s.deps);
+    const stored = (await listBusMessages('claude@pa-framework#456')).filter((e: any) => e.id === id);
+    assert.equal(stored.length, 1);
+    assert.equal((stored[0] as any).from, 'win/claude@pa-framework#123');
+    assert.equal((stored[0] as any).origin.machine, 'win');
+    assert.equal(existsSync(join(dir, id)), false, 'the accepted spool file is consumed');
+    assert.equal(existsSync(join(dir, `.${id}.tmp`)), true, 'a hidden temp sibling is ignored, never unlinked');
+    assert.equal(existsSync(join(dir, 'bus-zzzzzzzzzzzz')), true, 'a non-hex stray is ignored, never unlinked');
+    assert.equal(existsSync(join(dir, 'notes.txt')), true, 'a dotfile-ish stray is ignored, never unlinked');
+    assert.equal(existsSync(join(home, 'bus', 'quarantine')), false, 'strays are not refusals');
+  });
+
   it('conversation addressee: an operator conversation is accepted, a member one refused as unknown-addressee', async () => {
     const m = await ingest();
     await writeMachines();
@@ -544,6 +576,129 @@ describe('outbox', () => {
     const last = (await ledgerLines()).filter((l) => l.id === id && l.state === 'failed');
     assert.equal(last.length, 1);
     assert.equal(last[0].reason, 'receipt-expired');
+  });
+});
+
+describe('outbox flush to a local-transport peer (2026-12-07 brief 01)', () => {
+  /** The receipt mac's own flush queues for an accepted inbound message. */
+  function receiptFor(re: string, over: Record<string, unknown> = {}): Record<string, any> {
+    return {
+      kind: 'receipt', id: newId(), re, state: 'accepted', reason: null, reader: null,
+      ts: new Date().toISOString(), from: 'mac/pa:bus', sender_profile: 'work',
+      ...over,
+    };
+  }
+
+  async function seedOutbox(entry: Record<string, any>): Promise<void> {
+    await mkdir(join(home, 'bus'), { recursive: true });
+    await writeFile(join(home, 'bus', 'outbox.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8');
+  }
+
+  it('a queued receipt for a local peer drops into <peer.paHome>/bus/spool/<self>/ through the tmp rename, drains the outbox, marks health ok, and never calls ssh', async () => {
+    const m = await ingest();
+    const peerHome = mkdtempSync(join(tmpdir(), 'pa-bus-local-peer-'));
+    try {
+      await writeMachines({
+        version: 2,
+        machines: {
+          mac: { profile: 'work', self: true },
+          win: { profile: 'personal', transport: 'local', paHome: peerHome },
+        },
+      });
+      const re = newId();
+      const { appendLedger } = await import('../src/lib/bus-acks.js');
+      await appendLedger({ id: re, dir: 'out', peer: 'win', state: 'spooled', reason: null, to: 'claude@x#1', from: 'mac/claude@x#2' } as any);
+      const receipt = receiptFor(re);
+      await seedOutbox({ peer: 'win', receipt, createdAt: new Date().toISOString(), attempts: 0, nextAt: new Date().toISOString() });
+
+      const s = spy();
+      const res = await m.runBusIngest(CTX(), s.deps);
+
+      assert.equal(s.ssh.length, 0, 'a local peer never invokes ssh');
+      assert.equal(res.detail.sent, 1);
+      assert.deepEqual(await outboxLines(), [], 'the outbox entry drained');
+      const dir = join(peerHome, 'bus', 'spool', 'mac');
+      assert.deepEqual((await readdir(dir)).sort(), [receipt.id], 'exactly the real receipt file — no tmp sibling left');
+      const landed = JSON.parse(await readFile(join(dir, receipt.id), 'utf8'));
+      assert.equal(landed.kind, 'receipt');
+      assert.equal(landed.re, re);
+      assert.equal(landed.state, 'accepted');
+      assert.equal(landed.from, 'mac/pa:bus');
+      assert.equal(landed.sender_profile, 'work');
+      const health: any = await m.readLinkHealth();
+      assert.equal(health.win.consecutiveFailures, 0);
+      assert.equal(health.win.lastError, null);
+      assert.equal(typeof health.win.lastOkAt, 'string');
+    } finally {
+      rmSync(peerHome, { recursive: true, force: true });
+    }
+  });
+
+  it('an unwritable peer paHome keeps the entry with backoff and fails link health, like the ssh path', async () => {
+    const m = await ingest();
+    const aux = mkdtempSync(join(tmpdir(), 'pa-bus-local-bad-'));
+    try {
+      // A FILE where the peer home would be: no spool can be created under it.
+      const fileHome = join(aux, 'not-a-home');
+      await writeFile(fileHome, 'x', 'utf8');
+      await writeMachines({
+        version: 2,
+        machines: {
+          mac: { profile: 'work', self: true },
+          win: { profile: 'personal', transport: 'local', paHome: fileHome },
+        },
+      });
+      const receipt = receiptFor(newId());
+      await seedOutbox({ peer: 'win', receipt, createdAt: new Date().toISOString(), attempts: 0, nextAt: new Date().toISOString() });
+
+      const s = spy();
+      const t0 = Date.now();
+      await m.runBusIngest({ now: t0, everyMs: 30_000 }, s.deps);
+
+      assert.equal(s.ssh.length, 0);
+      const box = await outboxLines();
+      assert.equal(box.length, 1, 'the entry is kept for the next pass');
+      assert.equal(box[0].attempts, 1);
+      assert.ok(Date.parse(box[0].nextAt) > t0, 'the entry backs off');
+      const health: any = await m.readLinkHealth();
+      assert.equal(health.win.consecutiveFailures, 1);
+      assert.equal(health.win.lastError, 'transport-failed');
+    } finally {
+      rmSync(aux, { recursive: true, force: true });
+    }
+  });
+
+  it('the receiving side: a receipt a local peer wrote into our spool folds into the out ledger and stamps lastReceiptAt', async () => {
+    const m = await ingest();
+    const peerHome = mkdtempSync(join(tmpdir(), 'pa-bus-local-peer-'));
+    try {
+      // `win` here is a LOCAL peer (no route): its flush writes into our spool
+      // exactly like an ssh peer's receiver would.
+      await writeMachines({
+        version: 2,
+        machines: {
+          mac: { profile: 'work', self: true },
+          win: { profile: 'personal', transport: 'local', paHome: peerHome },
+        },
+      });
+      const re = newId();
+      const { appendLedger } = await import('../src/lib/bus-acks.js');
+      await appendLedger({ id: re, dir: 'out', peer: 'win', state: 'spooled', reason: null, to: 'claude@x#1', from: 'mac/claude@x#2' } as any);
+      // The receipt names ITS origin machine (win), and win's machine-list
+      // profile here — the same claims win's flush writes.
+      await drop(receiptFor(re, { from: 'win/pa:bus', sender_profile: 'personal' }));
+
+      const s = spy();
+      await m.runBusIngest(CTX(), s.deps);
+      assert.equal(s.ssh.length, 0);
+      const last = (await ledgerLines()).filter((l) => l.id === re && l.dir === 'out').at(-1);
+      assert.equal(last.state, 'accepted', JSON.stringify(await ledgerLines()));
+      assert.deepEqual(await readdir(join(home, 'bus', 'spool', 'win')), [], 'the receipt file is consumed');
+      const health: any = await m.readLinkHealth();
+      assert.equal(typeof health.win.lastReceiptAt, 'string');
+    } finally {
+      rmSync(peerHome, { recursive: true, force: true });
+    }
   });
 });
 

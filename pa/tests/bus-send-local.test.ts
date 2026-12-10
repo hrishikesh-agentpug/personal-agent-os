@@ -11,26 +11,32 @@ import { join } from 'path';
 import { createTempPaHome, cleanup } from './helpers.js';
 import {
   appendBusMessage,
+  listBusMessages,
+  markBusRead,
   registerBusAddress,
   touchBusCursor,
   busQueuePath,
   _resetBusQueueForTest,
 } from '../src/lib/bus-queue.js';
+import { runBusIngest } from '../src/lib/bus-ingest.js';
 
 const PA_JS = join(__dirname, '..', 'bin', 'pa.js');
 const WARNING = (to: string) =>
   `pa bus send: warning: nobody is reading ${to} right now; the message waits there and expires unread after 24 hours.`;
 
 let home: string;
+let peerHome: string;
 let aux: string;
 
 beforeEach(async () => {
   home = await createTempPaHome();
+  peerHome = mkdtempSync(join(tmpdir(), 'pa-send-local-peer-'));
   aux = mkdtempSync(join(tmpdir(), 'pa-send-local-aux-'));
   _resetBusQueueForTest();
 });
 afterEach(async () => {
   _resetBusQueueForTest();
+  rmSync(peerHome, { recursive: true, force: true });
   rmSync(aux, { recursive: true, force: true });
   await cleanup(home);
 });
@@ -48,6 +54,12 @@ function installProfile(profile: 'work' | 'personal'): void {
   mkdirSync(repo, { recursive: true });
   writeFileSync(join(repo, 'pa-profile.json'), JSON.stringify({ profile }), 'utf8');
   writeFileSync(join(home, 'config.yaml'), `profile:\n  name: test\n  data_repo: ${repo}\n`, 'utf8');
+}
+
+/** THIS install's machine list (version 2). */
+function writeMachines(machines: Record<string, unknown>): void {
+  mkdirSync(join(home, 'bus'), { recursive: true });
+  writeFileSync(join(home, 'bus', 'machines.json'), JSON.stringify({ version: 2, machines }), 'utf8');
 }
 
 function queued(address: string): any[] {
@@ -188,5 +200,96 @@ describe('MCP bus_send (P8)', () => {
     const src = readFileSync(join(__dirname, '..', '..', 'mcp', 'tools.ts'), 'utf8');
     assert.match(src, /spawnPa\(cliArgs, 180_000\)/, 'bus_send must pass the 180 s timeout');
     assert.match(src, /timeout: timeoutMs/);
+  });
+});
+
+// Brief 01 (2026-12-07): receipts cross to a local-transport profile peer too.
+// The send stays the wave-1 CLI branch; the ingest/flush passes run IN-PROCESS
+// with PA_HOME flipped between the two mkdtemp installs (paHome() reads the env
+// per call), so the whole loop below is the real code on both sides.
+describe('receipts cross to a local-transport profile peer (brief 01)', () => {
+  const jsonl = (root: string, name: string): any[] => {
+    const p = join(root, 'bus', name);
+    if (!existsSync(p)) return [];
+    return readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  };
+  const outboxOf = (root: string): any[] => jsonl(root, 'outbox.jsonl');
+  const ledgerOf = (root: string): any[] => jsonl(root, 'ledger.jsonl');
+  const ctx = (): { now: number; everyMs: number } => ({ now: Date.now(), everyMs: 30_000 });
+  const deps = () => ({
+    addresseeExistsFn: async () => true,
+    notifyFn: async () => ({ sent: true, suppressed: false }),
+  });
+
+  it('send → peer ingest → peer flush drains its outbox into <home>/bus/spool/<peerSelf>/ → home folds accepted, then consumed', async () => {
+    installProfile('work');
+    // Home install: self `me` (work); peer `friend` (personal, local, at peerHome).
+    writeMachines({
+      me: { profile: 'work', self: true },
+      friend: { profile: 'personal', transport: 'local', paHome: peerHome },
+    });
+    // Peer install: self `friend`; peer `me` (work, local, back at home).
+    mkdirSync(join(peerHome, 'bus'), { recursive: true });
+    writeFileSync(join(peerHome, 'bus', 'machines.json'), JSON.stringify({
+      version: 2,
+      machines: {
+        friend: { profile: 'personal', self: true },
+        me: { profile: 'work', transport: 'local', paHome: home },
+      },
+    }), 'utf8');
+
+    // 1. The wave-1 send: the envelope lands in the peer's spool under our name.
+    const sent = pa(['bus', 'send', 'friend/claude@r#1', '--from', 'me@r#2', '--body', 'receipts please']);
+    assert.equal(sent.status, 0, sent.stderr);
+    const id = sent.stdout.trim().split(' ')[0];
+    assert.match(id, /^bus-[0-9a-f]{12}$/, sent.stdout);
+    assert.ok(existsSync(join(peerHome, 'bus', 'spool', 'me', id)), sent.stdout);
+    assert.equal(ledgerOf(home).filter((l) => l.id === id).at(-1).state, 'spooled');
+
+    const realHome = home;
+    const m = runBusIngest;
+    try {
+      // 2. ONE peer ingest pass: the gate accepts the message and queues the
+      //    accepted receipt, and the same pass's flush drops that receipt into
+      //    THIS install's spool — outbox drained, link health ok for the peer.
+      process.env.PA_HOME = peerHome;
+      await m(ctx(), deps());
+      const peerQueue = await listBusMessages('claude@r#1');
+      assert.equal(peerQueue.length, 1);
+      assert.equal((peerQueue[0] as any).origin.machine, 'me');
+      assert.deepEqual(outboxOf(peerHome), [], 'the accepted receipt flushed in the same pass');
+      const health = JSON.parse(readFileSync(join(peerHome, 'bus', 'link-health.json'), 'utf8'));
+      assert.equal(health.me.consecutiveFailures, 0);
+      assert.equal(health.me.lastError, null);
+      assert.equal(typeof health.me.lastOkAt, 'string');
+      const backDir = join(home, 'bus', 'spool', 'friend');
+      const back = readdirSync(backDir).filter((n) => /^bus-[0-9a-f]{12}$/.test(n));
+      assert.equal(back.length, 1, JSON.stringify(readdirSync(backDir)));
+      const backReceipt = JSON.parse(readFileSync(join(backDir, back[0]), 'utf8'));
+      assert.equal(backReceipt.kind, 'receipt');
+      assert.equal(backReceipt.state, 'accepted');
+      assert.equal(backReceipt.re, id);
+      assert.equal(backReceipt.from, 'friend/pa:bus');
+      assert.equal(backReceipt.sender_profile, 'personal');
+
+      // 3. This install's ingest folds the receipt: out spooled → accepted.
+      process.env.PA_HOME = realHome;
+      await m(ctx(), deps());
+      assert.equal(ledgerOf(home).filter((l) => l.id === id && l.dir === 'out').at(-1).state, 'accepted');
+
+      // 4. When the peer's addressee reads the message, the consumed receipt
+      //    crosses the same way (queued and flushed in one pass).
+      process.env.PA_HOME = peerHome;
+      await markBusRead('claude@r#1', id, 'claude@r#1');
+      await m(ctx(), deps());
+      assert.deepEqual(outboxOf(peerHome), [], 'the consumed receipt flushed too');
+      process.env.PA_HOME = realHome;
+      await m(ctx(), deps());
+      const last = ledgerOf(home).filter((l) => l.id === id && l.dir === 'out').at(-1);
+      assert.equal(last.state, 'consumed');
+      assert.equal(last.reader, 'claude@r#1');
+    } finally {
+      process.env.PA_HOME = realHome;
+    }
   });
 });

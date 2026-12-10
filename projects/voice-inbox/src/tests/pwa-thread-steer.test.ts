@@ -67,6 +67,7 @@ import {
   type PwaThreadSteerPa,
 } from '../pwa-thread-steer.js';
 import type { PwaRouteEntry } from '../pwa-thread-steer.js';
+import { buildAnswerPointerText } from '../bridge-writer.js';
 import { _waitForPwaFiresForTest, type PwaThreadDeps } from '../pwa-thread-adapter.js';
 import type { LaneDispatch, LaneExecutorDeps, LaneExecutorPa } from '../lane-executor.js';
 
@@ -255,6 +256,18 @@ function makeHangDriver() {
   return { jobs, armHang, releaseAll, runTurnFn };
 }
 
+/** Teardown drain. A fire-and-forget steer refire (firePwaRecords) registers its execution with the engine only AFTER
+ *  its async pre-execution steps, so draining executions first misses a fire still in that window: its execution
+ *  then starts after teardown, lands on the NEXT test's store (same lane key, same record ids) and settles that
+ *  test's seeded t-1 as done (SR13 'queued-into-lane', SR15 stale united task ids). Fires first, then the executions
+ *  they registered, repeated until both are idle. */
+async function drainFiresAndExecutionsForTest(): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    await _waitForPwaFiresForTest();
+    await engine._waitForThreadExecutionsForTest();
+  }
+}
+
 async function waitFor(cond: () => boolean, what: string): Promise<void> {
   const deadline = Date.now() + 5000;
   while (!cond()) {
@@ -332,16 +345,11 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
   });
 
   afterEach(async () => {
-    await engine._waitForThreadExecutionsForTest();
     // The steer refire sites call firePwaRecords fire-and-forget; its
-    // pre-execution async can outlive this test — await it BEFORE the dir
+    // pre-execution async can outlive this test — drain it BEFORE the dir
     // removal, or a late-fired execution lands on the next test's store
     // (same lane key, same record ids) and completes its t-1 as 'done'.
-    await _waitForPwaFiresForTest();
-    // A fire that resolved above registered its execution only now (inside
-    // fireLaneThread) — drain again, or that run completes t-1 in the next
-    // test's store (SR13 saw its seeded running t-1 gone → queued-into-topic).
-    await engine._waitForThreadExecutionsForTest();
+    await drainFiresAndExecutionsForTest();
     // The WP-5 seams are process-global — leaving them armed would leak the
     // injected ledger/session home into the next file in the same process.
     continuation._setLaneLedgerReaderForTest(undefined);
@@ -1086,6 +1094,46 @@ describe('pwa thread steer + cancel on the unified lane engine (phase D WP-D13)'
     assert.deepEqual(after?.pendingInput, [], `pendingInput: ${JSON.stringify(after?.pendingInput)}`);
   });
 
+  const ANSWER_TEXT = buildAnswerPointerText({ requestId: 'ir-0123456789ab', answerPointer: '/tmp/fake-answers/ir-0123456789ab.json' });
+
+  it('LL6: answer steer — the running record already holds the asking task: the answer is queued, not dropped', async () => {
+    const { pa, deps, r2 } = await seedLaggingLedger({ runningConv: true, runningIds: [VI_B, VI_X] });
+    const before = (await store.listThreads('0_5')).length;
+
+    const result = await steerIntoPwaThreads(steerEntry({ steer_mode: 'answer', text: ANSWER_TEXT }), { pa, thread: deps });
+    await engine._waitForThreadExecutionsForTest();
+
+    assert.equal(result.settled, true, `settled: ${JSON.stringify(result)}`);
+    assert.equal(result.outcome, 'queued-into-lane', `outcome: ${JSON.stringify(result)}`);
+    assert.equal((await store.listThreads('0_5')).length, before, 'no record was minted');
+    const after = await store.getThread('0_5', r2.id);
+    assert.deepEqual(after?.pendingInput, [ANSWER_TEXT], `pendingInput: ${JSON.stringify(after?.pendingInput)}`);
+  });
+
+  it('LL7: the same answer steer delivered twice — queued exactly once', async () => {
+    const { pa, deps, r2 } = await seedLaggingLedger({ runningConv: true, runningIds: [VI_B, VI_X] });
+
+    const first = await steerIntoPwaThreads(steerEntry({ steer_mode: 'answer', text: ANSWER_TEXT }), { pa, thread: deps });
+    const second = await steerIntoPwaThreads(steerEntry({ steer_mode: 'answer', text: ANSWER_TEXT }), { pa, thread: deps });
+    await engine._waitForThreadExecutionsForTest();
+
+    assert.equal(first.outcome, 'queued-into-lane');
+    assert.equal(second.outcome, 'queued-into-lane');
+    const after = await store.getThread('0_5', r2.id);
+    assert.deepEqual(after?.pendingInput, [ANSWER_TEXT], `pendingInput: ${JSON.stringify(after?.pendingInput)}`);
+  });
+
+  it('LL8: a queue steer with the LL6 setup still queues nothing (LL4 parity, the answer contrast)', async () => {
+    const { pa, deps, r2 } = await seedLaggingLedger({ runningConv: true, runningIds: [VI_B, VI_X] });
+
+    const result = await steerIntoPwaThreads(steerEntry({ steer_mode: 'queue', text: ANSWER_TEXT }), { pa, thread: deps });
+    await engine._waitForThreadExecutionsForTest();
+
+    assert.equal(result.outcome, 'queued-into-lane', `outcome: ${JSON.stringify(result)}`);
+    const after = await store.getThread('0_5', r2.id);
+    assert.deepEqual(after?.pendingInput, [], `pendingInput: ${JSON.stringify(after?.pendingInput)}`);
+  });
+
   it('LL5: no running record anywhere in the conversation (ledger names a done record) — the wake/create path is unchanged', async () => {
     const fx = makeFixture();
     const driver = makeHangDriver();
@@ -1602,9 +1650,7 @@ describe('pwa thread steer D3 hard-interrupt + release arms (dead-air wave WP-03
     // Fires first: a fire's pre-execution async registers its execution late,
     // so draining executions first lets that execution outlive this test and
     // land on the next one's store (same lane key, same record ids).
-    await _waitForPwaFiresForTest();
-    await engine._waitForThreadExecutionsForTest();
-    await _waitForPwaFiresForTest();
+    await drainFiresAndExecutionsForTest();
     continuation._setLaneLedgerReaderForTest(undefined);
     sessionResume._setSessionHomeDirForTest(undefined);
     store._resetThreadStoreConfigForTest();

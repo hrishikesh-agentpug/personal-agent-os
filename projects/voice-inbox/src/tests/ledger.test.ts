@@ -18,8 +18,11 @@ import {
   TASK_TRANSITIONS,
   answerInputRequest,
   appendEvent,
+  clearRecapRefresh,
   createInputRequest,
   createTask,
+  deferRecapRefresh,
+  forkRefOf,
   getActiveConversationShare,
   getConversationMeta,
   getTask,
@@ -30,6 +33,7 @@ import {
   LEDGER_SCHEMA_VERSION,
   listEvents,
   listInputRequests,
+  listPendingRecapRefreshes,
   listTasks,
   makeRefId,
   manualSelectsForTasks,
@@ -37,8 +41,10 @@ import {
   mintRequestId,
   mintTaskId,
   openLedger,
+  renameConversation,
   resolveConversationShareToken,
   revokeConversationShare,
+  seedForkConversation,
   setConversationMeta,
   setConversationPinned,
   setConversationViewed,
@@ -46,6 +52,7 @@ import {
   tenantIdForTelegramUser,
   transitionTask,
   upsertTenant,
+  writeRefreshedRecap,
   type TaskState,
 } from '../ledger.js';
 import { TASK_EVENT_KINDS } from '../contracts.js';
@@ -897,7 +904,7 @@ CREATE TABLE IF NOT EXISTS events (
       ).map((c) => c.name);
       assert.deepEqual(columns, [
         'conversation_id', 'tenant_id', 'title', 'recap', 'next_action', 'updated_at', 'viewed_at',
-        'title_updated_at', 'recap_updated_at', 'manual_select', 'pinned_at',
+        'title_updated_at', 'recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at',
       ]);
       const task = getTask(db, 't-444', 'vi-000000000004');
       assert.ok(task);
@@ -2644,7 +2651,7 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
       const taskColumns = (db.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
-      assert.equal(metaColumns[metaColumns.length - 1], 'pinned_at');
+      assert.equal(metaColumns[metaColumns.length - 1], 'recap_refresh_at');
       assert.equal(getTask(db, 't-eee', 'vi-000000000014')?.retried_by, null);
       db.close();
       const reopened = openLedger(dbPath);
@@ -3521,6 +3528,8 @@ describe('schema v24 — manual_select', () => {
       v23.exec('ALTER TABLE tasks DROP COLUMN router_model_source');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN manual_select');
       v23.exec('ALTER TABLE conversation_meta DROP COLUMN pinned_at');
+      v23.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
+      v23.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
       v23.pragma('user_version = 23');
       const taskCols = (v23.pragma('table_info(tasks)') as Array<{ name: string }>).map((c) => c.name);
       const metaCols = (v23.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map(
@@ -3532,6 +3541,8 @@ describe('schema v24 — manual_select', () => {
       assert.equal(taskCols.includes('manual_select'), false);
       assert.equal(metaCols.includes('manual_select'), false);
       assert.equal(metaCols.includes('pinned_at'), false);
+      assert.equal(metaCols.includes('forked_from'), false);
+      assert.equal(metaCols.includes('recap_refresh_at'), false);
       v23.prepare(
         `INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at)
          VALUES ('t-v24', 2424, -1002424, 'Tenant V24', '2026-11-01T00:00:00.000Z')`
@@ -3559,8 +3570,8 @@ describe('schema v24 — manual_select', () => {
         ['router_resume', 'router_operator_select', 'manual_select', 'last_heartbeat_at', 'router_model_source']
       );
       assert.deepEqual(
-        metaColumns.slice(-3),
-        ['recap_updated_at', 'manual_select', 'pinned_at']
+        metaColumns.slice(-5),
+        ['recap_updated_at', 'manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']
       );
       // Pre-v24 rows read NULL — no backfill.
       const raw = db
@@ -3585,7 +3596,7 @@ describe('schema v24 — manual_select', () => {
       assert.equal(reopenedTasks.length, taskColumnCount);
       assert.equal(reopenedMeta.length, metaColumnCount);
       assert.equal(reopenedTasks[reopenedTasks.length - 1], 'router_model_source');
-      assert.equal(reopenedMeta[reopenedMeta.length - 1], 'pinned_at');
+      assert.equal(reopenedMeta[reopenedMeta.length - 1], 'recap_refresh_at');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -3600,7 +3611,7 @@ describe('schema v24 — manual_select', () => {
         f.db.pragma('table_info(conversation_meta)') as Array<{ name: string }>
       ).map((c) => c.name);
       assert.equal(taskColumns[taskColumns.length - 1], 'router_model_source');
-      assert.equal(metaColumns[metaColumns.length - 1], 'pinned_at');
+      assert.equal(metaColumns[metaColumns.length - 1], 'recap_refresh_at');
       // The declared schema agrees with both migrated tables: a fresh file is
       // born from LEDGER_SCHEMA_SQL, so a drift between the two is a real bug.
       const tasksBody = LEDGER_SCHEMA_SQL.slice(
@@ -3615,7 +3626,7 @@ describe('schema v24 — manual_select', () => {
         LEDGER_SCHEMA_SQL.indexOf('CREATE INDEX IF NOT EXISTS conversation_meta_tenant')
       );
       const declaredMeta = Array.from(metaBody.matchAll(/^ {2}(\w+)\s+(?:TEXT|INTEGER)\b/gm)).map((m) => m[1]);
-      assert.equal(declaredMeta[declaredMeta.length - 1], 'pinned_at');
+      assert.equal(declaredMeta[declaredMeta.length - 1], 'recap_refresh_at');
       assert.deepEqual(declaredMeta, metaColumns);
     } finally {
       f.cleanup();
@@ -3828,10 +3839,14 @@ describe('schema v29 — pinned_at', () => {
       v28.pragma('busy_timeout = 3000');
       v28.exec(LEDGER_SCHEMA_SQL);
       v28.exec('ALTER TABLE conversation_meta DROP COLUMN pinned_at');
+      v28.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
+      v28.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
       v28.pragma('user_version = 28');
       const metaCols = (v28.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       // KNOWN-BAD CONTROL: the column must NOT exist on the rewound file.
       assert.equal(metaCols.includes('pinned_at'), false);
+      assert.equal(metaCols.includes('forked_from'), false);
+      assert.equal(metaCols.includes('recap_refresh_at'), false);
       v28.prepare(
         `INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at)
          VALUES ('t-v29', 2929, -1002929, 'Tenant V29', '2026-11-01T00:00:00.000Z')`
@@ -3852,7 +3867,7 @@ describe('schema v29 — pinned_at', () => {
       assert.ok(LEDGER_SCHEMA_VERSION >= 29);
       assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
-      assert.deepEqual(metaColumns.slice(-2), ['manual_select', 'pinned_at']);
+      assert.deepEqual(metaColumns.slice(-4), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']);
       const meta = getConversationMeta(db, 't-v29', 'vi-000000000029');
       assert.equal(meta?.pinned_at, null);
       assert.equal(meta?.title, 'Old title');
@@ -3865,7 +3880,7 @@ describe('schema v29 — pinned_at', () => {
       assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
       const cols = (reopened.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
       assert.equal(cols.length, metaColumnCount);
-      assert.equal(cols[cols.length - 1], 'pinned_at');
+      assert.equal(cols[cols.length - 1], 'recap_refresh_at');
     } finally {
       reopened.close();
       rmSync(dir, { recursive: true, force: true });
@@ -4035,6 +4050,209 @@ describe('v30 → v31 migration (tasks.router_model_source)', () => {
         }),
         'invalid-input'
       );
+    } finally {
+      f.cleanup();
+    }
+  });
+});
+
+describe('schema v30 — fork lineage + summary refresh', () => {
+  it('V30-1: a v29 file (the two v30 columns dropped) gains BOTH columns on open, reads NULL on old rows, reopen is idempotent, tail order asserted', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'voice-inbox-ledger-v30-'));
+    const dbPath = join(dir, 'ledger.sqlite');
+    let metaColumnCount = 0;
+    {
+      // Rewind a fresh ledger to the v29 shape: the full current schema MINUS
+      // the two v30 columns, at user_version 29.
+      const v29 = new Database(dbPath);
+      v29.pragma('busy_timeout = 3000');
+      v29.exec(LEDGER_SCHEMA_SQL);
+      v29.exec('ALTER TABLE conversation_meta DROP COLUMN forked_from');
+      v29.exec('ALTER TABLE conversation_meta DROP COLUMN recap_refresh_at');
+      v29.pragma('user_version = 29');
+      const metaCols = (v29.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
+      // KNOWN-BAD CONTROL: the columns must NOT exist on the rewound file, so
+      // the post-open positive assertions are not vacuous.
+      assert.equal(metaCols.includes('forked_from'), false);
+      assert.equal(metaCols.includes('recap_refresh_at'), false);
+      v29.prepare(
+        `INSERT INTO tenants (tenant_id, telegram_user_id, telegram_chat_id, display_name, created_at)
+         VALUES ('t-v30', 3030, -1003030, 'Tenant V30', '2026-11-01T00:00:00.000Z')`
+      ).run();
+      v29.prepare(
+        `INSERT INTO conversation_meta (conversation_id, tenant_id, title, updated_at)
+         VALUES ('vi-000000000030', 't-v30', 'Pre-fork title', '2026-11-01T00:00:00.000Z')`
+      ).run();
+      v29.close();
+    }
+    const db = openLedger(dbPath);
+    try {
+      assert.equal(db.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+      const metaColumns = (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
+      assert.deepEqual(metaColumns.slice(-4), ['manual_select', 'pinned_at', 'forked_from', 'recap_refresh_at']);
+      // Pre-v30 rows read NULL — no backfill.
+      const meta = getConversationMeta(db, 't-v30', 'vi-000000000030');
+      assert.equal(meta?.forked_from, null);
+      assert.equal(meta?.recap_refresh_at, null);
+      assert.equal(meta?.title, 'Pre-fork title');
+      metaColumnCount = metaColumns.length;
+    } finally {
+      db.close();
+    }
+    // Reopen is idempotent: the probe must not re-ALTER an existing column.
+    const reopened = openLedger(dbPath);
+    try {
+      assert.equal(reopened.pragma('user_version', { simple: true }), LEDGER_SCHEMA_VERSION);
+      const cols = (reopened.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name);
+      assert.equal(cols.length, metaColumnCount);
+      assert.equal(cols[cols.length - 1], 'recap_refresh_at');
+    } finally {
+      reopened.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('V30-2: seedForkConversation copies lineage + title + the parent recap; the stamps follow the operator-named rule; seeding never moves updated_at', () => {
+    const f = makeLedger();
+    try {
+      const t0 = '2026-12-07T08:00:00.000Z';
+      const t1 = '2026-12-07T09:00:00.000Z';
+      const parent = createTask(f.db, T_A, { source: 'text', requestText: 'the original ask' });
+      setConversationMeta(f.db, T_A, parent.task_id, { title: 'ACS pack', recap: 'Letters done.' }, t0);
+      // (a) the operator KEPT the parent's title verbatim: no title stamp, no refresh marker.
+      const kept = seedForkConversation(f.db, T_A, 'vi-a00000000001', { from: parent.task_id, title: 'ACS pack' }, t1);
+      assert.deepEqual(kept, { title: 'ACS pack', summaryRefresh: false });
+      const keptMeta = getConversationMeta(f.db, T_A, 'vi-a00000000001');
+      assert.equal(keptMeta?.title, 'ACS pack');
+      assert.equal(keptMeta?.title_updated_at, null);
+      assert.equal(keptMeta?.recap, 'Letters done.');
+      assert.equal(keptMeta?.recap_updated_at, null);
+      assert.equal(keptMeta?.forked_from, parent.task_id);
+      assert.equal(keptMeta?.recap_refresh_at, null);
+      // (b) the operator typed a DIFFERENT title: stamp now + refresh marker.
+      const named = seedForkConversation(f.db, T_A, 'vi-a00000000002', { from: parent.task_id, title: 'EPFO leg' }, t1);
+      assert.deepEqual(named, { title: 'EPFO leg', summaryRefresh: true });
+      const namedMeta = getConversationMeta(f.db, T_A, 'vi-a00000000002');
+      assert.equal(namedMeta?.title, 'EPFO leg');
+      assert.equal(namedMeta?.title_updated_at, t1);
+      assert.equal(namedMeta?.forked_from, parent.task_id);
+      assert.equal(namedMeta?.recap_refresh_at, t1);
+      // (c) a fork whose parent has NO meta row still seeds — recap NULL, no throw.
+      const lone = seedForkConversation(f.db, T_A, 'vi-a00000000003', { from: 'vi-0000000000ff', title: 'Lone fork' }, t1);
+      assert.deepEqual(lone, { title: 'Lone fork', summaryRefresh: true });
+      const loneMeta = getConversationMeta(f.db, T_A, 'vi-a00000000003');
+      assert.equal(loneMeta?.recap, null);
+      assert.equal(loneMeta?.forked_from, 'vi-0000000000ff');
+      // (d) seeding never moves an EXISTING row's updated_at.
+      setConversationMeta(f.db, T_A, 'vi-a00000000004', { title: 'Prior title' }, t0);
+      seedForkConversation(f.db, T_A, 'vi-a00000000004', { from: parent.task_id, title: 'ACS pack' }, t1);
+      const priorMeta = getConversationMeta(f.db, T_A, 'vi-a00000000004');
+      assert.equal(priorMeta?.updated_at, t0);
+      assert.equal(priorMeta?.forked_from, parent.task_id);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('V30-3: renameConversation writes unconditionally, queues the refresh only with a finished turn, skips an unchanged title, never moves updated_at', () => {
+    const f = makeLedger();
+    try {
+      const t0 = '2026-12-07T08:00:00.000Z';
+      const t1 = '2026-12-07T09:00:00.000Z';
+      const t2 = '2026-12-07T10:00:00.000Z';
+      // (a) a conversation WITH a done task: rename queues the recap refresh.
+      const doneTask = driveTo(f, T_A, 'done');
+      const renamed = renameConversation(f.db, T_A, doneTask, 'Renamed thread', t1);
+      assert.deepEqual(renamed, { changed: true, title: 'Renamed thread', summaryRefresh: 'queued' });
+      const meta = getConversationMeta(f.db, T_A, doneTask);
+      assert.equal(meta?.title, 'Renamed thread');
+      assert.equal(meta?.title_updated_at, t1);
+      assert.equal(meta?.recap_refresh_at, t1);
+      // (b) the SAME title again: nothing written, no queued refresh.
+      const same = renameConversation(f.db, T_A, doneTask, 'Renamed thread', t2);
+      assert.deepEqual(same, { changed: false, title: 'Renamed thread', summaryRefresh: 'not-needed' });
+      assert.equal(getConversationMeta(f.db, T_A, doneTask)?.title_updated_at, t1);
+      // (c) NO done task: nothing to re-summarize — not-needed, marker NULL.
+      const openTask = driveTo(f, T_A, 'received');
+      const fresh = renameConversation(f.db, T_A, openTask, 'Nothing finished yet', t1);
+      assert.deepEqual(fresh, { changed: true, title: 'Nothing finished yet', summaryRefresh: 'not-needed' });
+      assert.equal(getConversationMeta(f.db, T_A, openTask)?.recap_refresh_at, null);
+      // (d) an EXISTING meta row's updated_at is byte-identical before/after.
+      setConversationMeta(f.db, T_A, openTask, { recap: 'Earlier recap.' }, t0);
+      const before = getConversationMeta(f.db, T_A, openTask)?.updated_at;
+      renameConversation(f.db, T_A, openTask, 'Renamed again', t2);
+      const after = getConversationMeta(f.db, T_A, openTask)?.updated_at;
+      assert.equal(after, before);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('V30-4: the recap-refresh queue — a future marker waits, defer moves it, writeRefreshedRecap writes + clears and never touches updated_at or next_action', () => {
+    const f = makeLedger();
+    try {
+      const t0 = '2026-12-07T08:00:00.000Z';
+      const t1 = '2026-12-07T09:00:00.000Z';
+      const t2 = '2026-12-07T10:00:00.000Z';
+      const t3 = '2026-12-07T11:00:00.000Z';
+      const task = createTask(f.db, T_A, { source: 'text', requestText: 'the original ask' }).task_id;
+      setConversationMeta(f.db, T_A, task, { next_action: 'Check the mailbox' }, t0);
+      const updatedAt = getConversationMeta(f.db, T_A, task)?.updated_at;
+      // A marker in the future is NOT listed at now, IS listed after its time.
+      deferRecapRefresh(f.db, T_A, task, t3);
+      assert.deepEqual(listPendingRecapRefreshes(f.db, t1, 10).filter((r) => r.conversation_id === task), []);
+      assert.deepEqual(listPendingRecapRefreshes(f.db, t3, 10).filter((r) => r.conversation_id === task), [
+        { tenant_id: T_A, conversation_id: task },
+      ]);
+      // deferRecapRefresh moves the SAME marker forward (earlier here — the retry shape).
+      deferRecapRefresh(f.db, T_A, task, t2);
+      assert.deepEqual(listPendingRecapRefreshes(f.db, t2, 10).filter((r) => r.conversation_id === task), [
+        { tenant_id: T_A, conversation_id: task },
+      ]);
+      assert.deepEqual(listPendingRecapRefreshes(f.db, t1, 10).filter((r) => r.conversation_id === task), []);
+      // The job's write: recap + stamp in, marker cleared, needs-you freshness untouched.
+      writeRefreshedRecap(f.db, T_A, task, 'Fresh recap for the new name.', t2);
+      const meta = getConversationMeta(f.db, T_A, task);
+      assert.equal(meta?.recap, 'Fresh recap for the new name.');
+      assert.equal(meta?.recap_updated_at, t2);
+      assert.equal(meta?.recap_refresh_at, null);
+      assert.equal(meta?.updated_at, updatedAt);
+      assert.equal(meta?.next_action, 'Check the mailbox');
+      assert.deepEqual(listPendingRecapRefreshes(f.db, t3, 10).filter((r) => r.conversation_id === task), []);
+      // clearRecapRefresh is idempotent on an already-cleared marker.
+      clearRecapRefresh(f.db, T_A, task);
+      assert.equal(getConversationMeta(f.db, T_A, task)?.recap_refresh_at, null);
+      // An empty recap and an over-long recap both throw LedgerError.
+      throwsLedger(() => writeRefreshedRecap(f.db, T_A, task, '', t2), 'invalid-input');
+      throwsLedger(() => writeRefreshedRecap(f.db, T_A, task, 'x'.repeat(401), t2), 'invalid-input');
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('V30-5: forkRefOf — undefined for a non-fork, defined with title null for a parentless fork, defined with the parent\'s CURRENT title otherwise', () => {
+    const f = makeLedger();
+    try {
+      const t0 = '2026-12-07T08:00:00.000Z';
+      const t1 = '2026-12-07T09:00:00.000Z';
+      // A self-rooted conversation is not a fork.
+      const root = createTask(f.db, T_A, { source: 'text', requestText: 'the original ask' });
+      assert.equal(forkRefOf(f.db, T_A, root.task_id), undefined);
+      // A fork whose parent has NO meta row: defined, title null.
+      seedForkConversation(f.db, T_A, 'vi-b00000000001', { from: 'vi-0000000000ff', title: 'Orphan fork' }, t1);
+      assert.deepEqual(forkRefOf(f.db, T_A, 'vi-b00000000001'), { conversationId: 'vi-0000000000ff', title: null });
+      // A fork of a real parent reads the parent's CURRENT title.
+      const parent = createTask(f.db, T_A, { source: 'text', requestText: 'the parent ask' });
+      setConversationMeta(f.db, T_A, parent.task_id, { title: 'ACS pack' }, t0);
+      seedForkConversation(f.db, T_A, 'vi-b00000000002', { from: parent.task_id, title: 'ACS pack' }, t1);
+      assert.deepEqual(forkRefOf(f.db, T_A, 'vi-b00000000002'), { conversationId: parent.task_id, title: 'ACS pack' });
+      renameConversation(f.db, T_A, parent.task_id, 'ACS pack renamed', t1);
+      assert.deepEqual(forkRefOf(f.db, T_A, 'vi-b00000000002'), {
+        conversationId: parent.task_id,
+        title: 'ACS pack renamed',
+      });
+      // Another tenant's fork never resolves.
+      assert.equal(forkRefOf(f.db, T_B, 'vi-b00000000002'), undefined);
     } finally {
       f.cleanup();
     }

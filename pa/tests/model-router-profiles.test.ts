@@ -559,8 +559,8 @@ describe('resolveShippedModelId runtime-overlay aliases (WP-17)', () => {
     assert.equal(resolveShippedModelId('claude', 'claude-sonnet-5-5'), 'sonnet');
     assert.equal(resolveShippedModelId('claude'), 'sonnet', 'workerDefaults fail-open path unchanged');
     assert.equal(resolveShippedModelId('agy', 'gemini-4-argon-low'), 'gemini-4-argon');
-    assert.equal(resolveShippedModelId('devin'), 'deepseek-v4-1-flash-max',
-      'no catalog in temp PA_HOME → workerDefaults, identical to today');
+    assert.equal(resolveShippedModelId('devin'), 'swe-2',
+      'no catalog in temp PA_HOME → the workerDefaults floor, identical to today');
   });
 
   it('an overlay-only model id passes through to its own card', () => {

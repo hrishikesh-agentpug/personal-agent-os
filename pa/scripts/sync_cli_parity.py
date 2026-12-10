@@ -313,19 +313,27 @@ def extract_region(claude_text, region):
 GENERALIZE_PROFILES = {
     "gemini": {"brain_files": ["AGY.md", "GEMINI.md"],
                "needs_brain": [".gemini-needs-brain", ".agy-needs-brain"],
-               "tier_map": "`fable` → `gemini-3.7-flash-tiered`, `opus` → `gemini-3.6-flash-high`, "
-                           "`sonnet` → `gemini-3.6-flash-medium`, `haiku` → `gemini-3.6-flash-low` "
-                           "(the gclaude ladder). Effort is baked into the model name — separate "
-                           "effort pins are inert, so each tier's model IS its effort; `opus` serves "
-                           "both orchestration and deep-plan at `-high` (this ladder has no separate "
-                           "medium orchestration level)."},
+               "tier_map": "no model is named by hand here: the live lineup is whatever "
+                           "`~/.pa/model-catalog.json` lists for the `gemini` worker; if no such "
+                           "worker is listed, no tier has a live Gemini worker until the catalogue "
+                           "lists one. Where a listed model carries an effort suffix "
+                           "(`-xhigh`/`-high`/`-medium`/`-low`), that suffix IS the effort level and "
+                           "a separate effort pin is inert."},
     "agy": {"brain_files": ["AGY.md", "GEMINI.md"],
             "needs_brain": [".gemini-needs-brain", ".agy-needs-brain"],
-            "tier_map": "`fable` → `claude-opus-4-6-thinking`, `opus` → `claude-opus-4-6-thinking`, "
-                        "`sonnet` → `claude-sonnet-4-6`, `haiku` → `claude-sonnet-4-6` "
-                        "(the gaclaude ladder). These 4.6 models accept effort `low`/`medium`/`high`/"
-                        "`max` but not `xhigh`, so `xhigh` pins run as `high`; orchestration stays "
-                        "`medium`."},
+            # 2026-12-04 (operator: one source of truth): this text used to name
+            # a hand-kept "gaclaude ladder" of claude-opus-4-6-thinking /
+            # claude-sonnet-4-6. Both were retired from the account, so every
+            # agy session read a dead roster and swapped to a model the CLI
+            # rejects ("invalid model selection") — the same defect as the
+            # wrapper's hardcoded fallback. No model is named here now: the
+            # live lineup is the catalogue's, and the tier is the effort
+            # suffix in the model name.
+            "tier_map": "every tier runs a Gemini 4 Hydrogen model, and the effort level IS the "
+                        "suffix in that model's name (`-xhigh`/`-high`/`-medium`/`-low`), so a "
+                        "separate effort pin is inert. The live lineup is whatever "
+                        "`~/.pa/model-catalog.json` lists; no model is named by hand here, "
+                        "because a hardcoded name outlives its roster."},
     "codex": {"brain_files": ["AGENTS.md"],
               "needs_brain": [".codex-needs-brain"],
               "tier_map": "every tier runs `gpt-5.6-terra`; the tier is `model_reasoning_effort` in "
@@ -335,7 +343,7 @@ GENERALIZE_PROFILES = {
                           "(builder) or `high` (verifier), `haiku` → `low`."},
     "devin": {"brain_files": ["AGENTS.md"],
               "needs_brain": [".devin-needs-brain"],
-              "tier_map": "`fable` → `deepseek-v4-1-flash-max`, `opus` → `glm-5-2`, "
+              "tier_map": "`fable` → `deepseek-v4-1-flash-1017-max`, `opus` → `glm-5-2`, "
                           "`sonnet` → `swe-2-max`, `haiku` → `swe-2-max`; in free / SWE-2-only mode "
                           "every tier is `swe-2-max` (the dclaude ladder). Effort is baked into the "
                           "model name — separate effort pins are inert — and SWE-2 always runs at "

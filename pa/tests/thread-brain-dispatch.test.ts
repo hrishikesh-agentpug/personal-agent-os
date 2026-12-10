@@ -254,6 +254,31 @@ describe('thread-brain-dispatch (WP-A)', () => {
     assert.equal(out.ok, true);
   });
 
+  it('covers=0 is never resumed: a valid captured session still dispatches fresh', async () => {
+    await seedBrain(KEY, '1970-01-01T00:00:00.000Z'); // covers=epoch: never consolidated
+    await seedLane(KEY, [laneRec({ session: claudeSession() })]); // a VALID captured session exists
+    const h = makeHarness(); // laneSessionValidFn: async () => true
+
+    const out = await dispatchBrainTurn(input(), h.deps);
+
+    assert.equal(h.calls.length, 1);
+    const { options } = h.calls[0];
+    assert.equal(options.getExtraArgs?.({ name: 'claude' } as any), undefined, 'no resume args on any hop');
+    assert.equal('preferredWorker' in options, false, 'no pinned worker');
+    assert.equal(out.mode, 'fresh', 'a covers=0 brain always runs fresh, never resumed');
+    assert.ok(h.calls[0].prompt.includes('Turns to consolidate'), 'the D4 briefing still rides the prompt');
+  });
+
+  it('covers>0 still resumes: the G-RESUME path is unchanged', async () => {
+    await seedBrain(KEY, COVERS); // non-zero covers
+    await seedLane(KEY, [laneRec({ session: claudeSession() })]);
+    const h = makeHarness();
+
+    const out = await dispatchBrainTurn(input(), h.deps);
+
+    assert.equal(out.mode, 'resumed', 'covers>0 with a valid captured session still resumes');
+  });
+
   it('serving-worker honesty: a failover hop without resume args reports mode fresh', async () => {
     await seedBrain(KEY, COVERS);
     await seedLane(KEY, [laneRec({ session: claudeSession() })]);

@@ -165,8 +165,8 @@ describe('phone fixes: steer cycle chip (Fix 2; unified composer 2026-10-24)', (
     const bar = sliceFn(APP_SRC, 'openComposer');
     assert.match(bar, /if \(steerable\) \{\s*steerChip = composerSteerChip\(composer/,
       'the chip is gated on steerable — a finished conversation gets none');
-    assert.match(bar, /const steerable = !fb && isReply && steerableConversation\(o\.conv\)/,
-      'steerable derives from the shared predicate');
+    assert.match(bar, /const steerable = !capture && isReply && steerableConversation\(o\.conv\)/,
+      'steerable derives from the shared predicate (capture = feedback OR fork; 2026-12-07 fork wave)');
   });
 
   it('the chip rides the pill row (first row) and stays before .chip-flash in styles.css', () => {
@@ -188,7 +188,7 @@ describe('composer target line (2026-11-15 design review)', () => {
   it('names the target on its own line, only when it is not on screen, never as a squeezed "into …" chip', () => {
     const bar = sliceFn(APP_SRC, 'openComposer');
     assert.doesNotMatch(bar, /'into '/, 'the squeezed "into “…”" context is gone');
-    assert.match(bar, /const replyTargetOnScreen = isReply && !fb && state\.view === 'conversation'/,
+    assert.match(bar, /const replyTargetOnScreen = isReply && !capture && state\.view === 'conversation'/,
       'an on-screen conversation is not repeated in the composer');
     assert.match(bar, /isReply && !replyTargetOnScreen\) \{\s*targetLine = h\('p', \{ class: 'cap-bar-target clamp2' \}, 'Replying to: '/,
       'off screen, the full name gets its own line');

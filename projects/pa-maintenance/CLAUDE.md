@@ -11,24 +11,7 @@ Deterministic helper scripts backing the self-auditing skills:
 `rate_limit_parser_heal.py`, `worker_capability_scan.py`,
 `human_gated_blocker_watch.py`.
 
-- **`rate_limit_parser_heal.py` — retrospective parser self-heal (2026-09-13,
-  "make the fix automatic")**: `rate_limit_digest.py` invokes it when ≥2 NEW
-  `time-hint-unparsed` entries share a shape. Order of decisions is
-  load-bearing: the pre-parse probe (specimen through the repo's compiled
-  `pa/dist` via `node -e require`) runs BEFORE the template gate — a covered
-  shape whose specimen parses is consumed quietly, so implemented templates
-  never regenerate; only a shape the parser cannot read reaches the
-  generator. Generator edits are byte-preserving on line endings (the
-  parser file is CRLF; `insert_parser_case`'s anchor regex is EOL-agnostic
-  and bounded to extractMinutesFromText's own body) and REFUSED when either
-  target file carries an uncommitted diff (another session's work). The
-  fixture lands in `pa/tests/rate-limits-auto-healed.test.ts` (append-only —
-  hand-edit the parser, never that file). Gates before its commit: pa build
-  + scoped suites under the machine testlock; red ⇒ both edits reverted,
-  reported through the digest. Heal records live in the retrospective
-  cursor's `healedClusters` key — `save_cursor` merges sibling keys, so the
-  two scripts' writes compose. Tests: `pa/scripts/tests/test_rate_limit_parser_heal.py`
-  (CI-covered dir; the healer project itself has no pytest file).
+- **The rate-limit retrospective investigates and fixes on its own (2026-12-09, operator: "all of this has to be automatic")**: `rate_limit_digest.py` replays each new ledger miss through the compiled classifier (`pa/dist/src/lib/rate-limit-replay.js`, Date.now frozen at the miss, side effects in a throwaway PA_HOME) and sorts it into handled, noise or gap. Handled and noise are consumed silently; gaps group by `signature_for` under `retrospective.pending`, and a detached `rate_limit_parser_heal.py fix` repairs them. A time-hint template goes through `heal_cluster` and anything else through `pa/src/lib/rate-limit-autofix.ts` to `attemptCodeFix`, and the only operator output is one line after a signature's fix, or the replay itself, fails twice running. `heal_cluster` keeps its load-bearing order (probe before the template gate, edits refused on a dirty target, red reverts both edits, fixtures append to `pa/tests/rate-limits-auto-healed.test.ts`). The 2026-12-08 zclaude 1310 misses were a path bug, not a parser gap: the classifier read `~/.claude/projects` while the CLI writes under the profile's `CLAUDE_CONFIG_DIR` (fixed by `findRelocatedSessionFile`; tests: `tests/test_rate_limit_digest.py`, `tests/test_rate_limit_retro_autofix.py`).
 
 Provenance references in comments/alert strings stay generic (A16 scrub,
 2026-09-04): no `plans/`/`backlog/`/`inventory/` paths — "the TOPIC

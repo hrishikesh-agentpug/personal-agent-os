@@ -13,6 +13,7 @@ import { modelTag, noteModelRateLimit } from './lib/model-concurrency.js';
 import type { WorkerConfig } from './types.js';
 import {
   benchModelFromCapTag,
+  paidModelCooldownKey,
   loadFaultStreaks,
   loadState,
   modelCooldownKey,
@@ -48,6 +49,7 @@ export {
   benchModelFromCapTag,
   clearRateLimitCache,
   modelCooldownKey,
+  paidModelCooldownKey,
   peekActiveBenches,
 } from './lib/availability-store.js';
 
@@ -91,6 +93,8 @@ export interface RateLimitParseResult {
    *  over for this dispatch only: NO worker-wide cooldown, NO bench page.
    *  Today: a devin credit refusal from a catalog-PAID model (WP-S). */
   benchExempt?: boolean;
+  /** Bench only the claimed model (`<cli>::<model>`), never the helper-wide key. Today: an opencode provider billing/permission refusal (2026-12-08). */
+  modelOnly?: boolean;
 }
 
 export const DEFAULT_COOLDOWN_MINUTES = 2;
@@ -431,16 +435,13 @@ async function classifyRateLimitInner(
     const { classifyDevinError, isDevinPaidModelRefusal } = await import('./rate-limits-devin.js');
     const result = classifyDevinError(stderr) ?? null;
     if (result?.classification === 'account-exhausted') {
-      // Devin quota hotfix (operator-directed 2026-11-12): an exhaustion
-      // benches at BOTH cli and model granularity — recordRateLimit writes the
-      // model key from the claimed cap tag; the callers write the cli key from
-      // this result. This RETIRES the WP-S (2026-11-07) paid-model exemption
-      // (`benchExempt`): the refusal classified fine but benched NOTHING, so
-      // the router re-picked the exhausted model within the hour twice
-      // (vi-aaa47423a053 / vi-e34c912f8038). The paid/free provenance stays on
-      // the log line only.
+      // Devin quota scope (operator correction 2026-12-08): a positively-paid
+      // exhaustion benches the shared paid-model pool, never the whole CLI —
+      // Free rows still answer. This is not the retired WP-S no-bench
+      // exemption: the paid pool bench keeps the router from re-picking paid
+      // rows. Free/default/unknown refusals keep the worker-wide bench.
       const paid = isDevinPaidModelRefusal(modelCapTag);
-      log('warn', 'rate-limits', `devin credit exhaustion (${modelCapTag ?? 'no cap tag'}, ${paid ? 'paid' : 'free/default'} model) — benching cli + model`, { worker, raw: result.raw?.slice(0, 300) });
+      log('warn', 'rate-limits', `devin credit exhaustion (${modelCapTag ?? 'no cap tag'}, ${paid ? 'paid' : 'free/default'} model) — benching ${paid ? 'paid pool + model' : 'cli + model'}`, { worker, raw: result.raw?.slice(0, 300) });
       await alertAccountExhausted(worker, result);
       return result;
     }
@@ -478,9 +479,32 @@ export async function recordRateLimit(
   /** The governor tag the rate-limited dispatch CLAIMED (`CommandResult.modelCapTag`).
    *  Absent (the interpreter job, callers with no dispatch result) ⇒ `<worker>-default`. */
   modelCapTag?: string,
+  opts: { modelOnly?: boolean } = {},
 ): Promise<void> {
   if (durationMinutes <= 0) {
     console.log(`[rate-limit] skip: ${worker} transient retry in progress`);
+    return;
+  }
+  if (opts.modelOnly) {
+    const modelOnlyBench = benchModelFromCapTag(worker, modelCapTag);
+    if (!modelOnlyBench) {
+      log('warn', 'rate-limits', `model-only bench for ${worker} had no claimed model — nothing written`, { worker, classification, modelCapTag });
+      return;
+    }
+    await withRateLimitLock(async () => {
+      const state = await loadState();
+      const cooldownUntil = new Date(Date.now() + durationMinutes * 60 * 1000).toISOString();
+      state[modelCooldownKey(worker, modelOnlyBench)] = {
+        cooldown_until: cooldownUntil,
+        last_event: new Date().toISOString(),
+        reason,
+        ...(classification ? { classification } : {}),
+      };
+      console.log(`[rate-limit] ${worker}::${modelOnlyBench} (model only) cooling down until ${cooldownUntil} (${reason})`);
+      await saveState(state);
+    });
+    // No fault streaks, no noteQuotaBurst, no governor penalize: a model-only
+    // refusal is not over-concurrency evidence (same as the auth-error skip).
     return;
   }
   let effectiveMinutes = durationMinutes;
@@ -498,29 +522,33 @@ export async function recordRateLimit(
   await withRateLimitLock(async () => {
     const state = await loadState();
     const cooldownUntil = new Date(Date.now() + effectiveMinutes * 60 * 1000).toISOString();
-    state[worker] = {
+    const entry = {
       cooldown_until: cooldownUntil,
       last_event: new Date().toISOString(),
       reason,
       ...(classification ? { classification } : {}),
     };
-    // Dual-granularity bench (devin quota hotfix, operator-directed
-    // 2026-11-12): the model the dispatch CLAIMED carries the same window under
-    // `<cli>::<model>` so the router's candidate pool can drop it
-    // (resolveHopModel) even where only the model (not the CLI) is blocked.
-    // Every classified rate limit with a claimed model records it — the entry
-    // expires with its own cooldown_until, so a burst-class 90 s model bench
-    // self-clears. Exact-`::` keys are invisible to every worker-name reader.
-    const benchModel = benchModelFromCapTag(worker, modelCapTag);
-    if (benchModel) {
-      state[modelCooldownKey(worker, benchModel)] = {
-        cooldown_until: cooldownUntil,
-        last_event: new Date().toISOString(),
-        reason,
-        ...(classification ? { classification } : {}),
-      };
+    // Devin's paid allowance is a shared paid-model pool, not a worker-wide
+    // outage: a positively-paid refusal benches that pool while Free rows
+    // remain dispatchable. Free/default/unknown refusals keep the worker-wide
+    // bench because there is no evidence the free path still serves.
+    let paidPoolScoped = false;
+    if (workerRateLimitFamily(worker) === 'devin' && classification === 'account-exhausted') {
+      const { isDevinPaidModelRefusal } = await import('./rate-limits-devin.js');
+      paidPoolScoped = isDevinPaidModelRefusal(modelCapTag);
     }
-    console.log(`[rate-limit] ${worker} cooling down until ${cooldownUntil} (${reason})`);
+    if (paidPoolScoped) {
+      state[paidModelCooldownKey(worker)] = entry;
+    } else {
+      state[worker] = entry;
+    }
+    // The claimed model also carries its own bench. On a paid-pool bench this
+    // is redundant but forensic; on every other bench it lets the router drop
+    // the refused model even where only that model is blocked. Exact-`::` keys
+    // are invisible to every worker-name reader.
+    const benchModel = benchModelFromCapTag(worker, modelCapTag);
+    if (benchModel) state[modelCooldownKey(worker, benchModel)] = entry;
+    console.log(`[rate-limit] ${worker}${paidPoolScoped ? ' paid-model pool' : ''} cooling down until ${cooldownUntil} (${reason})`);
     await saveState(state);
     // Last-outcome memory for the operator-turn skip (survives cooldown
     // eviction). A quota-exhausted classification creates/refreshes it; any

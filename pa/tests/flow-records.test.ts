@@ -12,7 +12,7 @@ import {
 import { appendLedger, openIntents, readLedger, writeIntent, closeIntent } from '../src/lib/flow/ledger.js';
 import { acquireLock, LOCK_STALE_MS, lockPath, lockStatus, releaseLock } from '../src/lib/flow/lock.js';
 import { isProtectedPath, testWeakening } from '../src/lib/flow/protected-paths.js';
-import { evaluateVerdicts, settleFailedPush } from '../src/lib/flow/publish.js';
+import { settleFailedPush } from '../src/lib/flow/publish.js';
 import { privacyCheck } from '../src/lib/flow/privacy.js';
 import { contentId } from '../src/lib/flow/content-id.js';
 import { scriptsDir, type FlowContext } from '../src/lib/flow/run-git.js';
@@ -241,41 +241,6 @@ const ctxOf = (paHome: string, machines: string[] | undefined): FlowContext => (
   flow: { machines, scan: { engine: 'zclaude', jobs: 1 }, disk_floor_gb: 8, gh_bin: 'gh', python_bin: 'python3' },
 } as FlowContext);
 
-describe('flow verdict requirement (2.5.1 step 3)', () => {
-  it('every machine CLEAN for the candidate content and the approval message; anything else does not publish', () => {
-    const root = tmp();
-    try {
-      const gd = join(root, 'p.git');
-      g(root, ['init', '-q', '--bare', gd]);
-      const s0 = commitIn(gd, { 'a.txt': 'a\n' });
-      const cand = commitIn(gd, { 'a.txt': 'b\n' }, s0);
-      const cid = contentId({ gitDir: gd }, cand);
-      const other = contentId({ gitDir: gd }, s0);
-      const a = { name: APPROVAL, machine: 'mac', stamp: STAMP, candidate: cand, messageSha256: MSG_HASH };
-      const ev = (machines: string[] | undefined) => evaluateVerdicts(ctxOf(root, machines), gd, a, cid).state;
-      assert.equal(ev(['mac', 'windows']), 'missing');
-      verdictTag(gd, 'mac', { candidate: cand, cid });
-      assert.deepEqual(evaluateVerdicts(ctxOf(root, ['mac', 'windows']), gd, a, cid), { state: 'missing', missing: ['windows'], tags: [`verdict/mac/mac/${STAMP}`] });
-      assert.equal(ev(['mac']), 'ok');
-      assert.notEqual(ev([]), 'ok', 'an empty machine list must never publish');
-      assert.notEqual(ev(undefined), 'ok', 'an absent machine list must never publish');
-      // message hash differs from the approval's
-      verdictTag(gd, 'windows', { candidate: cand, cid, msg: 'e'.repeat(64) });
-      assert.equal(ev(['mac', 'windows']), 'tree-mismatch');
-      g(gd, ['tag', '-d', `verdict/windows/mac/${STAMP}`]);
-      // content id differs from the candidate's
-      verdictTag(gd, 'windows', { candidate: cand, cid: other });
-      assert.equal(ev(['mac', 'windows']), 'tree-mismatch');
-      g(gd, ['tag', '-d', `verdict/windows/mac/${STAMP}`]);
-      verdictTag(gd, 'windows', { candidate: cand, cid, result: 'DIRTY' });
-      assert.equal(ev(['mac', 'windows']), 'privacy');
-      g(gd, ['tag', '-d', `verdict/windows/mac/${STAMP}`]);
-      verdictTag(gd, 'windows', { candidate: cand, cid });
-      assert.equal(ev(['mac', 'windows']), 'ok');
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
-});
-
 const HOOK_CFG = 'git_workflow:\n  refs:\n    merge_branch: merge\n    release_branch: main\n  flow:\n    machines: [mac, windows]\n';
 function hookWorld(cfg = HOOK_CFG): { root: string; home: string; pub: string; pc: string; s0: string; push: (sha: string, ref: string) => { status: number | null; stderr: string }; tip: (ref: string) => string } {
   const root = tmp();
@@ -303,13 +268,10 @@ const intentFor = (home: string, ref: string, old: string, sha: string) =>
   writeIntent(home, new Date('2026-12-05T10:00:00Z'), { kind: ref.endsWith('/main') ? 'promote' : 'publish', ref, old, new: sha, approval: APPROVAL, verdicts: [] });
 
 describe('publisher pre-push hook (WP-13a)', () => {
-  it('merge: refuses without an open intent even with CLEAN verdicts, and for an intent on another sha', () => {
+  it('merge: refuses without an open intent and for an intent on another sha; an open intent alone lets it through (no verdict)', () => {
     const w = hookWorld();
     try {
       const p1 = commitIn(w.pc, { 'a.txt': 'b\n' }, w.s0);
-      const cid = contentId({ gitDir: w.pc }, p1);
-      verdictTag(w.pc, 'mac', { candidate: p1, cid });
-      verdictTag(w.pc, 'windows', { candidate: p1, cid });
       let r = w.push(p1, 'refs/heads/merge');
       assert.notEqual(r.status, 0);
       assert.match(r.stderr, new RegExp(`PUBLISHER HOOK REFUSED refs/heads/merge ${p1.slice(0, 12)} no-open-ledger-intent`));
@@ -326,30 +288,6 @@ describe('publisher pre-push hook (WP-13a)', () => {
       r = w.push(p1, 'refs/heads/merge');
       assert.equal(r.status, 0, r.stderr);
       assert.equal(w.tip('refs/heads/merge'), p1);
-    } finally { rmSync(w.root, { recursive: true, force: true }); }
-  });
-
-  it('merge: a stale DIRTY plus a newer CLEAN for different content refuses; a DIRTY tied with a CLEAN refuses', () => {
-    const w = hookWorld();
-    try {
-      const p1 = commitIn(w.pc, { 'a.txt': 'b\n' }, w.s0);
-      const p2 = commitIn(w.pc, { 'a.txt': 'z\n' }, w.s0);
-      const cid = contentId({ gitDir: w.pc }, p1);
-      intentFor(w.home, 'refs/heads/merge', w.s0, p1);
-      verdictTag(w.pc, 'mac', { candidate: p1, cid });
-      verdictTag(w.pc, 'windows', { candidate: p1, cid, result: 'DIRTY', at: '2026-12-05T10:05:00Z', name: 'verdict/windows/mac/20261205T100001Z' });
-      verdictTag(w.pc, 'windows', { candidate: p2, cid: contentId({ gitDir: w.pc }, p2), at: '2026-12-05T11:00:00Z', name: 'verdict/windows/mac/20261205T100002Z' });
-      let r = w.push(p1, 'refs/heads/merge');
-      assert.match(r.stderr, new RegExp(`PUBLISHER HOOK REFUSED refs/heads/merge ${p1.slice(0, 12)} no-clean-verdict-from-windows`));
-      // a CLEAN for the same content at the same finished-at as the DIRTY: doubt refuses (the CLEAN sorts first)
-      verdictTag(w.pc, 'windows', { candidate: p1, cid, at: '2026-12-05T10:05:00Z', name: 'verdict/windows/mac/20261205T100000Z' });
-      r = w.push(p1, 'refs/heads/merge');
-      assert.match(r.stderr, /no-clean-verdict-from-windows/);
-      assert.equal(w.tip('refs/heads/merge'), w.s0);
-      // a newer CLEAN for this content decides
-      verdictTag(w.pc, 'windows', { candidate: p1, cid, at: '2026-12-05T12:00:00Z', name: 'verdict/windows/mac/20261205T100003Z' });
-      r = w.push(p1, 'refs/heads/merge');
-      assert.equal(r.status, 0, r.stderr);
     } finally { rmSync(w.root, { recursive: true, force: true }); }
   });
 
@@ -370,16 +308,15 @@ describe('publisher pre-push hook (WP-13a)', () => {
     const w = hookWorld('git_workflow:\n  refs:\n    merge_branch: merge   # integration\n    release_branch: "main" # release\n  flow:\n    machines: [mac, windows] # both\nother:\n  machines: [mac]\n');
     try {
       const p1 = commitIn(w.pc, { 'a.txt': 'b\n' }, w.s0);
-      const cid = contentId({ gitDir: w.pc }, p1);
       let r = w.push(p1, 'refs/heads/merge');
       assert.match(r.stderr, /PUBLISHER HOOK REFUSED refs\/heads\/merge \S+ no-open-ledger-intent/);
       r = w.push(p1, 'refs/heads/main');
       assert.match(r.stderr, /PUBLISHER HOOK REFUSED refs\/heads\/main \S+ no-open-ledger-intent/);
-      intentFor(w.home, 'refs/heads/merge', w.s0, p1);
-      verdictTag(w.pc, 'mac', { candidate: p1, cid });
-      r = w.push(p1, 'refs/heads/merge');
-      assert.match(r.stderr, /no-clean-verdict-from-windows/, 'the windows verdict is still required');
       assert.equal(w.tip('refs/heads/merge'), w.s0);
+      intentFor(w.home, 'refs/heads/merge', w.s0, p1);
+      r = w.push(p1, 'refs/heads/merge');
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(w.tip('refs/heads/merge'), p1);
     } finally { rmSync(w.root, { recursive: true, force: true }); }
   });
 });

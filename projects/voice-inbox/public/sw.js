@@ -514,7 +514,14 @@
 // v314: a first-ever open no longer offers an update that is not there, and a plain desktop browser reloads itself onto a new version when nothing is in progress — the Android wrapper keeps the ask-first bar (app.js, sw.js).
 // v315: on a page whose first load had no controller, refusing the first activation now records the page as controlled, so a later controllerchange in that same page lands as a real update instead of being refused too (app.js, sw.js).
 // v316: only a widget that can hold an answer counts as work in flight, so the out-of-date card's own "Refresh the app" button no longer waits forever, and typed text anywhere on screen (a note in the dock, a search, a pairing code) now holds the reload like a draft (app.js, sw.js).
-const SHELL_CACHE = 'voice-inbox-shell-v316';
+// v317: the model picker groups very large model catalogs by provider/type before listing models, and a helper or model with no further real choice is selected immediately instead of hiding behind a lone Auto row (app.js, sw.js).
+// v318: choosing a model no longer closes the composer underneath the picker; the draft and the armed one-message pick stay in place when the picker closes, and long model/category lists scroll instead of running off the screen; when catalog rows are switched off in Settings, the picker says so instead of leaving missing families unexplained (app.js, sw.js, styles.css).
+// v319: Fusion is one picker category with its lead-model families as subheadings inside, and the picker's sheet explicitly allows vertical panning so long catalogs scroll on touch devices (app.js, sw.js, styles.css).
+// v320: the phone app keeps the operator's place - going back to the thread list, the archive or a note list lands where it was left, and the update bar's Refresh (or any reload) comes back on the same page and scroll place instead of the top of the list (app.js, sw.js).
+// v321: the phone app's place-keeping is sturdier - a reload from the bottom of a conversation comes back on the newest turn even if the page got shorter, the desktop split reloads as before, Settings and the Notes/Ask tabs remember their scroll place, and signing out forgets it (app.js, sw.js).
+// v322: a button or a form on an answer now sends its request as the next turn of that conversation; it used to be marked as feedback, so the assistant investigated instead of doing the work (app.js, sw.js).
+// v323: conversations can be forked and renamed, a fork shows where it came from, and stopping a delayed conversation cancels it and clears overdue scheduled follow-ups (built on Windows, merged 2026-12-09) (app.js, sw.js).
+const SHELL_CACHE = 'voice-inbox-shell-v323';
 
 const SHELL_ASSETS = [
   './',

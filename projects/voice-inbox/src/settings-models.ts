@@ -28,9 +28,11 @@
  *     parsed by pa's SHARED model-catalog module (`pa/dist/src/lib/
  *     model-catalog.js` — one parser, one zero-guess contract: missing,
  *     corrupt, wrong-version or shape-wrong content contributes nothing, so a
- *     worker is never deprecated by a guess), which supplies the current
- *     per-worker lineup — roster models it omits are flagged `deprecated` for
- *     retired-row display.
+ *     worker is never deprecated by a guess), which is the SINGLE SOURCE OF
+ *     TRUTH for a worker it covers: its `live` lineup plus the config's pinned
+ *     `--model` IS that worker's model set — the declared list, observed run
+ *     models and the health catalog are not consulted, and no row is ever
+ *     flagged `deprecated`.
  *
  * Every read fails soft: a missing, unreadable or malformed file contributes
  * nothing and never throws. The ONE exception is a write, which reports its
@@ -1120,8 +1122,9 @@ export interface SettingsModelRow {
   /** Where `limited_until` came from: a bench record (dispatch-grade) or the
    *  opencode free-model health (display evidence). `null` = not limited. */
   limited_source: SettingsModelLimitedSource | null;
-  /** The worker has a current-model catalog and this row is not in it — the
-   *  UI renders such rows as retired (dimmed, no toggle). */
+  /** Retired-row flag, kept for the payload contract. Never set any more
+   *  (2026-12-04): a catalogued worker's non-live ids are not rows at all, and
+   *  a worker without a catalog has no retirement evidence. */
   deprecated?: boolean;
   /** Display family from the catalog `details`, e.g. "SWE-2". Absent without details. */
   family?: string;
@@ -1161,7 +1164,8 @@ export interface SettingsModelWorker {
   models: SettingsModelRow[];
   models_total: number;
   models_enabled: number;
-  /** Rows flagged `deprecated` — kept for history, never counted toward on/off. */
+  /** Rows flagged `deprecated` — always 0 now (no row is ever flagged, see
+   *  `SettingsModelRow.deprecated`); kept for the payload contract. */
   models_deprecated: number;
   /** Free vs paid counts among LIVE (non-deprecated) rows, by the `free` flag. */
   models_free: number;
@@ -1258,7 +1262,9 @@ function groupNameOf(label: string): string {
   return cut > 0 ? label.slice(0, cut) : label;
 }
 
-/** Cooldown first (a real, dated unavailability), then a live exhausted
+/** Cooldown first (a real, dated unavailability) — except that a
+ *  quota-exhausted cooldown yields to a fresh reading's own spent verdict,
+ *  which names the window, how full it is and its reset — then a live exhausted
  *  window, then the manual-only posture, then ready. A STALE quota reading is
  *  never promoted into a chip: the file's own age says it may be wrong. */
 function statusFor(
@@ -1267,6 +1273,14 @@ function statusFor(
   quota: SettingsModelQuota,
   freeModelsOn = false,
 ): SettingsModelWorker['status'] {
+  // A measured spent window (the 2026-12-04 trusting rule) reaches this page as
+  // a quota-exhausted cooldown row whose only reason word is 'cooldown'. The
+  // fresh reading it came from says more — which window is full, how full, and
+  // when it resets — so a spent-quota verdict from that reading wins.
+  if (cooldown !== null && cooldown.classification === 'quota-exhausted') {
+    const spent = quotaStatus(quota, freeModelsOn);
+    if (spent !== null && (spent.kind === 'out-of-quota' || spent.kind === 'weekly-limit')) return spent;
+  }
   if (cooldown !== null) {
     const kind: WorkerStatusKind =
       cooldown.classification === 'quota-exhausted'
@@ -1281,6 +1295,17 @@ function statusFor(
       until: cooldown.until,
     };
   }
+  const fromQuota = quotaStatus(quota, freeModelsOn);
+  if (fromQuota !== null) return fromQuota;
+  if (worker.manualOnly) {
+    return { kind: 'manual-only', label: STATUS_LABELS['manual-only'], detail: null, until: null };
+  }
+  return { kind: 'ready', label: STATUS_LABELS.ready, detail: null, until: null };
+}
+
+/** The status a fresh quota reading alone implies, or null when it implies
+ *  nothing (no reading, a stale one, or no spent window). */
+function quotaStatus(quota: SettingsModelQuota, freeModelsOn: boolean): SettingsModelWorker['status'] | null {
   if (quota.available && !quota.stale) {
     const exhausted = quota.windows.filter((w) => w.used_pct >= 100);
     // Paid-only windows (devin's plan usage, 2026-11-15): when every spent
@@ -1317,10 +1342,7 @@ function statusFor(
       return { kind: 'ready', label: STATUS_LABELS.ready, detail: null, until: null };
     }
   }
-  if (worker.manualOnly) {
-    return { kind: 'manual-only', label: STATUS_LABELS['manual-only'], detail: null, until: null };
-  }
-  return { kind: 'ready', label: STATUS_LABELS.ready, detail: null, until: null };
+  return null;
 }
 
 /**
@@ -1393,32 +1415,38 @@ export async function buildSettingsModelsSnapshot(
     const benches = benchesByWorker.get(worker.id) ?? [];
     const quota = readQuotaState(worker.id, quotaDir, nowMs);
 
-    // Model set: config-declared ∪ config-pinned ∪ observed-in-logs ∪
-    // (for opencode) the health catalog ∪ the CLI model catalog. Order is
-    // declared → pinned → observed → catalog → cli-catalog, so the pinned
-    // model reads where the config does.
+    // Model set. For a worker the CLI model catalog covers, the catalog is
+    // the SINGLE SOURCE OF TRUTH (operator, 2026-12-04): its `live` lineup is
+    // the whole list, plus the model the config pins (what the worker actually
+    // runs on, so it stays visible and switchable). Hand-written declared
+    // values, run-history observations and the opencode health catalog are not
+    // consulted at all — an id they name that the catalog dropped is not a
+    // model on this page, live at all. A worker with NO catalog entry keeps
+    // the old union: declared → pinned → observed → health catalog.
     const sources = new Map<string, Set<SettingsModelSource>>();
     const add = (id: string, source: SettingsModelSource): void => {
       const set = sources.get(id) ?? new Set<SettingsModelSource>();
       set.add(source);
       sources.set(id, set);
     };
-    for (const id of worker.declaredModels) add(id, 'declared');
-    if (worker.pinnedModel !== null) add(worker.pinnedModel, 'pinned');
-    for (const id of observed.get(worker.id) ?? []) add(id, 'observed');
-    for (const key of health.catalog) {
-      if (!key.startsWith(`${worker.id}/`)) continue;
-      add(key.slice(worker.id.length + 1), 'catalog');
-    }
     const catalogEntry = catalog.get(worker.id) ?? null;
     if (catalogEntry !== null) {
       for (const id of catalogEntry.live) add(id, 'cli-catalog');
+      if (worker.pinnedModel !== null) add(worker.pinnedModel, 'pinned');
+    } else {
+      for (const id of worker.declaredModels) add(id, 'declared');
+      if (worker.pinnedModel !== null) add(worker.pinnedModel, 'pinned');
+      for (const id of observed.get(worker.id) ?? []) add(id, 'observed');
+      for (const key of health.catalog) {
+        if (!key.startsWith(`${worker.id}/`)) continue;
+        add(key.slice(worker.id.length + 1), 'catalog');
+      }
     }
 
     // Drop aliases: ids in the catalog's `aliases` AND `live` are not separate
     // models on the page (context-window variants, family slugs, shim aliases).
     // `aliases ⊂ live` — an id in aliases but NOT live is kept as a regular
-    // (possibly deprecated) row, "nothing special".
+    // row, "nothing special".
     const liveSet = catalogEntry !== null ? new Set(catalogEntry.live) : new Set<string>();
     const aliasSet = new Set<string>();
     if (catalogEntry !== null) {
@@ -1481,9 +1509,8 @@ export async function buildSettingsModelsSnapshot(
         free: /free/i.test(id) || details?.free === true,
         limited_until: limitedUntil,
         limited_source: benchRow !== null ? 'rate-limit-bench' : healthUntil !== null ? 'opencode-health' : null,
-        // A worker WITH a catalog retires everything its live list omits;
-        // without one there are no deprecation guesses from nothing.
-        ...(catalogEntry !== null && !sourceSet.has('cli-catalog') ? { deprecated: true } : {}),
+        // Never flagged: for a catalogued worker a non-live id is not a row at
+        // all, and a worker without a catalog has no retirement evidence.
         family: details?.family,
         ...statedPriceOf(details),
         variants: variants.length > 0 ? variants : undefined,
@@ -1495,10 +1522,7 @@ export async function buildSettingsModelsSnapshot(
     const liveRows = models.filter((m) => m.deprecated !== true);
     const modelsNote =
       catalogEntry !== null
-        ? `${liveRows.length} current` +
-          (deprecatedRows.length > 0
-            ? ` · ${deprecatedRows.length} retired (kept for history)`
-            : '')
+        ? `${liveRows.length} current`
         : (() => {
             const declaredCount = worker.declaredModels.length;
             const observedCount = (observed.get(worker.id) ?? []).length;

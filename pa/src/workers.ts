@@ -1206,7 +1206,7 @@ export async function runWithFailover(
 
       logger.warn('workers', `rate limited: ${worker.name} — session confirms 429 (${cls.source})`, ctx);
       const reason = `[${cls.classification}] ${cls.source} — ${cls.raw ?? ''}`;
-      await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag);
+      await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag, { modelOnly: cls.modelOnly === true });
 
       if (options.onWorkerSwitch) {
         let nextWorker: WorkerConfig | undefined;
@@ -1254,8 +1254,8 @@ export async function runWithFailover(
         worker.state_pattern,
       );
       if (cls !== null && cls.classification === 'auth-error' && cls.minutes > 0) {
-        logger.warn('workers', `auth bench: ${worker.name} — pattern "${auth.pattern}" matched, classifier confirms auth-error; benched ${cls.minutes}m`, ctx);
-        await recordRateLimit(worker.name, cls.minutes, `[${cls.classification}] ${cls.source} — ${cls.raw ?? auth.snippet ?? ''}`, cls.classification, result.modelCapTag);
+        logger.warn('workers', `auth bench${cls.modelOnly ? ' (model only)' : ''}: ${worker.name} — pattern "${auth.pattern}" matched, classifier confirms auth-error; ${cls.modelOnly ? 'model benched' : 'benched'} ${cls.minutes}m`, ctx);
+        await recordRateLimit(worker.name, cls.minutes, `[${cls.classification}] ${cls.source} — ${cls.raw ?? auth.snippet ?? ''}`, cls.classification, result.modelCapTag, { modelOnly: cls.modelOnly === true });
         if (options.onWorkerSwitch) {
           let nextWorker: WorkerConfig | undefined;
           for (let j = i + 1; j < workers.length; j++) {
@@ -1269,7 +1269,7 @@ export async function runWithFailover(
             from: worker.name,
             to: nextWorker?.name ?? null,
             kind: 'rate-limit',
-            reasonText: `auth refusal — ${cls.raw ?? auth.snippet ?? cls.source}`,
+            reasonText: `auth refusal${cls.modelOnly ? ' (model benched)' : ''} — ${cls.raw ?? auth.snippet ?? cls.source}`,
             minutes: cls.minutes,
             classification: cls.classification,
             source: cls.source,
@@ -1330,15 +1330,14 @@ export async function runWithFailover(
         continue;
       }
 
-      // (2026-11-12) the WP-S `benchExempt` branch was REMOVED: a paid-model
-      // quota refusal now benches like any other exhaustion (4h, cli + model
-      // granularity — the operator ratified constraint-sensitive routing after
-      // the router re-picked an out-of-quota paid devin model twice). The
-      // generic rate-limit path below handles it; `recordRateLimit` writes the
-      // dual `<cli>` / `<cli>::<model>` bench keys from the claimed cap tag.
+      // Devin paid-quota scope (operator correction 2026-12-08): a positive
+      // paid-model refusal is still a real bench — never the retired WP-S
+      // no-bench exemption — but `recordRateLimit` scopes it to the shared
+      // paid-model pool plus the claimed model. Free rows remain dispatchable;
+      // free/default/unknown refusals keep the worker-wide bench.
 
       const reason = `[${cls.classification}] ${cls.source} — ${cls.raw ?? rl.snippet ?? ''}`;
-      await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag);
+      await recordRateLimit(worker.name, cls.minutes, reason, cls.classification, result.modelCapTag, { modelOnly: cls.modelOnly === true });
 
       if (options.onWorkerSwitch) {
         let nextWorker: WorkerConfig | undefined;

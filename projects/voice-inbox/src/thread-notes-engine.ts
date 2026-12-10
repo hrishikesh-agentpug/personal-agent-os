@@ -23,7 +23,14 @@ import {
   deepSourceLine,
 } from './conversation-context.js';
 import type { EvidenceAnswerInputLike, EvidenceAnswerLike } from './ask-evidence.js';
-import { hiddenTurnSql } from './ledger.js';
+import {
+  hiddenTurnSql,
+  getConversationMeta,
+  listPendingRecapRefreshes,
+  clearRecapRefresh,
+  deferRecapRefresh,
+  writeRefreshedRecap,
+} from './ledger.js';
 import {
   addHintNotes,
   applyAutoOps,
@@ -59,6 +66,8 @@ export interface ThreadAskEvidenceLike {
 export type ThreadAskResultLike = { ok: true; answer: string; by: string; model?: string; usage?: UsageLike; notFound: boolean } | { ok: false; reason: string };
 export interface NotesRefreshInputLike { protectedNotes: readonly string[]; autoNotes: ReadonlyArray<{ alias: string; text: string }>; dismissed: readonly string[]; turns: string; spokenSave: boolean }
 export type NotesRefreshResultLike = { ok: true; ops: AutoOp[]; by: string; usage?: UsageLike } | { ok: false; reason: string };
+export interface SummaryRefreshInputLike { title: string; currentRecap: string; notes: readonly string[]; turns: string; forkedFrom?: string }
+export type SummaryRefreshResultLike = { ok: true; recap: string | null; by: string; usage?: UsageLike } | { ok: false; reason: string };
 
 export interface ThreadNotesEngineDeps {
   db: Database.Database;
@@ -71,6 +80,8 @@ export interface ThreadNotesEngineDeps {
   };
   answerThread: (ev: ThreadAskEvidenceLike, budgetMs: number) => Promise<ThreadAskResultLike>;
   refreshNotes: (input: NotesRefreshInputLike, budgetMs: number) => Promise<NotesRefreshResultLike>;
+  /** Schema v30 (2026-12-07): rewrites the recap to fit a new title. Absent = no summary refresh runs. */
+  refreshSummary?: (input: SummaryRefreshInputLike, budgetMs: number) => Promise<SummaryRefreshResultLike>;
   /** Tier 3: excerpts from the conversation's full history and every CLI session of it. */
   deepSearch?: (tenantId: string, conversationId: string, question: string, askTaskId?: string) => Promise<{ text: string; topKind: 'conversation' | 'session'; excerpts: number } | undefined>;
   readRunningHistory?: (tenantId: string, conversationId: string) => Promise<{ digest: string; source: string } | undefined>;
@@ -88,6 +99,8 @@ export interface ThreadNotesEngine {
   submitAsk(tenantId: string, conversationId: string, input: { question: unknown; source?: unknown; clientRequestId?: unknown }): { ask: PublicAsk; created: boolean };
   retryAsk(tenantId: string, conversationId: string, askId: string): PublicAsk;
   requestRefresh(tenantId: string, conversationId: string): NotesStateWord;
+  /** A rename just marked a conversation: true when a refresh is pending (and a tick is scheduled). */
+  requestSummaryRefresh(tenantId: string, conversationId: string): boolean;
   busyContext(tenantId: string, conversationId: string): ConversationContextLike | undefined;
   recordBusyAsk(input: { tenantId: string; conversationId: string; taskId: string; question: string; answer: string; ack: boolean; answeredBy: string; sourceLine: string }): void;
   stop(): void;
@@ -101,6 +114,9 @@ export const REFRESH_LEASE_MARGIN_MS = 60000;
 export const TURN_TEXT_PER_CALL = 60000;
 export const REFRESH_MAX_ATTEMPTS = 3;
 export const REFRESH_RETRY_BASE_MS = 60000;
+export const SUMMARY_MAX_ATTEMPTS = 3;
+export const SUMMARY_RETRY_BASE_MS = 60_000;
+const SUMMARY_BATCH = 5;
 export const PAUSE_AFTER_FAILURES = 5;
 export const PAUSE_MS = 900000;
 export const ASK_RATE_MAX = 20;
@@ -222,6 +238,7 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
     scan();
     startAsks();
     if (clock() >= pausedUntil) startRefreshes();
+    startSummaryRefreshes();
   }
 
   function scan(): void {
@@ -469,6 +486,101 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
     }
   }
 
+  // --- summary-line refresh (schema v30, 2026-12-07) ------------------------------
+  // The operator renamed a conversation, or opened a fork under a new title:
+  // conversation_meta.recap_refresh_at is the durable marker the writer set, and
+  // one cheap call rewrites the recap to fit the title. Shares the notes jobs'
+  // bounds (model calls in flight, one job per conversation, the daily cap).
+  const summaryBusy = new Set<string>();
+  const summaryAttempts = new Map<string, number>();
+
+  function startSummaryRefreshes(): void {
+    if (stopped || deps.refreshSummary === undefined) return;
+    const today = new Date(clock()).toISOString().slice(0, 10);
+    if (today !== callsDay) {
+      callsDay = today;
+      callsToday = 0;
+    }
+    let rows: Array<{ tenant_id: string; conversation_id: string }>;
+    try {
+      rows = listPendingRecapRefreshes(db, nowIso(), SUMMARY_BATCH);
+    } catch {
+      return;
+    }
+    for (const row of rows) {
+      if (active >= MODEL_CALLS_IN_FLIGHT || callsToday >= deps.dailyCap) return;
+      const k = key(row.tenant_id, row.conversation_id);
+      if (summaryBusy.has(k) || busyConversations.has(k)) continue;
+      summaryBusy.add(k);
+      launch(k, () => runSummaryRefresh(row.tenant_id, row.conversation_id));
+    }
+  }
+
+  async function runSummaryRefresh(t: string, c: string): Promise<void> {
+    const k = key(t, c);
+    try {
+      const meta = getConversationMeta(db, t, c);
+      if (meta === undefined || meta.recap_refresh_at === null) return;
+      // A fresh fork has no finished turn of its own: its shared history is the parent's.
+      const parent = meta.forked_from;
+      const source = parent !== null && !hasClosedTurnsAfter(db, t, c, -1) ? parent : c;
+      let history = '';
+      let notes: string[] = [];
+      try {
+        history = renderConversationHistory(db, t, source, TURN_TEXT_PER_CALL).text;
+        notes = noteLines(t, c);
+      } catch (err) {
+        log('warn', `summary refresh context failed: ${(err as Error).message}`);
+      }
+      callsToday++;
+      let res: SummaryRefreshResultLike;
+      try {
+        res = await deps.refreshSummary!(
+          {
+            title: meta.title ?? '',
+            currentRecap: meta.recap ?? '',
+            notes,
+            turns: history,
+            ...(source !== c ? { forkedFrom: source } : {}),
+          },
+          deps.refreshBudgetMs,
+        );
+      } catch (err) {
+        log('warn', `summary refresh threw: ${(err as Error).message}`);
+        res = { ok: false, reason: 'threw' };
+      }
+      let failure: string | null = null;
+      if (res.ok) {
+        try {
+          if (res.recap === null) clearRecapRefresh(db, t, c);
+          else writeRefreshedRecap(db, t, c, res.recap, nowIso());
+        } catch {
+          failure = 'unusable-recap';
+        }
+      } else {
+        failure = res.reason;
+      }
+      if (failure === null) {
+        summaryAttempts.delete(k);
+        return;
+      }
+      const attempts = (summaryAttempts.get(k) ?? 0) + 1;
+      if (attempts >= SUMMARY_MAX_ATTEMPTS) {
+        // Give up quietly: the old recap stays, and the next answer rewrites it as usual.
+        summaryAttempts.delete(k);
+        clearRecapRefresh(db, t, c);
+        log('warn', `conversation summary refresh gave up after ${attempts} attempts (${failure})`);
+      } else {
+        summaryAttempts.set(k, attempts);
+        deferRecapRefresh(db, t, c, iso(clock() + SUMMARY_RETRY_BASE_MS * attempts));
+      }
+    } catch (err) {
+      log('warn', `summary refresh failed: ${(err as Error).message}`);
+    } finally {
+      summaryBusy.delete(k);
+    }
+  }
+
   // --- public surface --------------------------------------------------------------------
 
   function submitAsk(
@@ -523,6 +635,12 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
     }
   }
 
+  function requestSummaryRefresh(tenantId: string, conversationId: string): boolean {
+    const pending = getConversationMeta(db, tenantId, conversationId)?.recap_refresh_at ?? null;
+    if (pending !== null) scheduleTick();
+    return pending !== null;
+  }
+
   async function idle(): Promise<void> {
     for (;;) {
       if (running !== undefined) {
@@ -543,6 +661,7 @@ export function createThreadNotesEngine(deps: ThreadNotesEngineDeps): ThreadNote
     submitAsk,
     retryAsk,
     requestRefresh,
+    requestSummaryRefresh,
     busyContext,
     recordBusyAsk,
     stop: () => {

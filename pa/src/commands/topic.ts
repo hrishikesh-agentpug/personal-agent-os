@@ -7,6 +7,7 @@ import {
   closeNote,
   noteDisplayText,
   TOPIC_NOTE_KEY_RE,
+  TOPIC_TASK_ORIGIN_TASK_RE,
 } from '../lib/topic-tasks.js';
 import { appendTopicEvent, readTopicEvents, resolveTopicKey, TOPIC_EVENT_KINDS, type TopicEventKind } from '../lib/topic-events.js';
 import { deliverFollowUp, type FollowUpDeps } from '../lib/operator-follow-up.js';
@@ -30,7 +31,7 @@ import { deliverFollowUp, type FollowUpDeps } from '../lib/operator-follow-up.js
  */
 
 const TASK_USAGE = `Usage:
-  pa topic-task add <chatId>_<threadId> --title "<text>" --prompt "<text>" [--created-by <s>] [--origin-task <vi-id>]  Start a follow-up: an app card in that lane plus a turn that runs the prompt (--origin-task runs it as a new turn of that conversation instead; --worker/--model are accepted and ignored)
+  pa topic-task add <chatId>_<threadId> --title "<text>" --prompt "<text>" [--created-by <s>] [--origin-task <vi-id> | --new-conversation]  Start a follow-up: from inside a voice task it continues that conversation as a new turn; elsewhere it opens an app card in that lane plus a turn that runs the prompt. --origin-task names the conversation explicitly; --new-conversation opens a separate conversation instead (genuinely different work). --worker/--model are accepted and ignored
   pa topic-task list <topicKey>    List a topic's queued + in-flight (running/parked) tasks`;
 
 const NOTE_USAGE = `Usage:
@@ -60,6 +61,12 @@ function parseFlags(args: string[], known: Set<string>): ParsedFlags {
         unknown.push(arg);
         continue;
       }
+      // `--new-conversation` is a boolean flag: it takes no value and must not
+      // consume the following token.
+      if (arg === '--new-conversation') {
+        values[arg] = 'true';
+        continue;
+      }
       values[arg] = args[++i];
       continue;
     }
@@ -79,7 +86,7 @@ async function resolveTopicArg(arg: string | undefined): Promise<{ chatId: numbe
 // ---------------------------------------------------------------------------
 
 async function taskAddSubcommand(args: string[], deps?: FollowUpDeps): Promise<number> {
-  const parsed = parseFlags(args, new Set(['--title', '--prompt', '--created-by', '--worker', '--model', '--origin-task']));
+  const parsed = parseFlags(args, new Set(['--title', '--prompt', '--created-by', '--worker', '--model', '--origin-task', '--new-conversation']));
   if (parsed.unknown.length > 0 || parsed.positionals.length !== 1) {
     console.error(TASK_USAGE);
     if (parsed.unknown.length > 0) console.error(`Unrecognized option(s): ${parsed.unknown.join(', ')}`);
@@ -104,7 +111,24 @@ async function taskAddSubcommand(args: string[], deps?: FollowUpDeps): Promise<n
     console.error('Note: --worker/--model are ignored: the routing brain picks the worker for follow-up turns');
   }
 
-  const originTask = parsed.values['--origin-task'];
+  const explicitOrigin = parsed.values['--origin-task'];
+  const separate = parsed.values['--new-conversation'] !== undefined;
+  if (separate && explicitOrigin !== undefined) {
+    console.error(TASK_USAGE);
+    console.error('Error: --new-conversation and --origin-task cannot be combined');
+    return 2;
+  }
+  // Same-thread default (operator ruling 2026-12-06): a follow-up queued from
+  // inside a voice task continues THAT conversation as a new turn — no card, no
+  // new thread — unless the caller says it is genuinely different work. A
+  // non-vi PA_TASK_ID (skill-task/thread ids from other executors) is ignored
+  // with a note, never fatal, exactly as `pa watch add` treats it.
+  let originTask: string | undefined = separate ? undefined : explicitOrigin;
+  if (originTask === undefined && !separate && process.env.PA_TASK_ID !== undefined) {
+    const envId = process.env.PA_TASK_ID;
+    if (TOPIC_TASK_ORIGIN_TASK_RE.test(envId)) originTask = envId;
+    else console.error(`Note: ignoring PA_TASK_ID=${envId} — not a vi-<12 hex> task id.`);
+  }
   const result = await deliverFollowUp(
     {
       key: `${topic.chatId}_${topic.threadId}`,
@@ -122,6 +146,9 @@ async function taskAddSubcommand(args: string[], deps?: FollowUpDeps): Promise<n
       console.error(`Error: ${result.error}`);
       return 3;
     case 'started':
+      if (originTask !== undefined && explicitOrigin === undefined) {
+        console.error('Note: continuing this conversation; pass --new-conversation to start a separate one.');
+      }
       console.log(
         originTask !== undefined
           ? `Started a follow-up turn in conversation ${result.conversationId}`

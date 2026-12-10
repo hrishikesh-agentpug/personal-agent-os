@@ -21,7 +21,9 @@ export type TypedRoutingRouteBasis =
   | 'brain-bucket'
   | 'brain-continuation'
   | 'brain-keyword'
-  | 'brain-floor';
+  | 'brain-floor'
+  | 'fork'
+  | 'brain-fork';
 
 /** Every placement is a route (phase E: the placement path never asks
  *  route_task.py to mint a topic). A Glance-answered ping never reaches this

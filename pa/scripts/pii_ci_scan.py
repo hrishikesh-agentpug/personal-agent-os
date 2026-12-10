@@ -391,6 +391,49 @@ def required_literal(pattern: str, flags: int = re.IGNORECASE) -> str | None:
     return best if len(best) >= _MIN_LITERAL else None
 
 
+# own_words: textual word extraction shared with the guard's _piece_list
+# (brief 01, 2026-12-08). The two-character escapes below are pure regex
+# syntax — their letters are never literal text — so they are deleted whole;
+# every other backslash is dropped. Words are the maximal runs of >= 3
+# word-characters (underscore excluded), folded, deduped, first-occurrence
+# order. Never compiles, never raises.
+_OWN_WORDS_ESCAPES = set("dDwWsSbBAZz")
+_OWN_WORDS_MEMO: dict = {}
+
+
+def _own_words_uncached(pattern: str) -> list[str]:
+    s = pattern
+    i = 0
+    while i < len(s) - 1:
+        if s[i] == "\\" and s[i + 1] in _OWN_WORDS_ESCAPES:
+            s = s[:i] + s[i + 2:]
+        else:
+            i += 1
+    s = s.replace("\\", "")
+    seen = set()
+    out = []
+    for m in re.finditer(r"[^\W_]{3,}", s):
+        w = fold_lower(m.group(0))
+        if w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+def own_words(pattern: str) -> list[str]:
+    """The words of `pattern`'s own text: maximal runs of >= 3 [^\\W_]
+    characters after regex-syntax removal, fold_lower-folded, deduped in
+    first-occurrence order. Pure and textual: a pattern that would not
+    compile still yields words from its text."""
+    words = _OWN_WORDS_MEMO.get(pattern)
+    if words is None:
+        words = _own_words_uncached(pattern)
+        if len(_OWN_WORDS_MEMO) >= 8192:
+            _OWN_WORDS_MEMO.clear()
+        _OWN_WORDS_MEMO[pattern] = words
+    return list(words)
+
+
 class PatternBank:
     """An ordered, numbered set of regexes compiled once, with a literal prefilter.
 

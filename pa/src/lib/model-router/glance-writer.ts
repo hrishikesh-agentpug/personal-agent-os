@@ -16,11 +16,17 @@ import { loadSecrets } from '../../secrets.js';
 import { redactSecrets } from '../redact.js';
 import { openReadonly } from '../voice-inbox-transcribe.js';
 import { createClaudeLabelerRunner } from '../typesafe-judge-eval.js';
+import { MEMBER_SECRET_ALLOWLIST } from '../member-env.js';
+import { quoteArg, quoteCommandForShell } from '../../worker-exec.js';
 import { resolveHopModel, loadModelResolutionDeps, type ModelResolutionDeps } from './model-resolution.js';
 import { isCliEnabled, loadModelPrefs, type ModelPrefs } from '../../model-prefs.js';
 import type { PaConfig } from '../../types.js';
 
-export const GLANCE_WRITER_FAMILIES: ReadonlySet<string> = new Set(['claude']);
+/** Families that speak the tool-less claude-CLI dialect (glanceWriterArgs).
+ *  zclaude joined 2026-12-04 (rung-2-dead wave): the claude CLI stays
+ *  operator-reserved/prefs-off, so without zclaude quick-ask rung 2 never
+ *  fired machine-wide. */
+export const GLANCE_WRITER_FAMILIES: ReadonlySet<string> = new Set(['claude', 'zclaude']);
 export const GLANCE_WRITER_CHAIN_MS = 20_000;
 const FAMILY_WRITER_MIN_MS = 3_000; // a family attempt needs at least this
 const GROQ_RESERVE_MS = 5_000; // kept back for the Groq fallback
@@ -55,7 +61,27 @@ export function glanceWriterEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     const v = base[key];
     if (typeof v === 'string') env[key] = v;
   }
+  // Secrets an AI CLI reads at launch (a wrapper such as zclaude.bat needs its API key).
+  for (const key of MEMBER_SECRET_ALLOWLIST) {
+    const v = base[key];
+    if (typeof v === 'string') env[key] = v;
+  }
   return env;
+}
+
+/**
+ * Parse a family CLI's `--output-format json` stdout. A wrapper (zclaude.bat)
+ * may echo banner lines first, so when the whole text is not JSON the LAST line
+ * that starts with '{' is tried. undefined when nothing parses.
+ */
+export function parseFamilyJsonOutput(stdout: string): unknown | undefined {
+  try { return JSON.parse(stdout.trim()); } catch { /* fall through to the last json line */ }
+  const lines = stdout.split('\n').map((l) => l.trim());
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith('{')) continue;
+    try { return JSON.parse(lines[i]); } catch { return undefined; }
+  }
+  return undefined;
 }
 
 function chainMs(): number {
@@ -114,6 +140,10 @@ type FamilyCall = { command: string; args: string[]; env: NodeJS.ProcessEnv; cwd
  * it (its own values win; fill-only for keys it lacks).
  */
 export function defaultFamilyRunner(c: FamilyCall): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
+  // Node >= 18.20.2 refuses to spawn a .bat/.cmd without a shell (EINVAL); the prompt stays on stdin.
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(c.command)) {
+    return createClaudeLabelerRunner(quoteCommandForShell(c.command), c.cwd, c.timeoutMs, c.args.map(quoteArg), c.env, { shell: true })(c.prompt);
+  }
   return createClaudeLabelerRunner(c.command, c.cwd, c.timeoutMs, c.args, c.env)(c.prompt);
 }
 
@@ -141,8 +171,8 @@ async function callToolLessWriter(
     return null;
   }
   try {
-    const parsed = JSON.parse(res.stdout.trim()) as { is_error?: unknown; result?: unknown };
-    if (parsed.is_error !== true && typeof parsed.result === 'string' && parsed.result.trim() !== '') {
+    const parsed = parseFamilyJsonOutput(res.stdout) as { is_error?: unknown; result?: unknown } | undefined;
+    if (parsed !== undefined && parsed !== null && parsed.is_error !== true && typeof parsed.result === 'string' && parsed.result.trim() !== '') {
       return parsed.result.trim();
     }
   } catch {

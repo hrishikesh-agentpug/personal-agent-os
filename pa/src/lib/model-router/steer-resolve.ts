@@ -28,6 +28,7 @@ import { paHome } from '../../paths.js';
 import { log } from '../log.js';
 import { profileRoot } from '../roots.js';
 import { readLaneDispatchFacts, type LaneDispatchFacts } from '../lane-engine/dispatch-facts.js';
+import { voiceInboxProgressLog } from '../voice-inbox-ledger.js';
 import type { RouteQueueEntry } from '../route-queue-drain.js';
 import {
   classifyNeedsDetailed,
@@ -52,6 +53,10 @@ export interface SteerResolveDeps {
    *  `readFactsFn` shape alone cannot inject the view, and without a view
    *  the steer_wait question is never even added to the ask.) */
   readInflightFn?: (entry: RouteQueueEntry) => Promise<InflightRunView[] | undefined>;
+  /** D4 (2026-12-09): the in-flight turn's newest work-step progress lines,
+   *  oldest first. Default: pa's ONE reader over the entry's conversation,
+   *  fenced to the entry task's tenant, minus the entry's own task. */
+  readProgressFn?: (entry: RouteQueueEntry) => Promise<readonly string[]> | readonly string[];
 }
 
 type SteerDecisionReason =
@@ -152,6 +157,19 @@ export async function resolveSteerAuto(
       INFLIGHT_VIEW_MAX,
     );
 
+    const readProgress = deps.readProgressFn ?? ((e: RouteQueueEntry): readonly string[] => {
+      const conv = typeof e.steer_conversation === 'string' ? e.steer_conversation.trim() : '';
+      if (conv === '') return [];
+      const own = String(e.task_id);
+      return voiceInboxProgressLog({ anchorTaskId: own, conversationId: conv, excludeTaskIds: [own] });
+    });
+    let progressLog: readonly string[] = [];
+    try {
+      progressLog = (await readProgress(entry)) ?? [];
+    } catch {
+      progressLog = [];
+    }
+
     asked = true;
     const { needs } = await (deps.classifyFn ?? classifyNeedsDetailed)({
       text: entry.text,
@@ -164,6 +182,7 @@ export async function resolveSteerAuto(
       // The candidates/currentInflight pattern: the field rides ONLY when the
       // view is non-empty — an empty view asks without the steer_wait block.
       ...(inflightView.length > 0 ? { currentInflight: inflightView } : {}),
+      ...(progressLog.length > 0 ? { progressLog } : {}),
       // Operator picks are settled WITHOUT asking (SPEC §0.1): the field is
       // schema-complete; this wave's ask sites always pass 'absent'.
       operatorSteerPick: 'absent',
@@ -187,6 +206,7 @@ export async function resolveSteerAuto(
           inflight: inflightView.length > 0,
           ...(needs?.steerWait ? { decision: needs.steerWait } : {}),
         },
+        ...(progressLog.length > 0 ? { progressLines: progressLog.length } : {}),
         reason: needs ? 'pwa-steer-auto' : 'pwa-steer-auto-degraded',
       });
     } catch {

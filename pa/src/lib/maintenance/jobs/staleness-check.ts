@@ -15,11 +15,22 @@ import { paHome } from '../../../paths.js';
 import { formatArchiveStamp } from '../../archive-files.js';
 import { STALL_RECORDS_ARCHIVE_SUFFIX, stallRecordsPath } from '../../stall.js';
 import { readLedger as defaultReadLedger, type MaintenanceLedger } from '../state.js';
+import { catalogContentHealth, readModelCatalogFile, modelCatalogPath } from '../../model-catalog.js';
 
 const MINUTE = 60_000;
 /** The z.ai peak billing window is exactly 4h (Mon-Fri 06:00-10:00 UTC,
  *  scheduler.ts:28-32); cost_tier: off_peak periodic skills defer during it. */
 const PEAK_WINDOW_MS = 4 * 3_600_000;
+
+/** Dedup keys whose alert body was already written to the log in this
+ *  process. The job runs every minute; the full text rides only the first row
+ *  per key, and later rows keep their slim context (2026-12-04 leftover). */
+const catalogAlertBodyLogged = new Set<string>();
+
+/** Test seam. */
+export function __resetCatalogAlertBodyLogForTests(): void {
+  catalogAlertBodyLogged.clear();
+}
 
 /** Transition-keyed dedup: the alert fires on a CHANGE of the stale-skill SET,
  *  not on every tick's hours-ago number. Exported so the test can assert
@@ -67,6 +78,41 @@ export function findStaleLedgerJobs(
     if (ageMs > LEDGER_FRESHNESS_STALE_MS) stale.push({ name: job.name, host: job.host, ageMs });
   }
   return stale.sort((a, b) => (a.host === b.host ? a.name.localeCompare(b.name) : a.host.localeCompare(b.host)));
+}
+
+/** The catalogue is written daily; two missed days means the job is broken,
+ *  disabled, or its host has not run — every model consumer is then reading a
+ *  stale lineup. 48h is deliberately generous: one missed idle-gated run is
+ *  not an incident, two in a row is. */
+export const MODEL_CATALOG_STALE_MS = 48 * 3_600_000;
+
+export type CatalogFreshnessStatus = 'fresh' | 'stale' | 'missing' | 'unreadable';
+
+export interface CatalogFreshness {
+  status: CatalogFreshnessStatus;
+  /** Age of `generatedAt`; null when the file is absent or unreadable. */
+  ageMs: number | null;
+}
+
+/**
+ * PURE. Classify the catalogue file's freshness.
+ *  - `exists === false`                      => 'missing'
+ *  - `catalog === null` or bad generatedAt   => 'unreadable'
+ *  - age > MODEL_CATALOG_STALE_MS            => 'stale'
+ *  - else                                    => 'fresh'
+ * A future `generatedAt` (clock skew) counts as fresh (age 0).
+ */
+export function catalogFreshness(
+  catalog: { generatedAt: string } | null,
+  exists: boolean,
+  nowMs: number,
+): CatalogFreshness {
+  if (!exists) return { status: 'missing', ageMs: null };
+  if (!catalog) return { status: 'unreadable', ageMs: null };
+  const at = Date.parse(catalog.generatedAt);
+  if (!Number.isFinite(at)) return { status: 'unreadable', ageMs: null };
+  const ageMs = Math.max(0, nowMs - at);
+  return { status: ageMs > MODEL_CATALOG_STALE_MS ? 'stale' : 'fresh', ageMs };
 }
 
 /** Transition-keyed like stalenessDedupKey: changes only when the stale SET changes. */
@@ -127,7 +173,7 @@ export const stalenessCheckJob: MaintenanceJob = {
   name: 'staleness-check',
   host: 'pa',
   everyMs: 1 * MINUTE,
-  description: "THE dead-man's switch for scheduled skills: alerts when a skill's last success is older than max(2x its cron interval, 30 min), skipping parked skills and widening for cost_tier: off_peak deferrals and for the idle deadline of run_when: idle skills. (skill-cadence-audit retired 2026-08-23 as a strictly-later duplicate.) Also pages Maintenance ledger stale when a declared job of either host has no ledger attempt or skip for 15 min, and drains stall-records.jsonl into the archive and the log (2026-09-16).",
+  description: "THE dead-man's switch for scheduled skills: alerts when a skill's last success is older than max(2x its cron interval, 30 min), skipping parked skills and widening for cost_tier: off_peak deferrals and for the idle deadline of run_when: idle skills. (skill-cadence-audit retired 2026-08-23 as a strictly-later duplicate.) Also pages Maintenance ledger stale when a declared job of either host has no ledger attempt or skip for 15 min, and drains stall-records.jsonl into the archive and the log (2026-09-16). Also pages 'Model catalogue is stale' / 'Model catalogue unavailable' when the model catalogue at ~/.pa/model-catalog.json is older than 48h, missing, or unreadable (2026-12-04). Pages 'Model catalogue has no usable lineup' when the file is fresh but no worker's lineup came from a live source, or it lists no worker.",
   destructive: false,
   shedWhenDegraded: true,
   targets: [],
@@ -231,12 +277,85 @@ export const stalenessCheckJob: MaintenanceJob = {
       }).catch(() => {});
     }
 
+    // Phase 2b — model catalogue freshness (operator directive 2026-12-04): the
+    // catalogue is the single source of truth for model metadata; a stopped writer
+    // must page, never stay silent.
+    const catalogPath = modelCatalogPath();
+    const catalogExists: boolean = (ctx as any).catalogExists ?? existsSync(catalogPath);
+    const catalogFile = (ctx as any).catalogFile !== undefined
+      ? (ctx as any).catalogFile
+      : (catalogExists ? readModelCatalogFile(catalogPath) : null);
+    const catalogState = catalogFreshness(catalogFile, catalogExists, now);
+    if (catalogState.status !== 'fresh') {
+      const ageHours = catalogState.ageMs === null ? null : Math.round(catalogState.ageMs / 3_600_000);
+      const title = catalogState.status === 'stale' ? 'Model catalogue is stale' : 'Model catalogue unavailable';
+      const body = catalogState.status === 'stale'
+        ? `The model catalogue has not been rewritten for ${ageHours}h (last written ${catalogFile!.generatedAt}). `
+          + 'The daily job `cli-model-catalog` rewrites it; until it runs, every model list that reads it is out of date. '
+          + 'Check `pa maintenance status` for `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.'
+        : `The model catalogue is ${catalogState.status} at ${catalogPath}. `
+          + 'The daily job `cli-model-catalog` rewrites it. Until it does, each reader uses its own older or built-in list instead: '
+          + 'the Models page shows the models declared in config and seen in past runs, the model router its shipped profiles, '
+          + 'the free stack its frozen chain floor, the Antigravity judge the CLI\'s own default, '
+          + 'and the opencode free-model picker stops with exit code 2. '
+          + 'Check `pa maintenance status` for `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.';
+      const catalogKey = 'model-catalog-' + catalogState.status;
+      const bodyLogged = !catalogAlertBodyLogged.has(catalogKey);
+      if (bodyLogged) catalogAlertBodyLogged.add(catalogKey);
+      log('warn', 'maintenance', `model catalogue ${catalogState.status}`, {
+        status: catalogState.status,
+        ageHours,
+        ...(bodyLogged ? { body } : {}),
+      });
+      await notifyUser(title, body, {
+        dedupKey: `model-catalog-${catalogState.status}`,
+        severity: 'error',
+      }).catch(() => {});
+    }
+
+    // Phase 2c — model catalogue content health (2026-12-04): a fresh
+    // `generatedAt` only says the job wrote a file. When no worker's lineup
+    // came from a live source, or the file lists no worker, the last run
+    // produced nothing usable and the JOB must be paged, not the file's age.
+    const catalogHealth = catalogState.status === 'fresh' && catalogFile
+      ? catalogContentHealth(catalogFile)
+      : null;
+    if (catalogHealth && catalogHealth.status === 'unusable') {
+      const shown = [...catalogHealth.stale, ...catalogHealth.broken];
+      const how = shown.length > 0
+        ? `no assistant's lineup came from a live source: ${shown.length} (${shown.join(', ')}) still show the last known lineup. `
+          + 'Every model list is out of date until the daily job succeeds. '
+        : 'it lists no assistant at all. ';
+      const body = `Today's model list was rewritten but ${how}`
+        + 'Check `pa maintenance status` for the job `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.';
+      const catalogKey = 'model-catalog-unusable';
+      const bodyLogged = !catalogAlertBodyLogged.has(catalogKey);
+      if (bodyLogged) catalogAlertBodyLogged.add(catalogKey);
+      log('warn', 'maintenance', 'model catalogue unusable', {
+        stale: catalogHealth.stale, broken: catalogHealth.broken, unverified: catalogHealth.unverified,
+        ...(bodyLogged ? { body } : {}),
+      });
+      await notifyUser('Model catalogue has no usable lineup', body, {
+        dedupKey: 'model-catalog-unusable',
+        severity: 'error',
+      }).catch(() => {});
+    }
+
     // Phase 3 — stall-evidence drain (C5/C11/C12, 2026-09-16).
     const drain = drainStallRecords(now);
 
     return {
       touched: alerts.length + staleJobs.length + drain.drained,
-      detail: { skills: alerts, staleJobs: staleJobs.map((s) => `${s.host}/${s.name}`), stallRecordsDrained: drain.drained },
+      detail: {
+        skills: alerts,
+        staleJobs: staleJobs.map((s) => `${s.host}/${s.name}`),
+        stallRecordsDrained: drain.drained,
+        catalog: {
+          status: catalogState.status,
+          ageHours: catalogState.ageMs === null ? null : Math.round(catalogState.ageMs / 3_600_000),
+          health: catalogHealth,
+        },
+      },
     };
   },
 };

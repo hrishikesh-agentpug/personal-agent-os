@@ -607,6 +607,34 @@ export function buildFeedbackFraming(ref: FeedbackRef): string {
   return `(operator feedback about voice-inbox ${target} ${ref.about}, "${title}")`;
 }
 
+/** Conversation fork (voice-inbox schema v30, 2026-12-07): the conversation
+ *  this turn's conversation was forked from. */
+export interface ForkRef {
+  from: string; // 'vi-<12 hex>' — the parent conversation's id
+  title: string | null; // conversation_meta.title of the parent
+}
+
+/** The fork turn's work order (2026-12-07): a fork is a NORMAL work order
+ *  whose parent conversation is shared history — never a problem report. It
+ *  rides ONLY inside the framing segment; the work-contract slot keeps the
+ *  standing order. One trailing space, like FEEDBACK_TURN_CONTRACT. Python
+ *  twin: FORK_TURN_CONTRACT in scripts/route_task.py, pinned byte-equal by
+ *  sync-twins.test.ts. */
+export const FORK_TURN_CONTRACT = (
+  "This conversation is a fork the operator opened from an earlier conversation. "
+  + "That conversation's record is shared history: treat what it already settled "
+  + "as settled, do not redo that work or re-ask what it already answers, and "
+  + "execute the operator's request as a normal work order. "
+)
+
+export function buildForkFraming(ref: ForkRef): string {
+  const title = ref.title === null
+    ? ''
+    : ref.title.replace(/\s+/g, ' ').trim().replace(/"/g, "'").slice(0, FEEDBACK_TITLE_MAX);
+  if (title.length === 0) return `(this conversation was forked by the operator from voice-inbox conversation ${ref.from})`;
+  return `(this conversation was forked by the operator from voice-inbox conversation ${ref.from}, "${title}")`;
+}
+
 /**
  * The target-topic entry's injection text (§7's route_task.py shape). Built
  * TS-side for the API reroute path — the worker-decision path builds the same
@@ -628,6 +656,7 @@ export function buildTargetInjectionText(input: {
    *  briefing; absent ⇒ '' (byte-identical to the pre-notes render). */
   notesDigest?: string;
   attachments?: readonly string[];
+  fork?: ForkRef;
   feedback?: FeedbackRef;
   /** Detection pre-computed on the UNCLAMPED request by a caller that clamps
    *  (buildTargetInjectionTextWithBriefing) — a clamped request could lose the
@@ -649,13 +678,18 @@ export function buildTargetInjectionText(input: {
   const dir = joinPath(input.repoRoot, 'projects', 'voice-inbox', 'scripts');
   const briefing = input.conversationBriefing ?? '';
   const notesDigest = input.notesDigest ?? '';
-  const isFeedback = input.feedback !== undefined
-    || (input.feedbackShaped ?? isFeedbackShapedText(input.requestText));
+  const isFeedback = input.fork === undefined
+    && (input.feedback !== undefined
+      || (input.feedbackShaped ?? isFeedbackShapedText(input.requestText)));
   // Feedback turn (2026-10-25, vi-c98d2401f334): framing carries the contract —
   // WITH the parenthetical when the explicit marker is set, bare otherwise —
   // and the work-contract slot swaps the standing execution order for the
   // diagnose-only contract. Both constants end in one trailing space.
-  const framing = input.feedback !== undefined
+  // Fork turn (schema v30, 2026-12-07): a fork's first turn carries the fork
+  // framing + FORK_TURN_CONTRACT in this slot and KEEPS the standing work order.
+  const framing = input.fork !== undefined
+    ? buildForkFraming(input.fork) + ' ' + FORK_TURN_CONTRACT
+    : input.feedback !== undefined
     ? buildFeedbackFraming(input.feedback) + ' ' + FEEDBACK_TURN_CONTRACT
     : (isFeedback ? FEEDBACK_TURN_CONTRACT : '');
   const attachments = input.attachments === undefined
@@ -717,6 +751,19 @@ export function buildTargetInjectionText(input: {
  */
 export function buildAnswerPointerText(input: { requestId: string; answerPointer: string }): string {
   return `Answer for ${input.requestId} is at ${input.answerPointer} — read it; never repeat its value in chat.`;
+}
+
+/** The answer-request ids a turn's text names through buildAnswerPointerText's
+ *  sentence — distinct, in order of appearance, at most `max`. The ONE parser
+ *  of that sentence; it sits beside its builder so a wording change moves both. */
+export function answerPointerRequestIds(text: string, max: number): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/Answer for (ir-[0-9a-f]{12}) is at /g)) {
+    const id = m[1]!;
+    if (!out.includes(id)) out.push(id);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 /** Shared tail of the attachments segment — a named const on BOTH sides (TS

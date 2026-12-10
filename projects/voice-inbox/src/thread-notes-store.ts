@@ -378,6 +378,49 @@ export function addNote(
   return tx.immediate();
 }
 
+/** A fork's starting notes, copied from its parent (voice-inbox schema v30,
+ *  2026-12-07). One transaction: a lineage note FIRST (automatic, pinned and
+ *  locked — no later refresh moves or removes it, and it always leads the
+ *  worker digest), then every ACTIVE note of the parent with its text, source,
+ *  edited, pinned and locked kept (the turn/ask ids are not: they belong to the
+ *  parent's rows), until the per-conversation cap. Dismissed notes and the
+ *  parent's Ask side thread are not copied. A conversation that already holds a
+ *  note is left untouched. Returns the number of parent notes copied. */
+export function seedForkNotes(
+  db: Db,
+  tenantId: string,
+  fromConversationId: string,
+  toConversationId: string,
+  lineageText: string,
+  now?: Date,
+): { copied: number } {
+  const text = validateNoteText(lineageText);
+  const ts = iso(now);
+  const tx = db.transaction((): { copied: number } => {
+    if (activeCount(db, tenantId, toConversationId) > 0) return { copied: 0 };
+    const insert = db.prepare(
+      `INSERT INTO conversation_notes
+         (note_id, tenant_id, conversation_id, text, source, edited, pinned, status,
+          source_task_id, source_ask_id, version, created_at, updated_at, locked)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, 1, ?, ?, ?)`,
+    );
+    const mint = (): string => 'cn-' + randomBytes(6).toString('hex');
+    insert.run(mint(), tenantId, toConversationId, text, 'auto', 0, 1, ts, ts, 1);
+    let copied = 0;
+    for (const n of listNotes(db, tenantId, fromConversationId)) {
+      if (activeCount(db, tenantId, toConversationId) >= NOTES_ACTIVE_MAX) break;
+      insert.run(
+        mint(), tenantId, toConversationId, n.text, n.source,
+        n.edited ? 1 : 0, n.pinned ? 1 : 0, ts, ts, n.locked ? 1 : 0,
+      );
+      copied += 1;
+    }
+    rebuildDigest(db, tenantId, toConversationId, now);
+    return { copied };
+  });
+  return tx();
+}
+
 export function editNote(
   db: Db,
   tenantId: string,

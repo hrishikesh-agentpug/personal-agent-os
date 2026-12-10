@@ -645,6 +645,17 @@ describe('phase B — a carry replaces the ask at the seam', () => {
     assert.ok(!('confidence' in bare.decision), 'an unasked placement is an absent key, never a guess');
   });
 
+  it('P2: a carry ignores leadText and progressLog', async () => {
+    const plain = await run(withCarry(CARRY), ROUTED, LIVE);
+    const extra = await run(
+      Object.assign(withCarry(CARRY), { leadText: 'x', progressLog: ['y'] }),
+      ROUTED,
+      LIVE,
+    );
+    assert.equal(extra.asked, 0, 'the routeTurn seam is never called on a carry');
+    assert.deepEqual(extra.decision, plain.decision);
+  });
+
   it('DD4: an uncarried turn still asks exactly once and carries no label', async () => {
     const plain = await run({}, ROUTED, LIVE);
     assert.equal(plain.asked, 1, 'no carry -> the ask runs exactly as it did in phase A');

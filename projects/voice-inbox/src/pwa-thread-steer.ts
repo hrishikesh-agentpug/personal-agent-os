@@ -25,7 +25,7 @@ import { openLedger, tenantRoleCached } from './ledger.js';
 // consuming pa/dist values) — the route-line tenant stamp is the role
 // discriminator, resolved fail-closed via vi's own `tenantRoleCached`.
 import { laneStoreKeyFor, PWA_LANE_STORE_KEY_RE } from '../../../pa/dist/src/lib/lane-engine/lane-key.js';
-import { firePwaRecords, pumpPwaThreads, pwaLeanText, type PwaThreadDeps } from './pwa-thread-adapter.js';
+import { firePwaRecords, markRedirect, pumpPwaThreads, pwaLeanText, withRedirect, type PwaThreadDeps } from './pwa-thread-adapter.js';
 import { laneResource } from './channel-engine-lanes.js';
 
 /** The drain's parsed entry shape (structural — pa's RouteQueueEntry is
@@ -291,6 +291,8 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
       return { settled: false, outcome: 'not-yet', resource, reason: 'no pwa lane resolvable for this steer' };
     }
     const conversationId = /^vi-[0-9a-f]{12}$/.test(conv) ? conv : undefined;
+    // An answer to a pending question is not a redirect.
+    const redirectId = entry.steer_mode === 'answer' ? undefined : entry.task_id;
     const store = deps.thread.store;
     const records = await store.listThreads(laneKey);
     // The ledger's resource names the record the dispatch identity (state.workerDispatchId)
@@ -427,12 +429,12 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
                 await store.updateThread(laneKey, fresh.id, {
                   // goal UNTOUCHED — the resume turn carries the raw inputs.
                   voiceTaskIds: taskIdsFor(deps, entry, [...(fresh.voiceTaskIds ?? []), ...drained.flatMap((r) => r.voiceTaskIds ?? [])]),
-                  pwa: {
+                  pwa: withRedirect({
                     ...(fresh.pwa ?? {}),
                     steer: 'interrupt',
                     ...(entry.q_id !== undefined ? { qId: String(entry.q_id) } : {}),
                     queuedTs: entry.ts ?? new Date().toISOString(),
-                  },
+                  }, entry.task_id),
                 });
                 const refire = await store.getThread(laneKey, fresh.id);
                 if (refire !== undefined && refire.status === 'running') firePwaRecords(laneKey, [refire], deps.thread);
@@ -457,12 +459,12 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
               goal,
               voiceTaskIds: taskIdsFor(deps, entry, [...(fresh.voiceTaskIds ?? []), ...drained.flatMap((r) => r.voiceTaskIds ?? [])]),
               ...(foldConv !== undefined ? { conversationId: foldConv } : {}),
-              pwa: {
+              pwa: withRedirect({
                 ...(fresh.pwa ?? {}),
                 steer: 'interrupt',
                 ...(entry.q_id !== undefined ? { qId: String(entry.q_id) } : {}),
                 queuedTs: entry.ts ?? new Date().toISOString(),
-              },
+              }, entry.task_id),
             });
             const refire = await store.getThread(laneKey, fresh.id);
             if (refire !== undefined && refire.status === 'running') firePwaRecords(laneKey, [refire], deps.thread);
@@ -510,6 +512,7 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
           woke = undefined;
         }
         if (woke !== undefined) {
+          await markRedirect(deps.thread, laneKey, woke.threadId, redirectId);
           log('info', `pwa steer woke ${woke.threadId} (${woke.mode})`, {
             lane: laneKey,
             thread: woke.threadId,
@@ -549,11 +552,23 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
     //    kill arm now takes the fallback when the record's own identity proves
     //    it; only the unprovable residue reaches this arm).
     if (runningRec !== undefined && runningMatchesConv) {
-      // Idempotent redelivery: this task already rode the record — never queue twice.
-      if (typeof entry.task_id === 'string' && entry.task_id !== '' && (runningRec.voiceTaskIds ?? []).includes(entry.task_id)) {
+      const textToQueue = pwaLeanText(entry) ?? entry.text;
+      if (entry.steer_mode === 'answer') {
+        // An answer carries the ASKING task's id, which the running record already
+        // holds, so the task-id guard below would drop it. Dedupe by exact text instead.
+        if (runningRec.pendingInput.includes(textToQueue.trim())) {
+          return { settled: true, outcome: 'queued-into-lane', resource };
+        }
+        log('info', `pwa answer steer appends to the running record ${runningRec.id} (asking task already rides it)`, {
+          lane: laneKey,
+          thread: runningRec.id,
+        });
+      } else if (typeof entry.task_id === 'string' && entry.task_id !== '' && (runningRec.voiceTaskIds ?? []).includes(entry.task_id)) {
+        // Idempotent redelivery: this task already rode the record, never queue twice.
         return { settled: true, outcome: 'queued-into-lane', resource };
       }
-      const textToQueue = pwaLeanText(entry) ?? entry.text;
+      // Marked BEFORE the input lands, so a drain can never see the words unmarked.
+      await markRedirect(deps.thread, laneKey, runningRec.id, redirectId);
       const queued = await store.queueThreadInput(laneKey, runningRec.id, textToQueue);
       if (queued.ok) {
         const cap = deps.thread.store.threadStoreConfig().maxVoiceTaskIds;
@@ -593,14 +608,14 @@ export async function steerIntoPwaThreads(entry: PwaRouteEntry, deps: PwaThreadS
       voiceTaskIds: taskIdsFor(deps, entry),
       ...(conversationId !== undefined ? { conversationId } : {}),
       startQueued: true,
-      pwa: {
+      pwa: withRedirect({
         ...(entry.q_id !== undefined ? { qId: String(entry.q_id) } : {}),
         queuedTs: entry.ts ?? new Date().toISOString(),
         steer: 'queue',
         // Contract v8 (unified-lean-resumes): the route line's lean payload, kept
         // so a claim-time continuation wakes the incumbent with it, not the full goal.
         ...(pwaLeanText(entry) !== undefined ? { leanGoal: pwaLeanText(entry) } : {}),
-      },
+      }, redirectId),
     });
     if (!created.ok) return { settled: false, outcome: 'not-yet', resource, reason: created.reason };
     await pumpPwaThreads(laneKey, deps.thread);

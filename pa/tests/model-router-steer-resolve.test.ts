@@ -84,6 +84,8 @@ function harness(opts: {
     verdict: opts.verdict,
     loadPaConfigFn: (async () => ({ model_router: config as never })) as SteerResolveDeps['loadPaConfigFn'],
     classifyFn: classify,
+    // D4: never read the ambient PA_HOME's ledger unless a test says so.
+    readProgressFn: () => [],
     readFactsFn: (async () => (opts.facts === undefined ? undefined : { ...opts.facts })) as SteerResolveDeps['readFactsFn'],
     ...(opts.views !== undefined
       ? {
@@ -116,6 +118,17 @@ afterEach(async () => {
 });
 
 describe('resolveSteerAuto (the drain ask, SPEC §0.7)', () => {
+  it('P3: a throwing progress reader degrades to no progress', async () => {
+    const h = harness({ facts: FACTS, views: [{ id: 't-1', title: 'running work', status: 'running' }], verdict: 'steer' });
+    h.readProgressFn = () => { throw new Error('boom'); };
+    const v = await resolveSteerAuto(entry(), h);
+    assert.equal(v, 'interrupt', 'the verdict still resolves');
+    assert.equal(h.asks.length, 1);
+    assert.equal('progressLog' in h.asks[0]!, false, 'no progressLog key reaches the classifier');
+    const lines = await shadowLines();
+    assert.equal('progressLines' in lines[0]!, false, 'no progressLines on the shadow line');
+  });
+
   it('config block ABSENT ⇒ undefined, NO ask, NO shadow line', async () => {
     const h = harness({ config: null, facts: FACTS, verdict: 'steer' });
     const v = await resolveSteerAuto(entry(), h);

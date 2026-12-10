@@ -241,7 +241,7 @@ async function paletteApi(): Promise<PaletteHarness> {
   const AsyncFunction = Object.getPrototypeOf(async function () { /* noop */ }).constructor as FunctionConstructor;
   const factory = new AsyncFunction(
     'document', 'h', 'api', 'crypto', 'commandIcon', 'showNotice', 'armSheetKeyboard', 'clientLogSendNow',
-    `let sheetEl = null, scrimEl = null, sheetTrigger = null, sheetKeyHandler = null;\n` +
+    `let sheetEl = null, scrimEl = null, sheetTrigger = null, sheetKeyHandler = null, preservedComposerEl = null;\n` +
     // closeSheet's composer guard (2026-10-24 unified composer) reads these —
     // a plain commands sheet leaves both empty, exactly like a quiet page.
     `const state = { composer: null }; let composerUi = null;\n` +

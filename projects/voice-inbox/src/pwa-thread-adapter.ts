@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { paHome, voiceInboxDir } from './config.js';
 import { TERMINAL_TASK_STATES, openLedger, tenantRoleCached } from './ledger.js';
 import { laneResource } from './channel-engine-lanes.js';
+import { answerTurnPaths, readAnswerTurn } from './answer-resume.js';
 import { isSameJobGoal } from './samejob-guard.js';
 import { repoRootFromModule } from './repo-root.js';
 import { resolvePythonCommand } from './python-command.js';
@@ -85,6 +86,48 @@ export function jobFromRecord(key: string, rec: ThreadRecord): LaneDispatch {
     ...(rec.pwa?.resume !== undefined ? { resume: rec.pwa.resume } : {}),
     ...(rec.conversationId !== undefined ? { conversation_id: rec.conversationId } : {}),
   };
+}
+
+type PwaFields = NonNullable<ThreadRecord['pwa']>;
+
+/** Redirect task ids kept on a record (rapid redirects merge into one turn). */
+const REDIRECT_IDS_KEPT = 10;
+
+function redirectIdsOf(pwa: ThreadRecord['pwa']): string[] {
+  const ids = (pwa as { redirectTaskIds?: unknown } | undefined)?.redirectTaskIds;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+}
+
+/** `pwa` with one more redirect task id. `pwa.steer` cannot mark the turn: it
+ *  is never cleared, so later ordinary turns of the record still carry it. */
+export function withRedirect(pwa: ThreadRecord['pwa'], taskId: unknown): PwaFields {
+  if (typeof taskId !== 'string' || taskId === '') return pwa ?? {};
+  const redirectTaskIds = [...redirectIdsOf(pwa).filter((id) => id !== taskId), taskId].slice(-REDIRECT_IDS_KEPT);
+  return { ...(pwa ?? {}), redirectTaskIds } as PwaFields;
+}
+
+/** Stamp the redirect onto an existing record. Never throws: a failed stamp
+ *  only means the turn reuses the stored routing decision. */
+export async function markRedirect(d: PwaThreadDeps, key: string, recId: string, taskId: unknown): Promise<void> {
+  try {
+    const rec = await d.store.getThread(key, recId);
+    if (rec !== undefined) await d.store.updateThread(key, recId, { pwa: withRedirect(rec.pwa, taskId) });
+  } catch (err) {
+    d.log('warn', `redirect mark failed: ${(err as Error).message}`, { key, thread: recId });
+  }
+}
+
+/** True while this dispatch applies a redirect: it takes a redirect item, or a
+ *  redirect task the record holds is still open (so a retry stays a redirect
+ *  and a turn after its answer does not). A redirect task waiting on its own
+ *  question is not open here: a later ordinary turn of the record (a new
+ *  prompt with its own route-line carry) must keep that carry. */
+function isRedirectTurn(rec: ThreadRecord): boolean {
+  const items = (rec.pendingItems ?? []).filter((i) => i.kind === 'redirect' && i.takenRunSeq !== undefined);
+  if (items.some((i) => i.takenRunSeq === rec.runSeq)) return true;
+  const held = new Set(rec.voiceTaskIds ?? []);
+  const ids = [...redirectIdsOf(rec.pwa).filter((id) => held.has(id)), ...items.flatMap((i) => i.taskIds)];
+  return selectResumableTaskIds(ids).length > 0;
 }
 
 /** Follow-ups v2: the turn text for follow-up items on a record with no
@@ -256,7 +299,7 @@ async function spawnLedgerScript(
       } catch {
         /* already dead */
       }
-      log('warn', `${what} for ${taskId} wedged past 30s — killed`, { task_id: taskId, resource });
+      log('warn', `${what} for ${taskId} wedged past 30s — killed`, { task_id: taskId, resource, phase: 'ledger-write' });
     }, RESUME_SPAWN_KILL_MS);
     timer.unref?.();
     try {
@@ -609,6 +652,23 @@ ${laneDeps.pa.oneTurnContract(turnIds)}`
       if (input.mode === 'resumed' && input.drainedText !== '' && resume === undefined && itemsThisTurn) {
         job = { ...job, text: composeSessionlessTurn(input.rec.goal, input.rec.lastResult, input.drainedText) };
       }
+      if (isRedirectTurn(input.rec)) {
+        job = { ...job, redirect: input.mode === 'resumed' ? { drained: input.drainedText } : {} };
+      }
+      // Answer turns re-route like redirects (operator, 2026-12-09): the
+      // signal is read from THIS turn's own text — the drained input when
+      // resumed, the goal when fresh — so it cannot outlive the turn.
+      const answerTurn = readAnswerTurn(
+        input.mode === 'resumed' ? input.drainedText : input.rec.goal,
+        input.rec.voiceTaskIds ?? [],
+        answerTurnPaths(laneDeps.voiceInboxDir ?? voiceInboxDir()),
+      );
+      if (answerTurn?.kind === 'answer') {
+        job = { ...job, answer: { leadText: answerTurn.leadText } };
+        log('info', `answer turn asks the routing brain afresh for ${key} (${answerTurn.requestIds.length} answer(s))`, { key });
+      } else if (answerTurn?.kind === 'auth') {
+        log('info', `answer turn keeps the stored decision for ${key} (a sign-in or secret answer)`, { key });
+      }
       const prepared = await prepareLaneDispatch(job, laneDeps, log, resume, retry);
       const preparedGetEnv = prepared.options.getEnv as ((w: { name: string }) => Record<string, string | undefined> | undefined) | undefined;
       const observedGetEnv = d.engine.observeHopEnv(key, input.rec.id, preparedGetEnv);
@@ -830,6 +890,7 @@ async function claimTimeContinuation(key: string, rec: ThreadRecord, d: PwaThrea
     return false;
   }
   if (woke === undefined) return false;
+  for (const id of redirectIdsOf(rec.pwa)) await markRedirect(d, key, woke.threadId, id);
   log('info', `claim-time continuation woke ${woke.threadId} (${woke.mode})`, {
     key,
     thread: woke.threadId,
@@ -1141,6 +1202,7 @@ export async function enqueueRouteRecord(entry: ExecutorRouteEntry, d: PwaThread
         ...(entry.ts !== undefined ? { queuedTs: entry.ts } : {}),
       });
       if (cont !== undefined) {
+        if (entry.steer_mode !== undefined && entry.steer_mode !== 'answer') await markRedirect(d, key, cont.threadId, entry.task_id);
         d.log('info', `conversation continued into ${cont.threadId} (${cont.mode})`, {
           key,
           thread: cont.threadId,
@@ -1249,7 +1311,7 @@ if (d.durability) {
         voiceTaskIds: deduped,
         ...(conversationId !== undefined ? { conversationId } : {}),
         startQueued: true,
-        pwa: {
+        pwa: withRedirect({
           ...(entry.q_id !== undefined ? { qId: String(entry.q_id) } : {}),
           ...(entry.ts !== undefined ? { queuedTs: entry.ts } : {}),
           ...(entry.steer_mode !== undefined ? { steer: 'deadline' as const } : {}),
@@ -1257,7 +1319,7 @@ if (d.durability) {
           ...(priorSessionPath !== undefined ? { priorSessionPath } : undefined),
           ...(entry.resume !== undefined ? { resume: entry.resume } : {}),
           ...(pwaLeanText(entry) !== undefined ? { leanGoal: pwaLeanText(entry) } : {}),
-        },
+        }, entry.steer_mode !== 'answer' && entry.steer_mode !== undefined ? entry.task_id : undefined),
       });
       if (!created.ok) throw new Error(`lane record rejected for ${key}: ${created.reason}`);
       // Cancel covering records and signal interrupt. Signal only a record the
@@ -1289,7 +1351,7 @@ if (d.durability) {
     voiceTaskIds: deduped,
     ...(conversationId !== undefined ? { conversationId } : {}),
     startQueued: true,
-    pwa: {
+    pwa: withRedirect({
       ...(entry.q_id !== undefined ? { qId: String(entry.q_id) } : {}),
       ...(entry.ts !== undefined ? { queuedTs: entry.ts } : {}),
       ...(entry.steer_mode !== undefined ? { steer: 'deadline' as const } : {}),
@@ -1300,7 +1362,7 @@ if (d.durability) {
       // incumbent instead, so its stamp rides the wake arm's patch).
       ...(entry.resume !== undefined ? { resume: entry.resume } : {}),
       ...(pwaLeanText(entry) !== undefined ? { leanGoal: pwaLeanText(entry) } : {}),
-    },
+    }, entry.steer_mode !== 'answer' && entry.steer_mode !== undefined ? entry.task_id : undefined),
   });
   if (!created.ok) throw new Error(`lane record rejected for ${key}: ${created.reason}`);
   await pumpPwaThreads(key, d);

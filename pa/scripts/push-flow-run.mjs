@@ -49,7 +49,7 @@ const MIN = 60_000;
 /** Step caps in minutes (spec 2.8). `flow.caps` in config overrides single entries. */
 export const BASE_CAPS_MIN = {
   precheck: 2, env: 1, power: 1, disk: 1, lock: 15, status: 1, worktree: 5, install: 15, gate: 120,
-  privacy: 10, ci: 30, promote: 5, pullback: 15, report: 2,
+  privacy: 120, ci: 30, promote: 5, pullback: 15, report: 2,
 };
 export const FIX_CAPS_MIN = {
   fixwt: 5, fix: 45, fixcheck: 1, verify: 20, fixcommit: 1, fixgate: 45, fixpublish: 30, fixci: 30,

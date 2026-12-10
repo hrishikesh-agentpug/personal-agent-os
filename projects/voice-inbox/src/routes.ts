@@ -55,6 +55,7 @@ import {
   type PassDoorDeps,
 } from './pass-door.js';
 import { CONFIG_DEFAULTS, commandAuditLogPath, paHome, splitTopicKey, type VoiceInboxConfig } from './config.js';
+import { resolvePythonCommand } from './python-command.js';
 import {
   appendRouteEntry,
   buildAttachmentsSegment,
@@ -73,6 +74,7 @@ import {
 import {
   buildTargetInjectionTextWithBriefing,
   ledgerPathOf,
+  lookupLine,
 } from './conversation-briefing.js';
 import { answerAndResume, type AnswerInput } from './answer-resume.js';
 import { conversationIsBusy, conversationLaneKey, type FollowupActionName, type FollowupEngine } from './followup-engine.js';
@@ -94,6 +96,7 @@ import {
   listNotes,
   notesSummary,
   searchNotes,
+  seedForkNotes,
 } from './thread-notes-store.js';
 import { clearDoneTodos, createTodo, deleteTodo, listTodos, setTodo, TodoError } from './todos.js';
 import { kickEngine } from './bridge-writer.js';
@@ -122,8 +125,10 @@ import {
   DEVICE_OS_PATTERN,
   DEVICE_TIMEZONE_PATTERN,
   CLIENT_REQUEST_ID_PATTERN,
+  CONVERSATION_TITLE_MAX,
   conversationsContainingTaskIds,
   findTaskByClientRequestId,
+  forkRefOf,
   getConversationMeta,
   getInputRequest,
   getTask,
@@ -139,15 +144,19 @@ import {
   TERMINAL_TASK_STATES,
   listInputRequests,
   listCancellableTasks,
+  listArmedScheduledCallbacks,
+  clearConversationScheduledCallbacks,
   listRecentConversations,
   listRetryableFailures,
   listTasks,
   mintAttachmentDownloadToken,
   mintConversationShare,
+  renameConversation,
   revokeConversationShare,
   resolveAttachmentDownloadToken,
   resolveConversationShareToken,
   getActiveConversationShare,
+  seedForkConversation,
   setConversationMeta,
   setConversationPinned,
   setConversationViewed,
@@ -1012,6 +1021,10 @@ export interface RouteDeps {
    * undefined (the real JWKS source, boot floor and secrets.env client id
    * are used). */
   passDoor?: Partial<Pick<PassDoorDeps, 'googleKeys' | 'bootSec' | 'readClientId'>>;
+  /** Conversation cancel (brief 02): test seam for cancelling a condition-resume
+   *  arm (`cr-XXXXXXXX`). When provided it replaces the real
+   *  `condition_resume.py resolve … cancelled` spawn; fail-open either way. */
+  cancelScheduledFn?: (crId: string) => Promise<void>;
 }
 
 export const UNAUTHORIZED = { ok: false, error: 'unauthorized' } as const;
@@ -2587,6 +2600,13 @@ export function createRouter(deps: RouteDeps): Router {
         if (method !== 'POST') return errorBody(405, 'method not allowed');
         return conversationPinHandler(tenant, rest[1], asObject(req.body));
       }
+      // Conversation rename (schema v30, 2026-12-07): POST /conversations/:id/title —
+      // the ONLY writer of an operator-given title, authenticated and
+      // tenant-scoped like its siblings. POST only — any other method is a 405.
+      if (rest.length === 3 && rest[2] === 'title') {
+        if (method !== 'POST') return errorBody(405, 'method not allowed');
+        return conversationTitleHandler(tenant, rest[1], asObject(req.body));
+      }
       // Conversation Notes + Ask side thread (schema v28, 2026-11-30).
       if (rest.length >= 3 && rest.length <= 5 && (rest[2] === 'notes' || rest[2] === 'asks')) {
         return notesRoute(req, tenant, rest);
@@ -3200,6 +3220,10 @@ export function createRouter(deps: RouteDeps): Router {
     // ignored (degrade, never a 400).
     let shellRaw: string | undefined;
     let feedbackAbout: string | undefined;
+    // Conversation forks (schema v30, 2026-12-07): the parent conversation and
+    // the operator's title for the fork.
+    let forkOf: string | undefined;
+    let forkTitle: string | undefined;
     // P6: the client's layout hint. `surfaceRaw` holds whatever arrived on
     // either body shape; `surface` holds it only after the allowlist below.
     let surfaceRaw: string | undefined;
@@ -3335,6 +3359,13 @@ export function createRouter(deps: RouteDeps): Router {
         const value = feedbackPart.data.toString('utf8').trim();
         if (value.length > 0) feedbackAbout = value;
       }
+      const forkOfPart = parts.find((p) => p.name === 'fork_of');
+      if (forkOfPart) {
+        const value = forkOfPart.data.toString('utf8').trim();
+        if (value.length > 0) forkOf = value;
+      }
+      const forkTitlePart = parts.find((p) => p.name === 'fork_title');
+      if (forkTitlePart) forkTitle = forkTitlePart.data.toString('utf8');
       // P6: a plain value part, not a file part — the strayFilePart check
       // above only rejects unexpected FILE parts, so an older shell that
       // sends no surface part is still a valid request.
@@ -3418,6 +3449,20 @@ export function createRouter(deps: RouteDeps): Router {
           return errorBody(400, 'feedback_about must be a "vi-<12 hex>" task or conversation id');
         }
         feedbackAbout = feedbackAboutRaw;
+      }
+      const forkOfRaw = body['fork_of'];
+      if (forkOfRaw !== undefined && forkOfRaw !== null && forkOfRaw !== '') {
+        if (typeof forkOfRaw !== 'string') {
+          return errorBody(400, 'fork_of must be a "vi-<12 hex>" conversation id');
+        }
+        forkOf = forkOfRaw;
+      }
+      const forkTitleRaw = body['fork_title'];
+      if (forkTitleRaw !== undefined && forkTitleRaw !== null) {
+        if (typeof forkTitleRaw !== 'string') {
+          return errorBody(400, 'fork_title must be text of 1 to 60 characters');
+        }
+        forkTitle = forkTitleRaw;
       }
       const surfaceValue = body['surface'];
       if (surfaceValue !== undefined && surfaceValue !== null && surfaceValue !== '') {
@@ -3511,6 +3556,32 @@ export function createRouter(deps: RouteDeps): Router {
       return errorBody(404, 'not found');
     }
 
+    // Conversation forks (schema v30, 2026-12-07): POST /tasks opens a NEW
+    // conversation from an existing one. A fork is never a reply (`continues`)
+    // and never a feedback capture, and its parent must be a conversation ROOT
+    // of THIS tenant with at least one visible turn. Everything is checked
+    // before any row exists.
+    if (forkOf !== undefined && !/^vi-[0-9a-f]{12}$/.test(forkOf)) {
+      return errorBody(400, 'fork_of must be a "vi-<12 hex>" conversation id');
+    }
+    if (forkOf !== undefined && (continuesId !== undefined || feedbackAbout !== undefined)) {
+      return errorBody(400, 'fork_of cannot be combined with continues or feedback_about');
+    }
+    if (forkTitle !== undefined && forkOf === undefined) {
+      return errorBody(400, 'fork_title requires fork_of');
+    }
+    if (forkOf !== undefined && (typeof forkTitle !== 'string'
+      || forkTitle.trim().length < 1 || forkTitle.trim().length > CONVERSATION_TITLE_MAX)) {
+      return errorBody(400, 'fork_title must be text of 1 to 60 characters');
+    }
+    if (forkOf !== undefined) {
+      const parentRoot = getTask(deps.db, tenant.tenant_id, forkOf);
+      if (!parentRoot || parentRoot.conversation_id !== forkOf
+        || listVisibleConversationTasks(deps.db, tenant.tenant_id, forkOf).length === 0) {
+        return errorBody(404, 'not found');
+      }
+    }
+
     // §3.2/D2: the explicit "reply into this thread" path — allowed into ANY
     // conversation, terminal included. `continues` names a task id in the
     // target conversation; the new task inherits that conversation (the
@@ -3602,6 +3673,29 @@ export function createRouter(deps: RouteDeps): Router {
       } catch {
         /* the conversation-default write is best-effort; the turn's own
            snapshot (manualSelectOverride) is already committed */
+      }
+    }
+    if (forkOf !== undefined) {
+      // Schema v30: lineage, the operator's title, the parent's recap and the
+      // parent's notes — all before the route entry exists, so routing never
+      // sees a fork without its seed. The lineage note carries the parent's
+      // full-record lookup line, so every later turn of the fork can read it.
+      try {
+        const nowDate = (deps.now ?? (() => new Date()))();
+        const role = tenantRoleCached(deps.db, tenant.tenant_id);
+        const parentTitle = (getConversationMeta(deps.db, tenant.tenant_id, forkOf)?.title ?? '').trim().replace(/"/g, "'");
+        seedForkConversation(
+          deps.db, tenant.tenant_id, task.task_id,
+          { from: forkOf, title: forkTitle as string }, nowDate.toISOString(),
+        );
+        seedForkNotes(
+          deps.db, tenant.tenant_id, forkOf, task.task_id,
+          `**Forked from:** ${parentTitle !== '' ? `"${parentTitle}"` : `conversation ${forkOf}`}. `
+            + lookupLine(forkOf, ledgerPathOf(deps.db), role, tenant.tenant_id).trim(),
+          nowDate,
+        );
+      } catch (e) {
+        return ledgerErrorResponse(e);
       }
     }
     let followupRow: FollowupRow | undefined;
@@ -4084,6 +4178,7 @@ export function createRouter(deps: RouteDeps): Router {
     const share = getActiveConversationShare(deps.db, tenant.tenant_id, conversationId);
     const latestTask = getTask(deps.db, tenant.tenant_id, summary.latest_task_id);
     const liveTaskIds = await liveBackgroundTaskIds();
+    const fork = forkRefOf(deps.db, tenant.tenant_id, conversationId);
     return json({
       ok: true,
       conversation: {
@@ -4098,6 +4193,8 @@ export function createRouter(deps: RouteDeps): Router {
         // omitted) when this thread carries no feedback_about, matching
         // publicConversationSummary's list-endpoint shape.
         feedback: summary.feedback_about === null ? undefined : resolveFeedbackRef(deps.db, tenant.tenant_id, summary.feedback_about),
+        // Schema v30 (2026-12-07): the fork's lineage — the origin banner's data; omitted for a non-fork.
+        ...(fork !== undefined ? { fork } : {}),
         // Operator model select (v24, 2026-11-13): the conversation's LIVE
         // pick (raw JSON-TEXT through pa's ONE parser, fail-open null). The
         // per-turn frozen snapshot rides each task entry via publicTask's
@@ -4265,6 +4362,38 @@ export function createRouter(deps: RouteDeps): Router {
     } catch (e) {
       return ledgerErrorResponse(e);
     }
+  }
+
+  /** POST /conversations/:id/title (schema v30, conversation rename,
+   *  2026-12-07): the ONLY writer of an operator-given title. An unknown
+   *  conversation in THIS tenant (a cross-tenant id answers the same 404) is
+   *  checked before any body work — the pin endpoint's order. A changed title
+   *  on a conversation with a finished turn also queues the summary-line
+   *  refresh (the notes engine's job). */
+  function conversationTitleHandler(
+    tenant: { tenant_id: string },
+    conversationId: string,
+    body: Record<string, unknown> | null
+  ): ApiResponse {
+    if (listVisibleConversationTasks(deps.db, tenant.tenant_id, conversationId).length === 0) {
+      return errorBody(404, 'not found');
+    }
+    if (body === null) return errorBody(400, 'invalid json');
+    const raw = body['title'];
+    if (typeof raw !== 'string' || raw.trim().length < 1 || raw.trim().length > CONVERSATION_TITLE_MAX) {
+      return errorBody(400, 'title must be text of 1 to 60 characters');
+    }
+    const result = renameConversation(
+      deps.db,
+      tenant.tenant_id,
+      conversationId,
+      raw,
+      (deps.now ?? (() => new Date()))().toISOString()
+    );
+    if (result.changed && result.summaryRefresh === 'queued') {
+      deps.notesEngine?.requestSummaryRefresh(tenant.tenant_id, conversationId);
+    }
+    return json({ ok: true, changed: result.changed, title: result.title, summary_refresh: result.summaryRefresh });
   }
 
   /** The conversation's pick, PARSED for a payload: the raw JSON-TEXT through
@@ -4550,6 +4679,54 @@ export function createRouter(deps: RouteDeps): Router {
    *  requested only for a task whose pre-cancel state was running or
    *  awaiting_input — a failed row's worker identity is history and must never
    *  aim a kill. Idempotent. */
+  /** Cancel one condition-resume arm (`cr-XXXXXXXX`) so it cannot fire after
+   *  the operator stopped the conversation. Fail-open: never throws. With the
+   *  `cancelScheduledFn` test seam it replaces the real spawn. Otherwise, only
+   *  when `<PA_HOME>/condition-resume/<crId>.json` AND
+   *  `<repoRoot>/projects/reminders/condition_resume.py` exist, spawn
+   *  `condition_resume.py resolve --id <crId> --outcome cancelled`, 15 s cap. */
+  async function cancelConditionResumeArm(crId: string): Promise<void> {
+    if (!/^cr-[0-9a-f]{8}$/.test(crId)) return;
+    if (deps.cancelScheduledFn) {
+      try {
+        await deps.cancelScheduledFn(crId);
+      } catch {
+        /* fail-open */
+      }
+      return;
+    }
+    try {
+      const crStatePath = join(paHome(), 'condition-resume', `${crId}.json`);
+      const scriptPath = join(deps.repoRoot, 'projects', 'reminders', 'condition_resume.py');
+      if (!existsSync(crStatePath) || !existsSync(scriptPath)) return;
+      await new Promise<void>((resolvePromise) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          resolvePromise();
+        };
+        try {
+          const child = spawn(
+            resolvePythonCommand(),
+            [scriptPath, 'resolve', '--id', crId, '--outcome', 'cancelled', '--note', 'Cancelled by operator'],
+            { windowsHide: true, stdio: 'ignore' }
+          );
+          timer = setTimeout(done, 15_000);
+          timer.unref?.();
+          child.on('close', done);
+          child.on('error', done);
+        } catch {
+          done();
+        }
+      });
+    } catch {
+      /* fail-open */
+    }
+  }
+
   async function conversationCancelHandler(
     tenant: { tenant_id: string },
     conversationId: string
@@ -4573,6 +4750,13 @@ export function createRouter(deps: RouteDeps): Router {
         : false;
       tasks.push({ task_id: target.task_id, outcome: 'cancelled', stop_requested: stopRequested });
     }
+    // Scheduled-visibility: stop also cancels still-armed scheduled follow-ups
+    // (condition-resume arms + unresolved `scheduled_callback` markers) so the
+    // conversation drops Delayed. `tasks` shape is unchanged.
+    const armed = listArmedScheduledCallbacks(deps.db, tenant.tenant_id, conversationId);
+    const crIds = [...new Set(armed.map((a) => a.crId).filter((id): id is string => id !== null))];
+    for (const crId of crIds) await cancelConditionResumeArm(crId);
+    clearConversationScheduledCallbacks(deps.db, tenant.tenant_id, conversationId);
     return json({ ok: true, tasks });
   }
 
@@ -4813,6 +4997,10 @@ export function createRouter(deps: RouteDeps): Router {
     // §6: reroute writes a new route entry targeting the new topic; the prior
     // topic's work is NOT aborted (§14) — /stop there remains the hard stop.
     try {
+      // Schema v30 (2026-12-07): a fork's ROOT turn is re-briefed from its PARENT, with the fork framing.
+      const fork = task.task_id === task.conversation_id
+        ? forkRefOf(deps.db, tenant.tenant_id, task.conversation_id)
+        : undefined;
       await appendRouteEntry(deps.routeQueuePath, {
         taskId: task.task_id,
         tenantId: tenant.tenant_id,
@@ -4824,7 +5012,9 @@ export function createRouter(deps: RouteDeps): Router {
           reason,
           repoRoot: deps.repoRoot,
           attachments: attachmentsDisplayPaths(deps.filesDir, task.task_id),
-          conversationId: task.conversation_id,
+          ...(fork !== undefined
+            ? { conversationId: fork.conversationId, fork: { from: fork.conversationId, title: fork.title } }
+            : { conversationId: task.conversation_id }),
           // 2026-11-24: the feedback framing applies only to the turn that
           // carried feedback_about (task_id == conversation_id); an inherited
           // follow-up reroutes as a normal turn (its own conversation's

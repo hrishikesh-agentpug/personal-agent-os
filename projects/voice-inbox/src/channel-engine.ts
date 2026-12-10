@@ -193,6 +193,8 @@ export interface PaSurface {
   runPromiseCritic?: typeof import('../../../pa/dist/src/lib/promise-critic.js').runPromiseCritic;
   voiceInboxConversationAdmission: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxConversationAdmission;
   voiceInboxTaskConversationIds: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxTaskConversationIds;
+  /** Optional so hand-built test surfaces compile; `loadEnginePa` always sets it (pin: channel-engine-pa-surface). */
+  voiceInboxProgressLog?: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxProgressLog;
   recordConversationOps: typeof import('../../../pa/dist/src/lib/conversation-events.js').recordConversationOps;
   /** Annotation-comments WP-B4: OPTIONAL like its neighbours (stub PaSurface literals omit it). */
   oneTurnContract?: typeof import('../../../pa/dist/src/lib/steer-compose.js').oneTurnContract;
@@ -494,6 +496,7 @@ export async function loadEnginePa(): Promise<PaSurface> {
     parseBrainCarry: brain.parseBrainCarry,
     voiceInboxConversationAdmission: ledger.voiceInboxConversationAdmission,
     voiceInboxTaskConversationIds: ledger.voiceInboxTaskConversationIds,
+    voiceInboxProgressLog: ledger.voiceInboxProgressLog,
     recordConversationOps: conversationEvents.recordConversationOps,
     readSteerResumeCached: routingConfig.readSteerResumeCached,
     threadStore: threadStoreMod,
@@ -931,6 +934,10 @@ export async function startChannelEngine(deps: ChannelEngineDeps = {}): Promise<
           : {}),
         answerThread: (ev, ms) => answerer.answerThreadQuestion(ev, { budgetMs: ms, allowGroq: groq }),
         refreshNotes: (input, ms) => refresher.refreshConversationNotes(input, { budgetMs: ms, allowGroq: groq }),
+        // Schema v30 (2026-12-07): the summary-line refresh rides the same pa module.
+        ...(typeof refresher.refreshConversationSummary === 'function'
+          ? { refreshSummary: (input: Parameters<typeof refresher.refreshConversationSummary>[0], ms: number) => refresher.refreshConversationSummary(input, { budgetMs: ms, allowGroq: groq }) }
+          : {}),
         readRunningHistory: (t, c) => followups?.sessionHistory(t, c) ?? Promise.resolve(undefined),
         deepSearch: (t, c, q, a) => followups?.deepSearch(t, c, q, a) ?? Promise.resolve(undefined),
         raiseAttention: raiseEngineAlert,

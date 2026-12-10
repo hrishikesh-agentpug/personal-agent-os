@@ -9,7 +9,8 @@ const PA_HOME = join(tmpdir(), `rate-limits-opencode-test-${process.pid}`);
 process.env.PA_HOME = PA_HOME;
 process.env.PA_NOTIFY_DISABLED = '1';
 
-import { classifyOpencodeError } from '../src/rate-limits-opencode.js';
+import { readFileSync } from 'fs';
+import { classifyOpencodeError, OPENCODE_PROVIDER_AUTH_BENCH_MINUTES } from '../src/rate-limits-opencode.js';
 import { DEFAULT_COOLDOWN_MINUTES, workerRateLimitFamily } from '../src/rate-limits.js';
 
 describe('classifyOpencodeError', () => {
@@ -63,5 +64,32 @@ describe('classifyOpencodeError', () => {
     // kilo keeps the unknown-worker default: its auto-free pool is a different
     // provider and its errors are not the opencode Console's.
     assert.equal(workerRateLimitFamily('kilo'), null);
+  });
+});
+
+describe('classifyOpencodeError — provider auth / billing refusal (2026-12-08)', () => {
+  const FIXTURE = readFileSync(join(__dirname, '..', '..', 'tests', 'fixtures', 'opencode-billing-403.stderr.txt'), 'utf8');
+
+  it('the real billing-403 stderr classifies as a model-only auth-error bench', () => {
+    const result = classifyOpencodeError(FIXTURE);
+    assert.ok(result, 'billing refusal must classify, not fall through as null');
+    assert.equal(result!.classification, 'auth-error');
+    assert.equal(result!.minutes, 1440);
+    assert.equal(OPENCODE_PROVIDER_AUTH_BENCH_MINUTES, 1440);
+    assert.equal(result!.modelOnly, true);
+    assert.equal(result!.source, 'opencode-text');
+  });
+
+  it('free-limit text stays free-tier-exhausted with no modelOnly', () => {
+    const result = classifyOpencodeError('AI_APICallError: Free usage limit reached. Subscribe to OpenCode Go');
+    assert.equal(result?.classification, 'free-tier-exhausted');
+    assert.equal(result?.modelOnly, undefined);
+  });
+
+  it('a retryAfterMs window without an auth marker stays free-tier-exhausted (5 min)', () => {
+    const result = classifyOpencodeError('provider.free-limit retryAfterMs=299986');
+    assert.equal(result?.classification, 'free-tier-exhausted');
+    assert.equal(result?.minutes, 5);
+    assert.equal(result?.modelOnly, undefined);
   });
 });

@@ -44,7 +44,6 @@ Canonical inventory of what the framework does, with each feature linked to the 
 | **topic-brain-distill** | Per-topic memory consolidation — distills facts and decisions into topic brains. | [§13](QUICKSTART.md#13-your-assistant-has-a-brain) | [SKILLS_GUIDE.md](SKILLS_GUIDE.md) |
 | **self-improver** | Autonomous analysis loop: proposes and applies fixes with validation floors. | — | [SKILLS_GUIDE.md](SKILLS_GUIDE.md#the-self-improvement-loop) |
 | **worker-capability-watch** | Ops watchdog — pages when worker CLIs disappear or version-drift. | — | [skill](../examples/skills/worker-capability-watch/skill.md) |
-| **rate-limit-retrospective** | Ops watchdog — summarizes rate-limit patterns and worker health. | — | [skill](../examples/skills/rate-limit-retrospective/skill.md) |
 | **human-gated-blocker-watch** | Ops watchdog — escalates human-gated faults (OAuth, billing) before they stale. | — | [skill](../examples/skills/human-gated-blocker-watch/skill.md) |
 | **injection-redteam** | Regression test — validates prompt-injection defenses across workers. | — | [skill](../examples/skills/injection-redteam/skill.md) |
 | **brain-recheck** | Brain audit — scans project CLAUDE.md files for outdated claims. | — | [skill](../examples/skills/brain-recheck/skill.md) |

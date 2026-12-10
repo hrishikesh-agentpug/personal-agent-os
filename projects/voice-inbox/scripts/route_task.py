@@ -1378,6 +1378,72 @@ FEEDBACK_TURN_CONTRACT = (
     "explicitly asks for that too. "
 )
 
+# Conversation forks (voice-inbox schema v30, 2026-12-07): the {framing} segment
+# of a fork's FIRST turn. A fork is a NORMAL work order whose parent
+# conversation is shared history — never a problem report — so the
+# {work_contract} slot keeps the standing order and only this segment is
+# added. Ends in ONE trailing space. TS twin: FORK_TURN_CONTRACT in
+# src/bridge-writer.ts, pinned byte-equal by sync-twins.test.ts.
+FORK_TURN_CONTRACT = (
+    "This conversation is a fork the operator opened from an earlier conversation. "
+    "That conversation's record is shared history: treat what it already settled "
+    "as settled, do not redo that work or re-ask what it already answers, and "
+    "execute the operator's request as a normal work order. "
+)
+
+
+def build_fork_framing(from_id: str, title: str | None,
+                       lookup_line: str = "") -> str:
+    """Python twin of bridge-writer.ts buildForkFraming (title sanitize is the
+    feedback framing's). `lookup_line`, when given (the self-reroute hand-off,
+    whose entry carries no parent briefing), is folded INTO the parenthetical
+    so the receiving worker can still read the parent's full record."""
+    clean = ""
+    if title is not None:
+        clean = re.sub(r"\s+", " ", title).strip().replace('"', "'")[:TITLE_MAX]
+    base = (f'(this conversation was forked by the operator from voice-inbox '
+            f'conversation {from_id}, "{clean}")'
+            if clean else
+            f"(this conversation was forked by the operator from voice-inbox conversation {from_id})")
+    lookup = (lookup_line or "").strip()
+    if not lookup:
+        return base
+    return base[:-1] + "; that conversation's record: " + lookup + ")"
+
+
+def forked_from_of(conn, task) -> str:
+    """The fork lineage of the conversation this task heads — '' unless this
+    task IS the root of a fork conversation (task_id == conversation_id). A
+    later turn of a fork is an ordinary turn: its own conversation's briefing,
+    no fork framing. Fail-open: a ledger older than schema v30 has no such
+    column and reads '' (never a crash)."""
+    if task["task_id"] != task["conversation_id"]:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT forked_from FROM conversation_meta"
+            " WHERE conversation_id = ? AND tenant_id = ?",
+            (task["conversation_id"], task["tenant_id"])).fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None:
+        return ""
+    value = row[0]
+    return value if isinstance(value, str) else ""
+
+
+def fork_parent_title(conn, tenant_id: str, from_id: str) -> str | None:
+    """conversation_meta.title of the fork's parent (None when absent)."""
+    try:
+        row = conn.execute(
+            "SELECT title FROM conversation_meta"
+            " WHERE conversation_id = ? AND tenant_id = ?",
+            (from_id, tenant_id)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row is not None else None
+
+
 ORIGINAL_WORK_CONTRACT = (
     "Execute exactly the operator's request text — it is the task. The lane briefing and conversation history are context only: never substitute them for the ask, and when the ask references earlier work, investigate that work first instead of redoing it. "
 )
@@ -1407,6 +1473,10 @@ def route_text_max_for_framing(framing: str | None,
     under the floor and the F1 gate refuses every feedback route (the
     route-queue entry is a worker prompt, not a Telegram message; only steer
     entries hit the consumer's hard STEER_MESSAGE_LIMIT)."""
+    if framing and framing.endswith(FORK_TURN_CONTRACT):
+        # The fork contract appears once (framing only) and earns back its own
+        # bytes, so the parent briefing keeps its budget.
+        return max_text + len(FORK_TURN_CONTRACT)
     if framing and framing.endswith(FEEDBACK_TURN_CONTRACT):
         return (max_text + 2 * len(FEEDBACK_TURN_CONTRACT)
                 - len(ORIGINAL_WORK_CONTRACT))
@@ -3096,8 +3166,20 @@ def main(argv: list[str] | None = None) -> None:
                 # feedback turn (2026-11-24: effective_feedback_about — an
                 # inherited follow-up routes as a normal turn); an unmarked
                 # feedback-shaped request carries the bare contract.
+                fork_from_r = forked_from_of(conn, task)
                 fb_about_r = effective_feedback_about(task)
-                if fb_about_r:
+                if fork_from_r:
+                    # A reroute must not strip a fork's framing (parity with
+                    # the API reroute). The hand-off carries no parent
+                    # briefing, so the parent's lookup line rides inside it.
+                    reroute_framing = (build_fork_framing(
+                        fork_from_r,
+                        fork_parent_title(conn, task["tenant_id"], fork_from_r),
+                        _briefing_lookup_line(
+                            fork_from_r, ledger_path().replace("\\", "/"),
+                            role=tenant_role, tenant_id=task["tenant_id"]))
+                        + " " + FORK_TURN_CONTRACT)
+                elif fb_about_r:
                     rr_level, _rr_conv, rr_title = _resolve_feedback_about(
                         conn, task["tenant_id"], fb_about_r)
                     reroute_framing = (build_feedback_framing(fb_about_r, rr_title, rr_level)
@@ -3665,6 +3747,14 @@ def main(argv: list[str] | None = None) -> None:
                 # the same topic as the original conversation.
                 if target_conv is not None:
                     briefing_conversation_id = target_conv
+            # Fork root (schema v30, 2026-12-07): the first turn of a fork is a
+            # normal work order briefed from its PARENT conversation.
+            fork_from = forked_from_of(conn, task)
+            if not framing and fork_from:
+                framing = (build_fork_framing(
+                    fork_from, fork_parent_title(conn, task["tenant_id"], fork_from))
+                    + " " + FORK_TURN_CONTRACT)
+                briefing_conversation_id = fork_from
             # WP-3: a chase-shaped turn (no feedback framing in the way — the
             # explicit feedback link is the more specific contract) renders the
             # pinned progress line in the existing {framing} slot; the worker

@@ -56,6 +56,14 @@ export interface LaneDispatchInput {
   routeTurnFn?: typeof routeTurn;
   /** Phase B: a brain carry from the route line — no ask; its chain/hops stand in for routeTurn's. */
   carry?: BrainCarry;
+  /** Answer turns (2026-12-09): the operator's answer and the question it
+   *  answers, put BEFORE the classification text of a fresh ask. A carry
+   *  ignores it. The caller bounds it; it never holds a secret, an oauth
+   *  completion or file contents. */
+  leadText?: string;
+  /** The running turn's newest work-step progress lines, oldest first
+   *  (`voiceInboxProgressLog`). Rides a fresh ask only; a carry ignores it. */
+  progressLog?: readonly string[];
   /** Phase C seam: rung 3's floor chain (default resolveFloorChain). */
   floorChainFn?: typeof resolveFloorChain;
   ask?: RouteTurnInput['ask'];
@@ -346,8 +354,11 @@ export async function decideLaneDispatch(input: LaneDispatchInput): Promise<Lane
       store: 'voice-inbox',
       threadId: threadSegmentOf(input.laneKey),
       conversationKey: voiceConversationKeyForTasks(input.taskIds) ?? input.laneKey,
-      text: classified.text,
+      text: input.leadText !== undefined && input.leadText.trim() !== ''
+        ? `${input.leadText}\n\n${classified.text}`
+        : classified.text,
       textSource: classified.source,
+      ...(input.progressLog !== undefined && input.progressLog.length > 0 ? { progressLog: input.progressLog } : {}),
       ...(input.topic ? { topic: input.topic } : {}),
       pinPresent: false,
       baselineWorker: firstAutoWorker,

@@ -14,6 +14,9 @@
  *   failed-over hop runs fresh-with-briefing, never contextless. The
  *   recorded `mode` names the SERVING worker's attach state: 'resumed' only
  *   when the worker that actually served the turn carried resume args.
+ *   A brain whose `covers=` is 0 is never resumed — it always runs
+ *   fresh-with-briefing, because the session's memory of having
+ *   consolidated cannot be trusted against an empty file.
  * - D4 (briefing always present): every prompt carries a "Turns to
  *   consolidate" block built read-only from the lane records of the
  *   since-covers window, so the fresh arm (no valid captured session) is
@@ -354,7 +357,9 @@ export async function dispatchBrainTurn(
     brainRaw = await readFileFn(brainPath);
   } catch (err: any) {
     if (err?.code === 'ENOENT') {
-      log('debug', MODULE, 'no BRAIN.md — the contract forbids seeding a brain, skipping', { key: input.key });
+      // The trigger seeds a minimal BRAIN.md before dispatch; a missing file
+      // here is a race (or a brain deleted mid-flight) and still skips.
+      log('debug', MODULE, 'no BRAIN.md — seeded upstream; a missing file here is a race, skipping', { key: input.key });
       return skip('no-brain-file', input.coversMs);
     }
     log('warn', MODULE, 'BRAIN.md unreadable; skipping this thread', { key: input.key, error: err?.message ?? String(err) });
@@ -416,7 +421,19 @@ export async function dispatchBrainTurn(
 
     // (f) session pick + validation
     const { session, workdir } = pickSessionAndWorkdir(records, input.key);
-    const attached = session && (await laneSessionValidFn(session, workdir)) ? session : undefined;
+    // A brain that has never been consolidated (covers=0: just seeded, or a
+    // stamp-less file) is never RESUMED. A resumed session carries its own
+    // memory of having consolidated; at covers=0 that memory is exactly what
+    // is false, and it is what produced the 2026-12-05 no-op turns on a
+    // freshly seeded brain (six ok=true outcomes, coversAfter still 0).
+    // workdir still comes from the pick; only the session attach is skipped.
+    const attached =
+      coversBeforeMs > 0 && session && (await laneSessionValidFn(session, workdir)) ? session : undefined;
+    if (coversBeforeMs === 0 && session) {
+      log('info', MODULE, 'covers=0 — dispatching fresh instead of resuming the captured session', {
+        key: input.key,
+      });
+    }
 
     // (g') Member reach (WP-4, account-isolation wave W3, 2026-11-26): resolve
     // her own-space folders BEFORE the dispatch. A member lane whose reach

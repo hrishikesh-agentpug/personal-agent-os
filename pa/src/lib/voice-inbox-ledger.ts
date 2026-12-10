@@ -1011,6 +1011,111 @@ export function voiceInboxFoldedTaskIds(taskIds: readonly string[]): Set<string>
   return out;
 }
 
+/** Answer/redirect/steer asks (operator, 2026-12-09): the task states whose
+ *  progress is "the running turn's". */
+export const VOICE_INBOX_PROGRESS_STATES = ['running', 'awaiting_input'] as const;
+export const PROGRESS_LOG_MAX_LINES = 8;
+export const PROGRESS_LOG_MAX_CHARS = 1500;
+/** Newest progress rows scanned per read (markers included). */
+export const PROGRESS_LOG_SCAN_MAX = 200;
+
+export interface ProgressLogScope {
+  /** Fences the read to this task's tenant. An invalid id reads nothing. */
+  anchorTaskId: string;
+  /** Read these tasks. Wins over `conversationId`. */
+  taskIds?: readonly string[];
+  /** Read the tasks of this conversation (when `taskIds` is absent). */
+  conversationId?: string;
+  excludeTaskIds?: readonly string[];
+}
+
+/** True for a work step: a non-empty string `step` that is not a marker. */
+export function isProgressWorkStep(payload: unknown): payload is { step: string } {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const p = payload as Record<string, unknown>;
+  for (const k of ['steer_outcome', 'landed', 'turn_group', 'scheduled_callback', 'scheduled_resolved', 'live_input']) {
+    if (Object.prototype.hasOwnProperty.call(p, k)) return false;
+  }
+  const step = p['step'];
+  if (typeof step !== 'string' || step.trim() === '') return false;
+  return step !== 'started' && !step.startsWith('Still working — ');
+}
+
+/** The running turn's newest work-step progress lines, oldest first: at most
+ *  PROGRESS_LOG_MAX_LINES lines whose summed length is at most
+ *  PROGRESS_LOG_MAX_CHARS (oldest dropped first). Read-only, tenant-fenced
+ *  by the anchor task, fail-open to []. */
+export function voiceInboxProgressLog(scope: ProgressLogScope, ledgerPath: string = voiceInboxLedgerPath()): string[] {
+  if (!VALID_TASK_ID_RE.test(scope.anchorTaskId)) return [];
+  let ids: string[] | undefined;
+  let conv = '';
+  if (scope.taskIds !== undefined) {
+    ids = [...new Set(scope.taskIds.filter((id) => VALID_TASK_ID_RE.test(id)))];
+    if (ids.length === 0) return [];
+  } else {
+    conv = scope.conversationId?.trim() ?? '';
+    if (conv === '') return [];
+  }
+  const excluded = [...new Set((scope.excludeTaskIds ?? []).filter((id) => VALID_TASK_ID_RE.test(id)))];
+  if (!existsSync(ledgerPath)) return [];
+  let db: Database.Database | undefined;
+  try {
+    db = openSqliteDb(ledgerPath, { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const states = VOICE_INBOX_PROGRESS_STATES.map(() => '?').join(',');
+    const params: unknown[] = [scope.anchorTaskId, ...VOICE_INBOX_PROGRESS_STATES];
+    let target: string;
+    if (ids !== undefined) {
+      target = `t.task_id IN (${ids.map(() => '?').join(',')})`;
+      params.push(...ids);
+    } else {
+      target = 't.conversation_id = ?';
+      params.push(conv);
+    }
+    let exclude = '';
+    if (excluded.length > 0) {
+      exclude = ` AND t.task_id NOT IN (${excluded.map(() => '?').join(',')})`;
+      params.push(...excluded);
+    }
+    params.push(PROGRESS_LOG_SCAN_MAX);
+    const rows = db.prepare(
+      `SELECT e.payload_json AS payload_json FROM events e
+       JOIN tasks t ON t.task_id = e.task_id AND t.tenant_id = e.tenant_id
+       WHERE e.kind = 'task.progress'
+         AND t.tenant_id = (SELECT tenant_id FROM tasks WHERE task_id = ?)
+         AND t.state IN (${states})
+         AND ${target}${exclude}
+       ORDER BY e.event_id DESC
+       LIMIT ?`).all(...params) as Array<{ payload_json: string | null }>;
+    const lines: string[] = [];
+    for (const row of rows) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json ?? '');
+      } catch {
+        continue; // torn payload
+      }
+      if (!isProgressWorkStep(payload)) continue;
+      const line = payload.step.replace(/\s+/g, ' ').trim().slice(0, PROGRESS_LOG_MAX_CHARS);
+      if (line === '') continue;
+      lines.push(line);
+      if (lines.length >= PROGRESS_LOG_MAX_LINES) break;
+    }
+    lines.reverse();
+    let total = lines.reduce((n, l) => n + l.length, 0);
+    while (lines.length > 0 && total > PROGRESS_LOG_MAX_CHARS) total -= lines.shift()!.length;
+    return lines;
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never opened */
+    }
+  }
+}
+
 /** Phase B: task id → its ledger conversation id (lane serial claims).
  *  Read-only, fail-open (empty map). */
 export function voiceInboxTaskConversationIds(taskIds: readonly string[]): Map<string, string> {

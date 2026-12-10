@@ -1,8 +1,9 @@
 /**
  * Structured-action tests (answer presentation P3, 2026-09-15): the three
- * action kinds that need app wiring — `task` (a new task carrying
- * feedback_about provenance), `save` (the vi.saved bookmark store and its
- * toggling control) and `share` (navigator.share, dropped where it is absent).
+ * action kinds that need app wiring — `task` (the next turn of the answer's
+ * own conversation — since 2026-12-05 never a feedback task), `save` (the
+ * vi.saved bookmark store and its toggling control) and `share`
+ * (navigator.share, dropped where it is absent).
  *
  * Two vehicles, chosen per assertion. The saved-item store is DOM-free, so it
  * is EXECUTED — sliced out of public/app.js and run against a fake
@@ -45,7 +46,9 @@ function functionSource(src: string, name: string): string {
   assert.notEqual(start, -1, `app.js must declare function ${name}`);
   const rest = src.slice(start + 1);
   const next = rest.slice(1).search(/\n(?:async function |function |const |\/\*\*)/);
-  return next === -1 ? rest : rest.slice(0, next + 1);
+  const body = next === -1 ? rest : rest.slice(0, next + 1);
+  // app.js is CRLF on Windows checkouts; source assertions match on \n
+  return body.replace(/\r\n/g, '\n');
 }
 
 /** One top-level `const NAME = …;` line, asserted present and unique. */
@@ -273,16 +276,58 @@ describe('P3 save: the rendered control (structural)', () => {
 describe('P3 task action (structural)', () => {
   const src = readPublic('app.js');
 
-  it('creates a new task carrying feedback_about, never a continuation', () => {
+  it('sends the action as the next turn of the answer\'s conversation, never as feedback', async () => {
+    // 2026-12-05 (vi-9f4273f7a5b4): feedback_about is the operator's "Give
+    // feedback" marker — a turn carrying it is briefed as a problem report with
+    // a diagnose-only order. A tapped button is a work order: it continues the
+    // answer's conversation (history, topic, standing work order) like a reply.
     const body = functionSource(src, 'runTaskAction');
     assert.ok(
-      body.includes('await createTask({ text: prompt, feedbackAbout: task.task_id });'),
-      'the task action must create a task that points back at the answer it came from'
+      body.includes('await createTask({ text: prompt, continuesTaskId: task.task_id });'),
+      'the task action must continue the answer\'s conversation'
     );
-    assert.equal(/continuesTaskId|continues:/.test(body), false,
-      'a feedback task is its own request — the API rejects feedback_about with continues');
+    assert.equal(/feedbackAbout/.test(body), false,
+      'a card action must never carry the feedback marker');
     assert.equal(/pollRoute|awaitRoute/.test(body), false,
       'the operator is reading the answer — a card action must not navigate away');
+
+    // EXECUTED: the real function body with a fake createTask and a plain control.
+    const calls: Array<Record<string, unknown>> = [];
+    const notices: string[] = [];
+    const run = new Function('createTask', 'showNotice', 'ApiError',
+      `${body}\nreturn runTaskAction;`)(
+      async (args: Record<string, unknown>) => { calls.push(args); return { ok: true }; },
+      (n: string) => { notices.push(n); },
+      class ApiError extends Error {},
+    ) as (action: unknown, task: unknown, control: { disabled: boolean }) => Promise<void>;
+    const control = { disabled: false };
+    await run({ kind: 'task', label: 'Save it', prompt: 'Save the email as a PDF.' }, TASK_A, control);
+    assert.deepEqual(calls, [{ text: 'Save the email as a PDF.', continuesTaskId: 'vi-aaaaaaaaaaaa' }]);
+    assert.deepEqual(notices, ['Sent.']);
+    assert.equal(control.disabled, true, 'one-shot: the control stays disabled after a successful send');
+  });
+
+  it('known-bad control: the pre-2026-12-05 body fails the same checks', () => {
+    const oldBody =
+      'async function runTaskAction(action, task, control) {\n' +
+      '  await createTask({ text: prompt, feedbackAbout: task.task_id });\n' +
+      '}\n';
+    assert.equal(oldBody.includes('await createTask({ text: prompt, continuesTaskId: task.task_id });'), false,
+      'the continuation check must fail on the old body');
+    assert.equal(/feedbackAbout/.test(oldBody), true,
+      'the no-feedback check must fail on the old body');
+  });
+
+  it('only the two feedback captures pass feedbackAbout to createTask', () => {
+    // The marker has exactly two senders in app.js: the composer's Feedback
+    // mode and the feedback sheet. No answer-card path may add a third.
+    assert.ok(src.includes('feedbackAbout: composer.feedback ? composer.feedback.about : undefined'),
+      'the composer\'s Feedback mode still sends the marker');
+    assert.ok(src.includes('files: staged, feedbackAbout: about }'), 'the feedback sheet still sends the marker');
+    assert.equal(src.includes('feedbackAbout: task.task_id'), false, 'a card action must not send the marker');
+    assert.equal(src.includes('args.feedbackAbout'), false, 'a form submit must not send the marker');
+    assert.match(readPublic('sw.js'), /^\/\/ v\d+: a button or a form on an answer now sends its request as the next turn of that conversation/m,
+      'sw.js must name this change in its version log');
   });
 
   it('falls back to the action label when the payload carries no prompt', () => {

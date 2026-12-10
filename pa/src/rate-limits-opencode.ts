@@ -20,6 +20,13 @@ function sliceSnippet(text: string, idx: number, len = 200): string {
 const FREE_TIER_COOLDOWN_MINUTES = 2 * 60;
 
 /**
+ * Bench window for an opencode provider auth / billing / permission refusal
+ * (typed `provider.auth`, e.g. Google 403 BILLING_DISABLED, 2026-12-08). It
+ * benches only the refused MODEL (`modelOnly`), never the helper.
+ */
+export const OPENCODE_PROVIDER_AUTH_BENCH_MINUTES = 24 * 60;
+
+/**
  * Classify opencode's free-tier / rate-limit errors. opencode 2 emits a typed
  * `provider.free-limit` event on STDOUT (with `retryAfterMs`) and exits; worker
  * exec surfaces that message into the result's error text, which is what this
@@ -28,6 +35,23 @@ const FREE_TIER_COOLDOWN_MINUTES = 2 * 60;
  */
 export function classifyOpencodeError(stderr: string): RateLimitParseResult | null {
   if (!stderr) return null;
+
+  // Provider auth / billing refusal: terminal for that model, says nothing about
+  // the other models behind the same helper.
+  const authIdxs = [
+    stderr.indexOf('"type":"provider.auth"'),
+    stderr.indexOf('BILLING_DISABLED'),
+    stderr.includes('PERMISSION_DENIED') && stderr.includes('403') ? stderr.indexOf('PERMISSION_DENIED') : -1,
+  ].filter((i) => i >= 0);
+  if (authIdxs.length > 0) {
+    return {
+      minutes: OPENCODE_PROVIDER_AUTH_BENCH_MINUTES,
+      classification: 'auth-error',
+      source: 'opencode-text',
+      raw: sliceSnippet(stderr, Math.min(...authIdxs)),
+      modelOnly: true,
+    };
+  }
 
   // opencode 2's typed provider error carries the exact reset window
   // (`retryAfterMs`). When present it is authoritative — no estimate needed.

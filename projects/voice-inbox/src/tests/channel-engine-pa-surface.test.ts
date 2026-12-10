@@ -52,6 +52,7 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
     // starts in production while every hand-injected test stays green.
     const s = await pa();
     assert.equal(typeof s.notesRefresher?.refreshConversationNotes, 'function', 'loadEnginePa must expose pa notesRefresher.refreshConversationNotes');
+    assert.equal(typeof s.notesRefresher?.refreshConversationSummary, 'function', 'loadEnginePa must expose pa notesRefresher.refreshConversationSummary (schema v30)');
     assert.equal(typeof s.followupAnswer?.answerThreadQuestion, 'function', 'loadEnginePa must expose pa followupAnswer.answerThreadQuestion');
     assert.equal(typeof s.infraAlerts?.writeInfraAlerts, 'function', 'loadEnginePa must expose pa infraAlerts.writeInfraAlerts');
   });
@@ -68,6 +69,16 @@ describe('loadEnginePa — the production whitelist carries the steer-resume sea
   it('carries kbSourcesPath (tells an unconfigured operator KB from a failed write)', async () => {
     const s = await pa();
     assert.equal(typeof (s as { kbSourcesPath?: unknown }).kbSourcesPath, 'function', 'loadEnginePa must expose pa kbSourcesPath');
+  });
+
+  it('carries voiceInboxProgressLog (the answer/redirect progress seam, 2026-12-09)', async () => {
+    const s = await pa();
+    const real = await import('../../../../pa/dist/src/lib/voice-inbox-ledger.js');
+    assert.equal(
+      (s as { voiceInboxProgressLog?: unknown }).voiceInboxProgressLog,
+      real.voiceInboxProgressLog,
+      'loadEnginePa must whitelist pa voiceInboxProgressLog (identity with the real export)',
+    );
   });
 
   it('carries runPromiseCritic (the vi-side unarmed_promise seam, 2026-10-16)', async () => {

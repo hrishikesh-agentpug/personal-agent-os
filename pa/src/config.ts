@@ -486,6 +486,10 @@ function parseGitFlow(raw: unknown): GitWorkflowConfig['flow'] {
     if (Array.isArray(raw.machines) && raw.machines.length > 0 && raw.machines.every(nonEmptyString)) out.machines = raw.machines.map((m: string) => m.trim());
     else gwWarn('flow.machines', 'a non-empty list of names', raw.machines);
   }
+  if (raw.backup_machines !== undefined && raw.backup_machines !== null) {
+    if (Array.isArray(raw.backup_machines) && raw.backup_machines.every(nonEmptyString)) out.backup_machines = raw.backup_machines.map((m: string) => m.trim());
+    else gwWarn('flow.backup_machines', 'a list of names', raw.backup_machines);
+  }
   if (raw.scan !== undefined && raw.scan !== null) {
     if (!isMap(raw.scan)) gwWarn('flow.scan', 'a mapping', raw.scan);
     else {

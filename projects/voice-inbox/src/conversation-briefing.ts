@@ -22,7 +22,7 @@
 import type Database from 'better-sqlite3';
 import { getConversationMeta, listConversationTasks, tenantRoleCached } from './ledger.js';
 import { promptDigestFor } from './thread-notes-store.js';
-import { buildTargetInjectionText, isFeedbackShapedText, FEEDBACK_TURN_CONTRACT, WORK_CONTRACT, type DeviceMetaInput, type FeedbackRef } from './bridge-writer.js';
+import { buildTargetInjectionText, isFeedbackShapedText, FEEDBACK_TURN_CONTRACT, FORK_TURN_CONTRACT, WORK_CONTRACT, type DeviceMetaInput, type FeedbackRef, type ForkRef } from './bridge-writer.js';
 
 // --- Constants (§3.1) --------------------------------------------------------
 
@@ -403,6 +403,7 @@ export function buildTargetInjectionTextWithBriefing(
     repoRoot: string;
     attachments?: readonly string[];
     conversationId: string;
+    fork?: ForkRef;
     feedback?: FeedbackRef;
     device?: DeviceMetaInput;
     /** WP-7 (member-tenant leak fence): the caller-passed tenant role —
@@ -418,6 +419,7 @@ export function buildTargetInjectionTextWithBriefing(
     requestText: input.requestText,
     reason: input.reason,
     repoRoot: input.repoRoot,
+    ...(input.fork !== undefined ? { fork: input.fork } : {}),
     ...(input.feedback !== undefined ? { feedback: input.feedback } : {}),
     ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
     ...(input.device !== undefined ? { device: input.device } : {}),
@@ -438,7 +440,9 @@ export function buildTargetInjectionTextWithBriefing(
   // briefing budget matches the pre-contract render — otherwise the bigger
   // base drops the briefing under the floor (python twin:
   // route_text_max_for_framing, applied to the same ROUTE_TEXT_MAX ceiling).
-  const textMax = (input.feedback !== undefined || baseInput.feedbackShaped)
+  const textMax = input.fork !== undefined
+    ? ROUTE_TEXT_MAX + FORK_TURN_CONTRACT.length
+    : (input.feedback !== undefined || baseInput.feedbackShaped)
     ? ROUTE_TEXT_MAX + 2 * FEEDBACK_TURN_CONTRACT.length - WORK_CONTRACT.length
     : ROUTE_TEXT_MAX;
   const rendered = render(input.requestText, '');

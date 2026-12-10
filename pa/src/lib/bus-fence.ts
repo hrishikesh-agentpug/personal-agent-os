@@ -24,7 +24,7 @@ import {
 import {
   BUS_ID_RE,
   BUS_MAX_HOPS,
-  BUS_SENDER_PROFILES,
+  isValidBusSenderProfile,
   isValidFromAddress,
   validateAddress,
   type BusSenderProfile,
@@ -101,7 +101,7 @@ export async function checkBusFence(envelope: unknown, ctx: BusFenceContext): Pr
   }
 
   // 5. bad-shape: field validity.
-  if (typeof e.sender_profile !== 'string' || !(BUS_SENDER_PROFILES as readonly string[]).includes(e.sender_profile)) {
+  if (!isValidBusSenderProfile(e.sender_profile)) {
     return refuse('bad-shape', 'fence: sender_profile is not a valid profile');
   }
   if (typeof e.id !== 'string' || !BUS_ID_RE.test(e.id)) {

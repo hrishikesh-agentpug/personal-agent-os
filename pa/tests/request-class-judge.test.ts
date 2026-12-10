@@ -5,8 +5,8 @@ import './test-env-guard.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  agyJudgeArgs,
   classifyRequestText,
-  DEFAULT_AGY_JUDGE_MODEL,
   DEFAULT_AGY_JUDGE_TIMEOUT_MS,
   DEFAULT_CODE_PATTERNS,
   judgeWithTypeSafe,
@@ -131,9 +131,14 @@ describe('REQUEST_CLASS_QUESTION (V2 wording, JE-4, 2026-09-18)', () => {
   });
 });
 
-describe('agy judge defaults (the retired routing_policy defaults)', () => {
-  it('pins the model and timeout the eval falls back to', () => {
-    assert.equal(DEFAULT_AGY_JUDGE_MODEL, 'gemini-3.6-flash-low');
+describe('agy judge argv (the model comes from the catalogue, never a name here)', () => {
+  it('passes --model only when a model is given', () => {
+    assert.deepEqual(agyJudgeArgs('gemini-4-hydrogen-low', 'x'), ['--model', 'gemini-4-hydrogen-low', '-p', 'x']);
+    assert.deepEqual(agyJudgeArgs(undefined, 'x'), ['-p', 'x']);
+    assert.deepEqual(agyJudgeArgs('  ', 'x'), ['-p', 'x']);
+  });
+
+  it('keeps the timeout the eval falls back to', () => {
     assert.equal(DEFAULT_AGY_JUDGE_TIMEOUT_MS, 20000);
   });
 });

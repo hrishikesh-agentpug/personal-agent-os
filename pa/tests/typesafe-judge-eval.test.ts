@@ -1,11 +1,12 @@
 import './test-env-guard.js';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import {
+  AGY_EFFORT_LADDER,
   buildLabelerPreamble,
   createClaudeLabelerRunner,
   emptyJudgeSkipCounts,
@@ -22,6 +23,8 @@ import {
   normalizeForDedup,
   parseLabelerOutput,
   readLabelCache,
+  resolveAgyJudgeModel,
+  resolveLabelerModel,
   runJudgeEval,
   selectJudgeSample,
   type JudgeCandidate,
@@ -32,6 +35,19 @@ import { REQUEST_CLASS_QUESTION } from '../src/lib/request-class-judge.js';
 import { renderTypeSafeCriterion, type TypeSafeRequest, type TypeSafeResult } from '../src/lib/typesafe-client.js';
 
 const identity = (text: string): string => text;
+
+/** Writes a top-level-valid catalogue with the given claude worker entry into
+ *  test-env-guard's temp PA_HOME; removed by the caller's finally/afterEach. */
+function writeClaudeCatalog(claudeEntry: unknown): string {
+  const catalogPath = join(process.env.PA_HOME!, 'model-catalog.json');
+  mkdirSync(process.env.PA_HOME!, { recursive: true });
+  writeFileSync(
+    catalogPath,
+    JSON.stringify({ version: 1, generatedAt: '2026-12-04T00:00:00.000Z', workers: { claude: claudeEntry } }),
+    'utf8'
+  );
+  return catalogPath;
+}
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -229,6 +245,7 @@ describe('typesafe-judge-eval', () => {
       cache,
       cachePath,
       rubric: 'R',
+      model: 'fake-labeler-1',
       nowIso: () => '2026-09-17T00:00:00.000Z',
       runner: async (prompt: string): Promise<LabelerCallResult> => {
         prompts.push(prompt);
@@ -267,6 +284,7 @@ describe('typesafe-judge-eval', () => {
       cache: new Map(),
       cachePath,
       rubric: 'R',
+      model: 'fake-labeler-1',
       nowIso: () => '2026-09-17T00:00:00.000Z',
       runner: async (): Promise<LabelerCallResult> => {
         calls += 1;
@@ -282,10 +300,10 @@ describe('typesafe-judge-eval', () => {
   });
 
   it('the labeler invocation carries the rubric and schema without the TypeSafe key or a proxy base url', () => {
-    assert.deepEqual(labelerArgs(), [
+    assert.deepEqual(labelerArgs('fake-opus-9'), [
       '-p',
       '--model',
-      'opus',
+      'fake-opus-9',
       '--effort',
       'high',
       '--output-format',
@@ -318,6 +336,20 @@ describe('typesafe-judge-eval', () => {
     assert.match(labelerRubricVersion(), /^[0-9a-f]{12}$/);
   });
 
+  // Tripwire (brief F1, 2026-12-04): the labeler model must come from the
+  // catalogue — a hand-written model name may never reach the command line,
+  // so the LABELER_MODEL constant must stay gone from the source.
+  it('labelerArgs takes the resolved model and the source never names a labeler model', () => {
+    const args = labelerArgs('fake-labeler-1');
+    const at = args.indexOf('--model');
+    assert.notEqual(at, -1);
+    assert.equal(args[at + 1], 'fake-labeler-1');
+    // __dirname is pa/dist/tests after the build; two ups land on pa/. The
+    // repo-wide convention, so the test names no machine path.
+    const source = readFileSync(join(__dirname, '..', '..', 'src', 'lib', 'typesafe-judge-eval.ts'), 'utf8');
+    assert.ok(!source.includes('LABELER_MODEL'), 'LABELER_MODEL reappeared in typesafe-judge-eval.ts');
+  });
+
   it('createClaudeLabelerRunner returns stdout on exit 0, an error on a non-zero exit and on a timeout', async () => {
     const cwd = tempDir('je-runner-');
     const echo = createClaudeLabelerRunner(process.execPath, cwd, 20_000, [
@@ -333,6 +365,7 @@ describe('typesafe-judge-eval', () => {
 
   it('a dry run sends nothing, needs no key or config and prints the cost estimate', async () => {
     const dir = tempDir('je-dry-');
+    const catalogPath = writeClaudeCatalog({ live: ['fake-opus-9'], aliasTargets: { opus: ['fake-opus-9'] }, source: 'x', probed: false });
     const historyPath = join(dir, 'conversation-history.jsonl');
     const texts = [
       'please refactor the parser module today',
@@ -345,52 +378,99 @@ describe('typesafe-judge-eval', () => {
     const unclearId = judgeRowId(normalizeForDedup(texts[3]));
     writeFileSync(
       join(dir, 'judge-labels.jsonl'),
-      `${JSON.stringify({ id: unclearId, label: 'unclear', reason: '', rubric, model: 'opus', labeledAt: '', source: 'history', text: texts[3] })}\n`,
+      `${JSON.stringify({ id: unclearId, label: 'unclear', reason: '', rubric, model: 'fake-opus-9', labeledAt: '', source: 'history', text: texts[3] })}\n`,
       'utf8'
     );
     const lines: string[] = [];
     let askCalls = 0;
     let runnerCalls = 0;
     let configCalls = 0;
-    const code = await runJudgeEval(
-      { limit: 150, agy: 10, dryRun: true, labelsOnly: false },
-      {
-        print: (line) => lines.push(line),
-        historyPath,
-        ledgerPath: join(dir, 'no-ledger.sqlite'),
-        evalDir: dir,
-        redactFn: identity,
-        configuredFn: () => false,
-        askFn: async () => {
-          askCalls += 1;
-          return { ok: false, error: 'no-key', latencyMs: 0, retries: 0 };
-        },
-        labelerRunner: async () => {
-          runnerCalls += 1;
-          return { ok: false, error: 'unused' };
-        },
-        loadConfigFn: async () => {
-          configCalls += 1;
-          throw new Error('unused');
-        },
-      }
-    );
-    assert.equal(code, 0);
-    assert.equal(askCalls + runnerCalls + configCalls, 0);
-    assert.ok(lines[0].startsWith('typesafe judge-eval: rows=4 history=4 voice-inbox=0 eligible=4 since=all until=now skipped'), lines[0]);
-    const tokens = texts.slice(0, 3).reduce((sum, t) => sum + estimateTypeSafeInputTokens(t), 0);
-    assert.equal(
-      lines[1],
-      `typesafe judge-eval: dry-run, nothing sent; rubric=${rubric} labels cached=1 (unclear=1) to_label=3 labeler_calls=1 typesafe_calls_max=3 est_typesafe_input_tokens=${tokens} agy_calls_max=3`
-    );
+    try {
+      const code = await runJudgeEval(
+        { limit: 150, agy: 10, dryRun: true, labelsOnly: false },
+        {
+          print: (line) => lines.push(line),
+          historyPath,
+          ledgerPath: join(dir, 'no-ledger.sqlite'),
+          evalDir: dir,
+          redactFn: identity,
+          configuredFn: () => false,
+          askFn: async () => {
+            askCalls += 1;
+            return { ok: false, error: 'no-key', latencyMs: 0, retries: 0 };
+          },
+          labelerRunner: async () => {
+            runnerCalls += 1;
+            return { ok: false, error: 'unused' };
+          },
+          loadConfigFn: async () => {
+            configCalls += 1;
+            throw new Error('unused');
+          },
+        }
+      );
+      assert.equal(code, 0);
+      assert.equal(askCalls + runnerCalls + configCalls, 0);
+      assert.ok(lines[0].startsWith('typesafe judge-eval: rows=4 history=4 voice-inbox=0 eligible=4 since=all until=now skipped'), lines[0]);
+      const tokens = texts.slice(0, 3).reduce((sum, t) => sum + estimateTypeSafeInputTokens(t), 0);
+      assert.equal(
+        lines[1],
+        `typesafe judge-eval: dry-run, nothing sent; rubric=${rubric} labels cached=1 (unclear=1) to_label=3 labeler_calls=1 typesafe_calls_max=3 est_typesafe_input_tokens=${tokens} agy_calls_max=3`
+      );
+    } finally {
+      rmSync(catalogPath, { force: true });
+    }
   });
 
   it('a scoring run without a key exits 1 before labelling or any request', async () => {
     const dir = tempDir('je-nokey-');
+    const catalogPath = writeClaudeCatalog({ live: ['fake-opus-9'], aliasTargets: { opus: ['fake-opus-9'] }, source: 'x', probed: false });
     const historyPath = join(dir, 'conversation-history.jsonl');
     writeFileSync(historyPath, userLine({ text: 'please refactor the parser module today' }), 'utf8');
     const lines: string[] = [];
     let askCalls = 0;
+    let runnerCalls = 0;
+    try {
+      const code = await runJudgeEval(
+        { limit: 150, agy: 10, dryRun: false, labelsOnly: false },
+        {
+          print: (line) => lines.push(line),
+          historyPath,
+          ledgerPath: join(dir, 'no-ledger.sqlite'),
+          evalDir: dir,
+          redactFn: identity,
+          configuredFn: () => false,
+          askFn: async () => {
+            askCalls += 1;
+            return { ok: false, error: 'no-key', latencyMs: 0, retries: 0 };
+          },
+          labelerRunner: async () => {
+            runnerCalls += 1;
+            return { ok: false, error: 'unused' };
+          },
+          loadConfigFn: async () => ({ policy: {}, claudeCommand: 'claude' }),
+        }
+      );
+      assert.equal(code, 1);
+      assert.equal(askCalls, 0);
+      assert.equal(runnerCalls, 0);
+      assert.equal(lines[lines.length - 1], 'typesafe judge-eval: not configured (TYPESAFE_API_KEY unset or circuit breaker open); nothing was sent');
+    } finally {
+      rmSync(catalogPath, { force: true });
+    }
+  });
+
+  // Brief F1 (2026-12-04): with rows still to label and no catalogue in
+  // PA_HOME, the labeler has no model, so the run must refuse (exit 1) with
+  // the exact message and never call the labeler. Can-fail: pre-fix the run
+  // proceeded on the hand-written constant.
+  it('a run with rows to label and no catalogue exits 1 without calling the labeler', async () => {
+    const catalogPath = join(process.env.PA_HOME!, 'model-catalog.json');
+    rmSync(catalogPath, { force: true });
+    const dir = tempDir('je-nocat-');
+    const historyPath = join(dir, 'conversation-history.jsonl');
+    writeFileSync(historyPath, userLine({ text: 'please refactor the parser module today' }), 'utf8');
+    const lines: string[] = [];
     let runnerCalls = 0;
     const code = await runJudgeEval(
       { limit: 150, agy: 10, dryRun: false, labelsOnly: false },
@@ -400,11 +480,7 @@ describe('typesafe-judge-eval', () => {
         ledgerPath: join(dir, 'no-ledger.sqlite'),
         evalDir: dir,
         redactFn: identity,
-        configuredFn: () => false,
-        askFn: async () => {
-          askCalls += 1;
-          return { ok: false, error: 'no-key', latencyMs: 0, retries: 0 };
-        },
+        configuredFn: () => true,
         labelerRunner: async () => {
           runnerCalls += 1;
           return { ok: false, error: 'unused' };
@@ -413,13 +489,18 @@ describe('typesafe-judge-eval', () => {
       }
     );
     assert.equal(code, 1);
-    assert.equal(askCalls, 0);
     assert.equal(runnerCalls, 0);
-    assert.equal(lines[lines.length - 1], 'typesafe judge-eval: not configured (TYPESAFE_API_KEY unset or circuit breaker open); nothing was sent');
+    assert.ok(
+      lines.includes(
+        'typesafe judge-eval: the model catalogue lists no Opus model for the claude worker, so the labeler has no model; nothing was sent'
+      ),
+      lines.join('\n')
+    );
   });
 
   it('a configured run scores typesafe, the ladder, the regex and the agy subsample', async () => {
     const dir = tempDir('je-run-');
+    const catalogPath = writeClaudeCatalog({ live: ['fake-opus-9', 'opus'], source: 'x', probed: false });
     const historyPath = join(dir, 'conversation-history.jsonl');
     const outPath = join(dir, 'out', 'judge.jsonl');
     const labelsByText: Record<string, string> = {
@@ -430,35 +511,40 @@ describe('typesafe-judge-eval', () => {
     };
     writeFileSync(historyPath, Object.keys(labelsByText).map((text) => userLine({ text })).join('\n'), 'utf8');
     const purposes: string[] = [];
-    const agyOptions: Array<{ model: string; timeoutMs: number; command?: string }> = [];
+    const agyOptions: Array<{ model?: string; timeoutMs: number; command?: string }> = [];
     const lines: string[] = [];
-    const code = await runJudgeEval(
-      { limit: 150, agy: 3, dryRun: false, labelsOnly: false, outPath },
-      {
-        print: (line) => lines.push(line),
-        historyPath,
-        ledgerPath: join(dir, 'no-ledger.sqlite'),
-        evalDir: dir,
-        redactFn: identity,
-        configuredFn: () => true,
-        loadConfigFn: async () => ({ policy: { judge_model: 'm', judge_timeout_ms: 5 }, claudeCommand: 'claude' }),
-        labelerRunner: async (prompt: string) => ({
-          ok: true,
-          stdout: labelerStdout(recordsOf(prompt).map((r) => ({ id: r.id, label: labelsByText[r.text], reason: 'fixture' }))),
-        }),
-        askFn: async (request: TypeSafeRequest, opts: { purpose: string }) => {
-          purposes.push(opts.purpose);
-          const text = (request.state as { request: string }).request;
-          if (text.startsWith('please refactor')) return choiceResult('code', 0.97);
-          if (text.startsWith('remind me')) return choiceResult('code', 0.6);
-          return { ok: false, error: 'timeout', latencyMs: 4000, retries: 0 };
-        },
-        agyFn: async (text: string, options: { model: string; timeoutMs: number; command?: string }) => {
-          agyOptions.push(options);
-          return text.startsWith('please refactor') ? 'code' : undefined;
-        },
-      }
-    );
+    let code: number;
+    try {
+      code = await runJudgeEval(
+        { limit: 150, agy: 3, dryRun: false, labelsOnly: false, outPath },
+        {
+          print: (line) => lines.push(line),
+          historyPath,
+          ledgerPath: join(dir, 'no-ledger.sqlite'),
+          evalDir: dir,
+          redactFn: identity,
+          configuredFn: () => true,
+          loadConfigFn: async () => ({ policy: { judge_model: 'm', judge_timeout_ms: 5 }, claudeCommand: 'claude' }),
+          labelerRunner: async (prompt: string) => ({
+            ok: true,
+            stdout: labelerStdout(recordsOf(prompt).map((r) => ({ id: r.id, label: labelsByText[r.text], reason: 'fixture' }))),
+          }),
+          askFn: async (request: TypeSafeRequest, opts: { purpose: string }) => {
+            purposes.push(opts.purpose);
+            const text = (request.state as { request: string }).request;
+            if (text.startsWith('please refactor')) return choiceResult('code', 0.97);
+            if (text.startsWith('remind me')) return choiceResult('code', 0.6);
+            return { ok: false, error: 'timeout', latencyMs: 4000, retries: 0 };
+          },
+          agyFn: async (text: string, options: { model?: string; timeoutMs: number; command?: string }) => {
+            agyOptions.push(options);
+            return text.startsWith('please refactor') ? 'code' : undefined;
+          },
+        }
+      );
+    } finally {
+      rmSync(catalogPath, { force: true });
+    }
     assert.equal(code, 0, lines.join('\n'));
     const expected = [
       'labels: code=1 general=2 unclear=1 label_error=0 cached=0 labeled_now=4 labeler_calls=1',
@@ -579,5 +665,149 @@ describe('createClaudeLabelerRunner: profile.cli_env in the labeler child env', 
       if (savedBase === undefined) delete process.env.ANTHROPIC_BASE_URL;
       else process.env.ANTHROPIC_BASE_URL = savedBase;
     }
+  });
+});
+
+// Catalogue-shape guard (2026-12-04 crash fix): `resolveAgyJudgeModel` used to
+// call `entry.live.find(...)` unguarded, so a hand-edited model-catalog.json
+// whose `workers.agy` lacked `live` (or had a non-array one, or was a bare
+// string) threw at config load and every `pa typesafe eval` exited 1. The
+// contract is "wrong shape ⇒ safe fallback, never throws": a wrong-shaped
+// entry reads as no entry (undefined). Each case writes a top-level-VALID
+// catalogue (version 1 + generatedAt, per readModelCatalogFile) into
+// test-env-guard's temp PA_HOME and wrong-shapes only the agy entry. Can-fail:
+// pre-fix, cases 3-5 throw TypeError instead of returning undefined, and case
+// 7 reads the operator's real ~/.pa file if one exists.
+describe('resolveAgyJudgeModel (catalogue shapes, 2026-12-04)', () => {
+  const catalogPath = join(process.env.PA_HOME!, 'model-catalog.json');
+
+  function writeCatalog(agyEntry: unknown): void {
+    mkdirSync(process.env.PA_HOME!, { recursive: true });
+    writeFileSync(
+      catalogPath,
+      JSON.stringify({ version: 1, generatedAt: '2026-12-04T00:00:00.000Z', workers: { agy: agyEntry } }),
+      'utf8'
+    );
+  }
+
+  afterEach(() => {
+    rmSync(catalogPath, { force: true });
+  });
+
+  it('prefers the -low live variant', () => {
+    writeCatalog({ live: ['gemini-9-pro-high', 'gemini-9-pro-low'] });
+    assert.equal(resolveAgyJudgeModel(), 'gemini-9-pro-low');
+  });
+
+  it('no -low variant takes the cheapest tier of the same family', () => {
+    writeCatalog({ live: ['gemini-9-pro-high', 'gemini-9-pro-medium'] });
+    // Can-fail: the pre-F1 code fell back to the catalogue default, live[0].
+    assert.equal(resolveAgyJudgeModel(), 'gemini-9-pro-medium');
+  });
+
+  it('the cheapest tier wins regardless of file order', () => {
+    writeCatalog({ live: ['gemini-9-pro-xhigh', 'gemini-9-pro-low', 'gemini-9-pro-high'] });
+    assert.equal(resolveAgyJudgeModel(), 'gemini-9-pro-low');
+  });
+
+  it('the default names the family, not the tier — the cheapest tier of that family is taken', () => {
+    writeCatalog({ live: ['gemini-9-pro-high', 'gemini-9-pro-medium'], default: 'gemini-9-pro-high' });
+    assert.equal(resolveAgyJudgeModel(), 'gemini-9-pro-medium');
+  });
+
+  it('two families with no default yield undefined', () => {
+    writeCatalog({ live: ['gemini-9-pro-low', 'gemini-9-flash-low'] });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('with several families the default picks the family whose cheapest tier is taken', () => {
+    writeCatalog({ live: ['gemini-9-pro-low', 'gemini-9-flash-low'], default: 'gemini-9-flash-high' });
+    assert.equal(resolveAgyJudgeModel(), 'gemini-9-flash-low');
+  });
+
+  it('ids without a ladder tier take no part', () => {
+    writeCatalog({ live: ['gemini-9-pro-minimal', 'gemini-9-pro'] });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('the effort ladder is the tier vocabulary, cheapest first', () => {
+    assert.deepEqual([...AGY_EFFORT_LADDER], ['low', 'medium', 'high', 'xhigh']);
+  });
+
+  it('entry without a live key reads as no entry', () => {
+    writeCatalog({ default: 'gemini-9-pro-high' });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('entry is a bare string reads as no entry', () => {
+    writeCatalog('oops');
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('live is a non-array string reads as no entry', () => {
+    writeCatalog({ live: 'gemini-9-pro-low' });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('empty live array reads as no entry', () => {
+    writeCatalog({ live: [] });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+
+  it('no catalogue file at all reads as no entry', () => {
+    rmSync(catalogPath, { force: true });
+    assert.equal(resolveAgyJudgeModel(), undefined);
+  });
+});
+
+// Brief F1 (2026-12-04): the labeler model comes from the catalogue ONLY —
+// the claude worker's live Opus-tier id (aliasTargets.opus when live), else
+// the bare `opus` alias when the catalogue lists it live and names no target,
+// else undefined (the eval refuses to label). Fake ids only; each case writes
+// a top-level-VALID catalogue into test-env-guard's temp PA_HOME.
+describe('resolveLabelerModel (catalogue, 2026-12-04)', () => {
+  const catalogPath = join(process.env.PA_HOME!, 'model-catalog.json');
+
+  function writeCatalog(claudeEntry: unknown): void {
+    mkdirSync(process.env.PA_HOME!, { recursive: true });
+    writeFileSync(
+      catalogPath,
+      JSON.stringify({ version: 1, generatedAt: '2026-12-04T00:00:00.000Z', workers: { claude: claudeEntry } }),
+      'utf8'
+    );
+  }
+
+  afterEach(() => {
+    rmSync(catalogPath, { force: true });
+  });
+
+  it('the live opus target wins', () => {
+    writeCatalog({ live: ['fake-opus-9', 'fake-sonnet-9', 'opus'], source: 'x', probed: false, aliasTargets: { opus: ['fake-opus-9'] } });
+    assert.equal(resolveLabelerModel(), 'fake-opus-9');
+  });
+
+  it('the bare alias listed live with no target is accepted', () => {
+    writeCatalog({ live: ['fake-sonnet-9', 'opus'], source: 'x', probed: false });
+    assert.equal(resolveLabelerModel(), 'opus');
+  });
+
+  it('a non-live target and a non-live alias yield undefined', () => {
+    writeCatalog({ live: ['fake-sonnet-9'], source: 'x', probed: false, aliasTargets: { opus: ['fake-opus-9'] } });
+    assert.equal(resolveLabelerModel(), undefined);
+  });
+
+  it('a string entry reads as no entry', () => {
+    writeCatalog('oops');
+    assert.equal(resolveLabelerModel(), undefined);
+  });
+
+  it('a non-array live reads as no entry', () => {
+    writeCatalog({ live: 'fake-opus-9' });
+    assert.equal(resolveLabelerModel(), undefined);
+  });
+
+  it('no catalogue file yields undefined', () => {
+    rmSync(catalogPath, { force: true });
+    assert.equal(resolveLabelerModel(), undefined);
   });
 });

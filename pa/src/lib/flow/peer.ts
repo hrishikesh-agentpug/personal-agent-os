@@ -1,7 +1,7 @@
-/** The Windows peer cycle (build-spec 2.9): six checks, each one output line
- *  `FLOW PEER <check> <OK|ALARM|SKIP|DONE> <detail>`. It scans the oldest approval that has no outcome and no
- *  verdict of this machine, watches the Mac's nightly run from outside (off-host detector, O14/O18), checks the
- *  daily freshness of the Mac's status, and writes `peer-alive` at most once an hour. */
+/** The Windows peer cycle (build-spec 2.9): each check one output line `FLOW PEER <check> <OK|ALARM|SKIP|DONE> <detail>`.
+ *  It watches the Mac's nightly run from outside (off-host detector, O14/O18), checks the daily freshness of the
+ *  Mac's status, and writes `peer-alive` at most once an hour. It starts no privacy read (operator decision
+ *  2026-12-10: the one read runs on the publisher before merge moves to the release branch). */
 import { spawn } from 'child_process';
 import { existsSync, mkdirSync, rmSync } from 'fs';
 import { join } from 'path';
@@ -82,30 +82,9 @@ export async function peerCycle(ctx: FlowContext, emit: Emit): Promise<void> {
     if (disk.below) { line('disk', 'ALARM', `free=${Math.floor(disk.free * 10) / 10}GiB floor=${ctx.flow.disk_floor_gb}GiB`); return; }
     line('disk', 'OK', `free=${Number.isFinite(disk.free) ? Math.floor(disk.free) : 'unknown'}GiB`);
 
-    // (2) + (3) the private tags, then the oldest approval that needs this machine's verdict
-    await step('scan', () => {
-      const running = readRunningScans(ctx);
-      const stalled = evalScans(ctx, now).stalled;
-      for (const s of stalled) {
-        applyLadder(ctx, st, now, {
-          detector: 'scans', reason: `scan-stalled:${s.label}`, night: today,
-          recover: () => { if (s.pid > 1 && pidAlive(s.pid)) { try { process.kill(s.pid, 'SIGTERM'); } catch { /* gone */ } } if (s.file) rmSync(s.file, { force: true }); },
-          subject: FLOW_SUBJECTS.alarm(`scans scan-stalled:${s.label}`), dedupKey: `flow:alarm:scans-${s.label}:${today}`,
-        });
-      }
-      clearAlarms(st, 'scans', stalled.map((s) => `scan-stalled:${s.label}`));
-      const live = running.filter((s) => !stalled.includes(s));
-      if (live.length > 0) { line('scan', 'SKIP', `running=${live.map((s) => s.label).join(',')}`); return; }
-      const next = nextApprovalToScan(ctx);
-      if (!next.ok) { line('scan', 'SKIP', 'cannot-read-private-tags'); return; }
-      if (!next.tag) { line('scan', 'OK', 'no approval needs a verdict'); return; }
-      const spawned = st.scanSpawnedAtMs[next.tag];
-      if (spawned && Date.now() - spawned < 2 * MIN) { line('scan', 'SKIP', `starting ${next.tag}`); return; }
-      if (!refreshScanMirror(ctx)) { line('scan', 'ALARM', 'mirror-refresh-failed'); return; }
-      if (!spawnScan(ctx, next.tag)) { line('scan', 'ALARM', 'spawn-failed'); return; }
-      st.scanSpawnedAtMs[next.tag] = Date.now();
-      line('scan', 'DONE', `started ${next.tag}`);
-    });
+    // (2) + (3) retired 2026-12-10 (operator decision): this machine starts no privacy read. The one read runs on
+    // the publisher before the merge branch moves to the release branch; nextApprovalToScan/spawnScan stay for a
+    // read started by hand.
 
     // (4) off-host detector on the Mac's status, every 30 minutes inside the Mac's window
     await step('off-host', () => {

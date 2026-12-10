@@ -33,20 +33,23 @@ A routing row is healed only when exactly one level-matched next-generation cand
 - **Kilo publishes costs via `kilo models --verbose`** (per-model JSON: cost input/output,
   cache read/write, context/output limits, capabilities; models.dev-backed). Opencode's CLI
   publishes a bare model list only.
-- **The candidate pool is bench-aware (devin quota hotfix, 2026-11-12)**: `resolveHopModel`
+- **The candidate pool is bench-aware (devin quota scope corrected 2026-12-08)**: `resolveHopModel`
   R1 drops candidates whose CLI carries an ACTIVE rate-limit bench (whole pool → the R2
-  ineligible return) or whose own `modelTag(cli, id)` is benched; `loadModelResolutionDeps`
+  ineligible return), whose own `modelTag(cli, id)` is benched, or — for devin's shared
+  `devin-__paid__` pool bench — whose catalog row is positively paid (an all-paid alias
+  included); Free rows survive that pool bench. `loadModelResolutionDeps`
   wires it from `lib/availability-store.ts`'s `peekActiveBenches` — the availability STORE
   owns the bench snapshot wiring; model-resolution imports the owner directly (2026-11-14
   availability-unification; the old rate-limits re-export is compat only). Sync, fail-open —
   absent/corrupt state =
   empty sets = no filtering. The bench WRITER is `recordRateLimit` (ONE writer), which
-  since 2026-11-12 records a second `<cli>::<model>` key beside the worker key from the
-  dispatch's claimed cap tag. `::` keys must never be read by worker-name readers; the bot's
+  records the claimed `<cli>::<model>` key; a positive devin paid refusal ALSO records
+  `devin::__paid__` INSTEAD of the worker key, while every free/default/unknown refusal
+  keeps the worker key. `::` keys must never be read by worker-name readers; the bot's
   expiry evictor sweeps them with everything else. Evidence:
   plans/2026-11-12-devin-quota-REPORT.md (archived in the old runtime tree)
-  (the WP-S paid-refusal `benchExempt` — classify-but-never-bench — was the incident's root
-  cause; retired).
+  (the WP-S paid-refusal `benchExempt` — classify-but-never-bench — stays retired: the
+  paid-pool bench is what stops re-picking exhausted paid rows).
 - **The 06:35 devin hop (vi-e34c912f8038) did NOT die at the first-output deadline** — the
   report's line "died at the first-output deadline" is wrong on mechanism. WP-16 exempts
   plain-text workers by construction (`worker-exec.ts`: `firstOutputDeadlineMs = 0` unless
@@ -178,6 +181,29 @@ A routing row is healed only when exactly one level-matched next-generation cand
 - **Placement candidates are tenant-scoped at the typed-route ask (code deep-recheck 2026-11-23, BI-T1/VT1-3)**: `voiceInboxPlacementCandidates(cap, current, tenantId)` — unscoped, a member's routing ask carried the operator's conversations and any ask could pick a cross-tenant JOIN that route_task.py refuses. Area candidates (the operator's topic registry) are still offered to member tasks and the placement reason names the area in her work log — escalated as a product decision, not fixed.
 - **A fixture ledger without a `tenants.role` column fail-closes EVERY tenant to member** (`tenantRoleCached` throws on the missing column) — when a glance test pins lane-brain-cwd behavior, its ledger schema must carry `role`, or the derivation (for lane-shaped keys) reads a suffixed dir that does not exist.
 
+## Quick-ask rung-2 gotchas (rung-2-dead wave, 2026-12-04)
+
+- **`GLANCE_WRITER_FAMILIES` is `['claude', 'zclaude']`** — both speak the tool-less
+  claude-CLI dialect (`glanceWriterArgs`). It was `['claude']` until 2026-12-04; with the
+  claude CLI operator-reserved (prefs-off), rung 2 (`resolveCheapestToolLessModel`) was dead
+  machine-wide (36 `notes-refresh: no answer` rows, 0 ok, one day). Do not narrow it back to
+  claude-only without a replacement candidate.
+- **zclaude is skipped during the z.ai peak window** (weekday 06:00-10:00 UTC, `isPeakWindow`
+  from `lib/peak-window.ts` — the single source) inside `resolveCheapestToolLessModel` only;
+  `resolveGlanceWriter` has NO window guard by design (it inherits the conversation's sticky
+  incumbent CLI, which the router already window-demotes). The window is pinned in tests via
+  the `ToolLessResolveDeps.nowFn` seam — never the real clock, never absolute-date wall reads.
+- The claude CLI stays prefs-gated in rung 2 like everywhere else — adding zclaude changed
+  nothing about that. Pinned: `thread-notes-quick-ask.test.ts` QA1/QA2, `glance-writer.test.ts`
+  W1/W15.
+- **The peak skip is name-pinned to `zclaude` and uses the DEFAULT window** (verifier
+  2026-12-04): a THIRD z.ai-backed claude-dialect family would NOT be skipped — derive the
+  skip from `config.zai_workers` (as `router.ts` does) if one is ever added; and the guard
+  ignores a `cost_tier.peak_window_utc` override (`resolvePeakWindowUtc`), which the router
+  and cooldown-recovery-probe DO honor — keep them in sync if that knob is ever set.
+  `READER_FAMILIES` stays claude-only (fence-scoped), so the SPEC-B reader rung stays dead
+  while claude is prefs-off — known, not part of this wave.
+
 ## Reader rung gotchas (SPEC-B WP-B1, 2026-11-30)
 
 - **`--restricted` is the fence layer.** The live negative control (no `--restricted`, with bypass) leaks the outside canary; `--tools Read,Grep,Glob` alone is not the fence. `--json-schema` adds the CLI's own `StructuredOutput` tool to the init tool list (answer object only; the live L4 filters it).
@@ -187,3 +213,4 @@ A routing row is healed only when exactly one level-matched next-generation cand
 - Live gate: `PA_LIVE_READER=1 PA_LIVE_READER_CLAUDE_CONFIG_DIR=<dir> node scripts/run-tests.mjs quick-ask-reader-live` (about $0.02).
 - Follow-up classify, widened criteria (2026-11-30, turn parts slice C): FollowupEvidence.widened (set by the vi engine only with the reading agent) swaps in followupCriteriaWidened()/FOLLOWUP_INSTRUCTIONS_WIDENED and drops the 0.75 ask gate; absent = the earlier request byte for byte (hash-pinned in followups-v2-core.test.ts). Live regression gate over the stored corrections set: tests/followup-classify-live.test.ts (PA_LIVE_CLASSIFY=1).
 - **No `TYPESAFE_API_KEY` in secrets.env ⇒ nothing classifies** (the 2026-12-06 Mac ran unclassified for a week): every routed turn logs `classify-failed` and lands on the floor worker. Verify with `pa typesafe check` and `tier` present in `model-router-shadow.jsonl` lines; the per-machine bootstrap list is docs/INSTALL.md § New-machine bootstrap.
+- **Answer turns ask afresh; the ask can read the running turn's progress (2026-12-09)**: `LaneDispatchInput.leadText` (the operator's answer + its question, put BEFORE the classification text) and `progressLog` (newest work-step lines from `voiceInboxProgressLog`, the ONE reader in `lib/voice-inbox-ledger.ts`; ≤8 lines / 1,500 chars) ride a FRESH ask only — a carry ignores both. `STEER_WAIT_PROGRESS_RULE` joins the steer_wait instructions ONLY when a non-empty log rides the ask, so the C1c literal stays exact; shadow lines carry the COUNT (`progressLines`), never the text. Pins: `midturn-progress-log.test.ts` + `answer-reroute.test.ts` (vi), `model-router-classifier` P1.

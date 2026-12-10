@@ -22,7 +22,6 @@ Eleven example skills ship in `examples/skills/`:
 - **topic-brain-distill** — Per-topic memory consolidation.
 - **self-improver** — Autonomous analysis and fix proposal loop.
 - **worker-capability-watch** — Ops watchdog: pages when worker CLIs disappear.
-- **rate-limit-retrospective** — Ops watchdog: summarizes rate-limit patterns.
 - **human-gated-blocker-watch** — Ops watchdog: escalates human-gated faults.
 - **injection-redteam** — Regression test: validates prompt-injection defenses.
 - **brain-recheck** — Brain audit: scans `CLAUDE.md` for outdated claims.

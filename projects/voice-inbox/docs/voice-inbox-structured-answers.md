@@ -72,4 +72,5 @@ When writing `result_summary` or `result_structured`, workers should:
 2. For inline images: attach the image file to the task, then reference it with `:::img <filename>` on its own line.
 3. Provide a standalone `result_short` (1-2 plain sentences, product terms, uncapped) via `task_complete.py --short`.
 4. For structured answers, use one of the declared types above. Unknown types fall back to a readable list.
-5. Actions: `call` (tel:), `link` (https:// only), `task` (creates feedback task), `save` (local bookmark), `share` (OS share sheet).
+5. Actions: `call` (tel:), `link` (https:// only), `task` (sends its `prompt` as the NEXT TURN of this same conversation — it runs with this conversation's history, in this conversation's topic, so write the prompt as one complete work order), `save` (local bookmark), `share` (OS share sheet).
+6. A form-set's Submit (`create-task` and `update-conversation` alike) sends the answers as the NEXT TURN of this same conversation, under the same rule.

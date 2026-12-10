@@ -29,6 +29,7 @@ import {
 import type { WorkerConfig } from '../src/types.js';
 import {
   evaluateAvailability,
+  measuredExhaustion,
   workerVerdict,
   availabilityHealthSnapshot,
   retireNegative,
@@ -546,5 +547,115 @@ describe('readAvailabilityDisplaySnapshot', () => {
     assert.deepEqual(snap.rows, []);
     assert.deepEqual(snap.opencodeHealth.limitedUntil, {});
     assert.deepEqual(snap.opencodeHealth.catalog, []);
+  });
+});
+
+// ── measured exhaustion (2026-12-04 trusting rule) ─────────────────────────
+
+describe('measuredExhaustion (a fresh spent window is a bench)', () => {
+  function quota(
+    atMs: number,
+    windows: Array<{ usedPct: number; pool?: 'gemini' | '3p'; resetsAt?: string | null; scope?: 'paid' }>,
+    source: QuotaStateFile['source'] = 'provider-api',
+  ): QuotaStateFile {
+    return {
+      schemaVersion: 1,
+      worker: 'w1',
+      at: new Date(atMs).toISOString(),
+      source,
+      windows: windows.map((w, i) => ({
+        minutes: 300,
+        label: `w${i}`,
+        usedPct: w.usedPct,
+        resetsAt: w.resetsAt === undefined ? new Date(NOW + 4 * 24 * 60 * 60_000).toISOString() : w.resetsAt,
+        ...(w.pool ? { pool: w.pool } : {}),
+        ...(w.scope ? { scope: w.scope } : {}),
+      })),
+      headroom: 'unknown',
+      confidence: 'measured',
+    };
+  }
+
+  it('a spent window with a stated reset → that reset', () => {
+    const reset = new Date(NOW + 4 * 24 * 60 * 60_000).toISOString();
+    assert.equal(measuredExhaustion(quota(NOW, [{ usedPct: 100, resetsAt: reset }]), NOW), reset);
+  });
+
+  it('a window with room → undefined (only a FULL window benches)', () => {
+    assert.equal(measuredExhaustion(quota(NOW, [{ usedPct: 99 }]), NOW), undefined);
+  });
+
+  it('a stale provider-api file (older than 60 min) → undefined', () => {
+    assert.equal(measuredExhaustion(quota(NOW - 2 * 60 * 60_000, [{ usedPct: 100 }]), NOW), undefined);
+  });
+
+  it('pooled: one pool with room → undefined; EVERY pool spent → the latest reset', () => {
+    const g = new Date(NOW + 60 * 60_000).toISOString();
+    const p = new Date(NOW + 2 * 60 * 60_000).toISOString();
+    assert.equal(measuredExhaustion(quota(NOW, [
+      { usedPct: 100, pool: 'gemini', resetsAt: g },
+      { usedPct: 40, pool: '3p', resetsAt: p },
+    ]), NOW), undefined);
+    assert.equal(measuredExhaustion(quota(NOW, [
+      { usedPct: 100, pool: 'gemini', resetsAt: g },
+      { usedPct: 100, pool: '3p', resetsAt: p },
+    ]), NOW), p);
+  });
+
+  it('a spent paid-scope window is ignored (free models may still answer)', () => {
+    assert.equal(measuredExhaustion(quota(NOW, [{ usedPct: 100, scope: 'paid' }]), NOW), undefined);
+  });
+
+  it('a spent rolling window with no reset benches for one hour, never a guessed multi-day window', () => {
+    const until = measuredExhaustion(quota(NOW, [{ usedPct: 100, resetsAt: null }]), NOW);
+    assert.equal(until, new Date(NOW + 60 * 60_000).toISOString());
+  });
+});
+
+describe('measured exhaustion at the availability seam', () => {
+  const RESET = new Date(NOW + 4 * 24 * 60 * 60_000).toISOString();
+
+  async function seedSpent(usedPct = 100): Promise<void> {
+    await writeQuotaState({
+      schemaVersion: 1,
+      worker: 'w1',
+      at: new Date().toISOString(),
+      source: 'provider-api',
+      windows: [{ minutes: 10080, label: 'weekly', usedPct, resetsAt: RESET, pool: 'gemini' }],
+      headroom: 'unknown',
+      confidence: 'measured',
+    });
+  }
+
+  it('workerVerdict: a fresh spent quota is unavailable, reason cooldown, classification quota-exhausted', async () => {
+    await seedSpent();
+    const v = await workerVerdict('w1');
+    assert.equal(v.available, false);
+    assert.equal(v.reason, 'cooldown');
+    assert.equal(v.evidence?.classification, 'quota-exhausted');
+    assert.equal(v.evidence?.until, RESET);
+  });
+
+  it('workerVerdict: a quota with room leaves the worker available', async () => {
+    await seedSpent(50);
+    const v = await workerVerdict('w1');
+    assert.equal(v.available, true);
+  });
+
+  it('availabilityHealthSnapshot: the spent worker reads cooling (the rung-3 floor demotes it)', async () => {
+    await seedSpent();
+    const health = await availabilityHealthSnapshot(['w1', 'w2']);
+    assert.equal(health.get('w1')?.isCoolingDown, true);
+    assert.equal(health.get('w2')?.isCoolingDown, false);
+  });
+
+  it('display snapshot: the derived bench row appears even with an empty store', async () => {
+    await seedSpent();
+    const snap = await readAvailabilityDisplaySnapshot({ home: dir, nowMs: Date.now() });
+    const row = snap.rows.find((r) => r.worker === 'w1');
+    assert.ok(row, 'a spent worker must not read as Ready');
+    assert.equal(row!.reason, 'cooldown');
+    assert.equal(row!.classification, 'quota-exhausted');
+    assert.equal(row!.until, RESET);
   });
 });

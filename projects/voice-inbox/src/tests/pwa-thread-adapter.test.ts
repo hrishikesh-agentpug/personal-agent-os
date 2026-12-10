@@ -21,7 +21,7 @@
  * Harness: a temp PA_HOME (paHomeDir) + temp store root; the REAL pa-core
  * thread store + executor modules from pa/dist. Never touches ~/.pa.
  */
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1559,4 +1559,131 @@ describe('pwa thread adapter on the unified lane engine (phase D WP-D12)', () =>
     assert.ok(memberSlug.endsWith('-0-0-t-1700000000001'), `the suffix survives slugification (got ${memberSlug})`);
     assert.ok(operatorSlug.endsWith('-0-0'), `the bare slug is unchanged (got ${operatorSlug})`);
   });
+  // --- wedged ledger writes count as failed heartbeat ticks (2026-12-04 incident, merged 2026-12-09) --
+  // Machine-level disk/DB pressure made EVERY task_telemetry.py write exceed the
+  // 30 s kill timer (vi-21c95e4b79a0): one doomed python per tick for as long as
+  // the stall lasted. spawnLedgerScript resolves false for a killed write, so the
+  // beat loop's breaker counts it as a failed tick and stops after 5 in a row; a
+  // completed write resets the count. Both the kill setTimeout and the heartbeat
+  // setInterval are mocked: one advance() fires one tick, and a wedged child's
+  // kill (30 s) lands inside that same 60 s window.
+  describe('run heartbeat: wedged ledger writes trip the breaker', () => {
+    const INTERVAL_MS = 60_000;
+    type Kind = 'wedged' | 'ok';
+    const flush = async (): Promise<void> => {
+      for (let j = 0; j < 5; j += 1) await new Promise((r) => setImmediate(r));
+    };
+    const advance = async (cycles = 1): Promise<void> => {
+      for (let i = 0; i < cycles; i += 1) {
+        mock.timers.tick(INTERVAL_MS);
+        await flush();
+      }
+    };
+    const advanceUntil = async (pred: () => boolean, maxCycles = 20): Promise<void> => {
+      for (let i = 0; i < maxCycles && !pred(); i += 1) await advance();
+    };
+    type Log = { level: string; msg: string; ctx?: Record<string, unknown> };
+    const killWarns = (logs: Log[]): Log[] => logs.filter((l) => l.msg.includes('wedged past 30s — killed'));
+    const breakers = (logs: Log[]): Log[] => logs.filter((l) => l.msg.startsWith('run heartbeat stopped after'));
+
+    afterEach(() => {
+      _setPwaThreadAdapterSpawnForTest(undefined);
+    });
+
+    function start(plan: Kind[]): { done: Promise<unknown>; release: () => void; spawns: SpawnCall[]; logs: Log[] } {
+      const spawns: SpawnCall[] = [];
+      const logs: Log[] = [];
+      _setPwaThreadAdapterSpawnForTest(((cmd: string, args: readonly string[], opts: SpawnCall['opts']) => {
+        spawns.push({ cmd, args: [...args], opts });
+        const kind = plan.length > 0 ? (plan.shift() as Kind) : 'wedged';
+        const fake = new EventEmitter() as ChildProcess;
+        (fake as unknown as { stderr: EventEmitter | null }).stderr = new EventEmitter();
+        if (kind === 'ok') {
+          queueMicrotask(() => fake.emit('close', 0));
+        } else {
+          (fake as unknown as { kill: () => boolean }).kill = () => {
+            queueMicrotask(() => fake.emit('close', null));
+            return true;
+          };
+        }
+        return fake;
+      }) as unknown as typeof import('node:child_process').spawn);
+      const rec = {
+        id: 't-7',
+        n: 1,
+        title: 'work the thing',
+        goal: 'g',
+        status: 'running',
+        createdAt: '2026-12-04T08:00:00.000Z',
+        updatedAt: '2026-12-04T08:00:00.000Z',
+        workdir: 'D:/work',
+        runSeq: 1,
+        attempts: 0,
+        pendingInput: [],
+        voiceTaskIds: ['vi-0123456789ab'],
+      } as unknown as Parameters<typeof pwaDispatchFn>[1];
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const laneDeps = {
+        pa: {},
+        runHeartbeat: { intervalMs: INTERVAL_MS },
+        runTurnFn: async (): Promise<{ output: string; worker: string }> => {
+          await gate;
+          return { output: 'ok', worker: 'fake' };
+        },
+      } as unknown as LaneExecutorDeps;
+      const d: PwaThreadDeps = {
+        laneDeps,
+        store: { async getThread(): Promise<Parameters<typeof pwaDispatchFn>[1]> { return rec; } } as unknown as PwaThreadDeps['store'],
+        engine: {} as unknown as PwaThreadDeps['engine'],
+        pwaLanes: {} as unknown as PwaThreadDeps['pwaLanes'],
+        log: (level: 'info' | 'warn' | 'error', msg: string, ctx?: Record<string, unknown>) => {
+          logs.push({ level, msg, ctx });
+        },
+      };
+      const done = pwaDispatchFn('0_5', rec, d)('', {});
+      return { done, release, spawns, logs };
+    }
+
+    it('HB-W1: five killed writes in a row stop the heartbeat — one warn, every kill tagged as a ledger write, no further spawns', async () => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+      const h = start([]);
+      try {
+        await advanceUntil(() => breakers(h.logs).length >= 1);
+        const warns = breakers(h.logs);
+        assert.equal(warns.length, 1, `ONE breaker warn, got ${JSON.stringify(h.logs)}`);
+        assert.equal(warns[0]!.msg, 'run heartbeat stopped after 5 consecutive failed ticks (pwa-0_5-th1)');
+        assert.equal(killWarns(h.logs).length, 5, `exactly five killed writes, got ${JSON.stringify(h.logs)}`);
+        for (const l of killWarns(h.logs)) assert.equal(l.ctx?.phase, 'ledger-write', JSON.stringify(l.ctx));
+        const atStop = h.spawns.length;
+        await advance(3);
+        assert.equal(h.spawns.length, atStop, 'the stopped heartbeat spawns nothing');
+        assert.equal(breakers(h.logs).length, 1, 'one warn only');
+      } finally {
+        h.release();
+        await h.done;
+        mock.timers.reset();
+      }
+    });
+
+    it('HB-W2: a completed write resets the count — four kills, one success, four kills do not trip; the fifth in a row does', async () => {
+      mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+      const h = start(['wedged', 'wedged', 'wedged', 'wedged', 'ok', 'wedged', 'wedged', 'wedged', 'wedged']);
+      try {
+        await advanceUntil(() => killWarns(h.logs).length >= 8);
+        assert.equal(killWarns(h.logs).length, 8);
+        assert.equal(breakers(h.logs).length, 0, `no breaker before the fifth consecutive kill, got ${JSON.stringify(h.logs)}`);
+        await advanceUntil(() => breakers(h.logs).length >= 1);
+        assert.equal(breakers(h.logs).length, 1, 'the fifth consecutive kill trips the breaker');
+        assert.equal(killWarns(h.logs).length, 9);
+      } finally {
+        h.release();
+        await h.done;
+        mock.timers.reset();
+      }
+    });
+  });
+
 });

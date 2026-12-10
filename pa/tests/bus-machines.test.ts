@@ -187,7 +187,7 @@ describe('P6 machine list v2', () => {
     ['port 65536', { profile: 'personal', route: { host: 'h', port: 65536, keyPath: '/k' } }],
     ['a non-integer port', { profile: 'personal', route: { host: 'h', port: 22.5, keyPath: '/k' } }],
     ['a missing keyPath', { profile: 'personal', route: { host: 'h' } }],
-    ['an unknown profile', { profile: 'family', route: { host: 'h', keyPath: '/k' } }],
+    ['an invalid profile (uppercase)', { profile: 'Family', route: { host: 'h', keyPath: '/k' } }],
     ['a missing profile', { route: { host: 'h', keyPath: '/k' } }],
     ['a non-boolean self', { profile: 'personal', self: 'yes' }],
   ];
@@ -215,6 +215,56 @@ describe('P6 machine list v2', () => {
     assert.deepEqual(await m.readMachineList(), []);
     await writeList({ version: 2, machines: 'x' });
     assert.deepEqual(await m.readMachineList(), []);
+  });
+
+  it('a local-transport entry parses with paHome ~ expanded and no route', async () => {
+    const m = await mods();
+    await writeList({
+      version: 2,
+      machines: {
+        mac: { profile: 'work', self: true },
+        'member2-hp': { profile: 'member2', transport: 'local', paHome: '~/pa-home-member2' },
+      },
+    });
+    const list = await m.readMachineList();
+    assert.deepEqual(list.map((e: any) => e.name).sort(), ['mac', 'member2-hp']);
+    const peer = list.find((e: any) => e.name === 'member2-hp');
+    assert.equal(peer.profile, 'member2');
+    assert.equal(peer.transport, 'local');
+    assert.equal(peer.paHome, join(homedir(), 'pa-home-member2'));
+    assert.equal(peer.route, undefined);
+  });
+
+  it('drops route + transport together, a local entry without paHome, and transport "ssh"', async () => {
+    const m = await mods();
+    const cases: Array<[string, unknown]> = [
+      ['route + transport', { profile: 'personal', transport: 'local', paHome: '/p', route: { host: 'h', keyPath: '/k' } }],
+      ['local without paHome', { profile: 'personal', transport: 'local' }],
+      ['local with a blank paHome', { profile: 'personal', transport: 'local', paHome: '   ' }],
+      ['transport ssh', { profile: 'personal', transport: 'ssh', paHome: '/p' }],
+    ];
+    for (const [label, entry] of cases) {
+      await writeList({ version: 2, machines: { mac: { profile: 'work', self: true }, peer: entry } });
+      assert.deepEqual((await m.readMachineList()).map((e: any) => e.name), ['mac'], label);
+    }
+  });
+
+  it('widened vocabulary: accepts "member2"; rejects "Member2", "member2_1" and ""', async () => {
+    const m = await mods();
+    const cases: Array<[string, boolean]> = [
+      ['member2', true],
+      ['Member2', false],
+      ['member2_1', false],
+      ['', false],
+    ];
+    for (const [profile, kept] of cases) {
+      await writeList({ version: 2, machines: { mac: { profile: 'work', self: true }, peer: { profile } } });
+      assert.deepEqual(
+        (await m.readMachineList()).map((e: any) => e.name),
+        kept ? ['mac', 'peer'] : ['mac'],
+        `profile ${JSON.stringify(profile)}`,
+      );
+    }
   });
 
   it('path helpers sit under <PA_HOME>/bus (§3.5); busSpoolDir refuses a bad peer', async () => {
@@ -253,13 +303,21 @@ describe('P6 senderProfile', () => {
     assert.equal(m.senderProfile(), 'personal');
   });
 
+  it('reads a widened profile name such as member2', async () => {
+    const m = await mods();
+    await setup({}, { profile: 'member2' });
+    assert.equal(m.senderProfile(), 'member2');
+  });
+
   it('undefined when no config profile block, no manifest, an invalid value, or bad json', async () => {
     const m = await mods();
     await setup(null, undefined);
     assert.equal(m.senderProfile(), undefined);
     await setup({}, undefined);
     assert.equal(m.senderProfile(), undefined);
-    await setup({}, { profile: 'family' });
+    await setup({}, { profile: 'Family' });
+    assert.equal(m.senderProfile(), undefined);
+    await setup({}, { profile: 'member2_1' });
     assert.equal(m.senderProfile(), undefined);
     await setup({}, '{nope');
     assert.equal(m.senderProfile(), undefined);

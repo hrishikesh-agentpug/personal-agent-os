@@ -4,9 +4,33 @@ import { homedir } from 'os';
 import { log } from './lib/log.js';
 import { listWorkerPids, isProcessAlive } from './worker-pids.js';
 import { cwdToClaudeProjectDir } from './lib/lane-engine/session-resume.js';
+import { claudeConfigRoot } from './lib/session-discovery.js';
 
 export function resolveStateDir(stateDir: string): string {
   return stateDir.replace(/^~/, homedir());
+}
+
+const normalizeDirForCompare = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+/** True when `stateDir` resolves to the legacy `<home>/.claude/projects` tree,
+ *  the value every claude-family worker config names. */
+export function isDefaultClaudeProjectsDir(stateDir: string): boolean {
+  return normalizeDirForCompare(resolve(resolveStateDir(stateDir)))
+    === normalizeDirForCompare(resolve(join(homedir(), '.claude', 'projects')));
+}
+
+/** Where the claude CLI really writes transcripts when the profile relocates
+ *  its config dir (CLAUDE_CONFIG_DIR): `<claudeConfigRoot()>/projects`. Null
+ *  when `stateDir` is not the default tree, or when the relocation is the
+ *  default tree itself. Incident 2026-12-09: the rate-limit classifier read
+ *  the empty default tree, so a zclaude weekly-limit refusal never became a
+ *  cooldown. */
+export function relocatedClaudeProjectsDir(stateDir: string): string | null {
+  if (!isDefaultClaudeProjectsDir(stateDir)) return null;
+  const relocated = resolve(join(claudeConfigRoot(), 'projects'));
+  return normalizeDirForCompare(relocated) === normalizeDirForCompare(resolve(resolveStateDir(stateDir)))
+    ? null
+    : relocated;
 }
 
 /** Claude-family state dirs (exactly <homedir>/.claude/projects after resolveStateDir) are narrowed to the
@@ -16,10 +40,8 @@ export function resolveStateDir(stateDir: string): string {
  *  `<claudeConfigDir>/projects` (where that child really writes) before narrowing. A relative value resolves
  *  against `cwd`, the child's working directory. */
 export function scopeStateDirForCwd(stateDir: string, cwd: string, claudeConfigDir?: string): string {
+  if (!isDefaultClaudeProjectsDir(stateDir)) return stateDir;
   const resolved = resolve(resolveStateDir(stateDir));
-  const claudeProjectsDir = resolve(join(homedir(), '.claude', 'projects'));
-  const normalize = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (normalize(resolved) !== normalize(claudeProjectsDir)) return stateDir;
   const root = claudeConfigDir?.trim() ? resolve(cwd, claudeConfigDir.trim(), 'projects') : resolved;
   return join(root, cwdToClaudeProjectDir(cwd));
 }

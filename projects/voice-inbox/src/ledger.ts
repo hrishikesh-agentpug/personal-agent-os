@@ -54,6 +54,7 @@
  *  conversation_notes_state, created by the schema text.
  *  Schema v29 (pinned conversations, 2026-11-30) repeats v3's additive-column
  *  pattern: conversation_meta.pinned_at (migrateAddV29PinnedAt).
+ *  Schema v32 (conversation forks + title rename, 2026-12-07; built on Windows as v30) repeats v3's additive-column pattern: conversation_meta.forked_from and conversation_meta.recap_refresh_at (migrateAddV32ForkColumns).
  *
  * Two invariants this module owns:
  *  1. The task state machine — the transition table below is the ONLY gate a
@@ -98,7 +99,7 @@ import {
 import { readScheduledArms } from './scheduled-arms.js';
 import { FOLLOWUP_TERMINAL_STATES } from './followups.js';
 
-export const LEDGER_SCHEMA_VERSION = 31;
+export const LEDGER_SCHEMA_VERSION = 32;
 
 // --- Device metadata validation patterns (schema v19, 2026-09-30) ------------
 // Live in ONE place: routes.ts imports them for its validate-and-degrade path
@@ -233,7 +234,9 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   title_updated_at TEXT,                      -- sticky summary lines: ISO Z time the stored title last actually changed (setConversationMeta's gates); NULL = never rewritten
   recap_updated_at TEXT,                       -- sticky summary lines: ISO Z time the stored recap last actually changed (setConversationMeta's gates); NULL = never rewritten
   manual_select   TEXT,                        -- v24 (operator model select, 2026-11-13): the operator's model pick for the conversation — raw JSON-TEXT as validated by the PUT endpoint; NULL = Auto
-  pinned_at       TEXT                         -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
+  pinned_at       TEXT,                        -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
+  forked_from     TEXT,                        -- v32 (conversation forks, 2026-12-07): 'vi-<12 hex>' id of the conversation this one was forked from; NULL = not a fork. Written once, at fork creation
+  recap_refresh_at TEXT                        -- v32 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (
@@ -1150,6 +1153,26 @@ function migrateAddV31ModelSource(db: Database.Database): void {
 }
 
 /**
+ * v31 → v32 (conversation forks + title rename, 2026-12-07; built on Windows as v30, renumbered at the 2026-12-09 machine merge because the Mac had already used v30/v31): two additive,
+ * nullable columns — `conversation_meta.forked_from` and
+ * `conversation_meta.recap_refresh_at` — the v3/v24/v29 ALTER-guard pattern
+ * (own PRAGMA table_info probe, no DEFAULT, no backfill). Runs after
+ * migrateAddV29PinnedAt so a migrated table's tail matches a fresh ledger's
+ * (manual_select, pinned_at, forked_from, recap_refresh_at).
+ */
+function migrateAddV32ForkColumns(db: Database.Database): void {
+  const metaColumns = new Set(
+    (db.pragma('table_info(conversation_meta)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!metaColumns.has('forked_from')) {
+    db.exec('ALTER TABLE conversation_meta ADD COLUMN forked_from TEXT');
+  }
+  if (!metaColumns.has('recap_refresh_at')) {
+    db.exec('ALTER TABLE conversation_meta ADD COLUMN recap_refresh_at TEXT');
+  }
+}
+
+/**
  * v24 → v25 (SSO login, 2026-11-14): three additive columns on `tenants` —
  * nullable `google_sub` (the bound Google account's subject id, backstopped
  * by the partial UNIQUE index `tenants_google_sub`), nullable `google_email`,
@@ -1400,6 +1423,7 @@ export function openLedger(dbPath: string): Database.Database {
   migrateAddV24ManualSelect(db);
   migrateAddNotesLocked(db);
   migrateAddV29PinnedAt(db);
+  migrateAddV32ForkColumns(db);
   migrateV9InputChecks(db);
   migrateAddV30LastHeartbeat(db);
   migrateAddV31ModelSource(db);
@@ -2130,6 +2154,12 @@ export interface ConversationMetaRow {
   /** v29 (pinned conversations, 2026-11-30): ISO Z pin time; NULL = not
    *  pinned. Written only by setConversationPinned. */
   pinned_at: string | null;
+  /** v30 (conversation forks, 2026-12-07): the conversation this one was
+   *  forked from; NULL = not a fork. */
+  forked_from: string | null;
+  /** v30 (title rename, 2026-12-07): non-NULL = the recap is due for a
+   *  refresh to match the current title. */
+  recap_refresh_at: string | null;
 }
 
 export interface ConversationMetaPatch {
@@ -3479,6 +3509,169 @@ export function setConversationPinned(
   return result;
 }
 
+// --- Conversation forks + title rename (schema v30, 2026-12-07) ---------------
+
+export interface ForkSeed {
+  /** The parent conversation's id ('vi-<12 hex>'). */
+  from: string;
+  /** The operator's title for the fork, already trimmed and length-checked. */
+  title: string;
+}
+
+/**
+ * v30: seeds a brand-new, self-rooted conversation as a FORK of `seed.from`:
+ * lineage, the operator's title, and a copy of the parent's recap.
+ *
+ * Title stamps: when the operator kept the parent's title verbatim,
+ * `title_updated_at` stays NULL so the fork's first answer may give the fork
+ * its own name; when the operator typed a different title, the stamp is `now`
+ * (the sticky gates then protect it like any operator rename). The recap copy
+ * carries NO stamp, so the first answer may rewrite it freely. When the fork
+ * was named differently, `recap_refresh_at` is set so the summary-refresh job
+ * rewrites the copied recap for the new subject. `updated_at` is written only
+ * when this call creates the row (it is the needs-you freshness of
+ * next_action and must not move).
+ */
+export function seedForkConversation(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string,
+  seed: ForkSeed,
+  nowIso: string
+): { title: string; summaryRefresh: boolean } {
+  const parent = getConversationMeta(db, tenantId, seed.from);
+  const parentTitle = (parent?.title ?? '').trim();
+  const ownTitle = seed.title.trim().slice(0, CONVERSATION_TITLE_MAX);
+  const operatorNamed = ownTitle !== '' && ownTitle !== parentTitle;
+  const summaryRefresh = operatorNamed;
+  db.prepare(
+    `INSERT OR IGNORE INTO conversation_meta (conversation_id, tenant_id, updated_at)
+     VALUES (?, ?, ?)`
+  ).run(conversationId, tenantId, nowIso);
+  db.prepare(
+    `UPDATE conversation_meta
+     SET title = ?, title_updated_at = ?, recap = ?, recap_updated_at = NULL,
+         forked_from = ?, recap_refresh_at = ?
+     WHERE conversation_id = ? AND tenant_id = ?`
+  ).run(ownTitle || null, operatorNamed ? nowIso : null, parent?.recap ?? null, seed.from, summaryRefresh ? nowIso : null, conversationId, tenantId);
+  return { title: ownTitle, summaryRefresh };
+}
+
+export interface RenameConversationResult {
+  changed: boolean;
+  title: string;
+  /** 'queued' = the conversation has a finished turn, so the recap is due for a refresh. */
+  summaryRefresh: 'queued' | 'not-needed';
+}
+
+/**
+ * v30: the operator renames a conversation (POST /conversations/:id/title).
+ * The title is written unconditionally and stamped now — an explicit operator
+ * act, never worker churn to be damped — and `recap_refresh_at` is set when
+ * the conversation has at least one finished, visible turn (a conversation
+ * with nothing finished has nothing to re-summarize). An unchanged title
+ * writes nothing. `updated_at` is written only when this call creates the
+ * row (the needs-you freshness of next_action never moves on a rename).
+ */
+export function renameConversation(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string,
+  title: string,
+  nowIso: string
+): RenameConversationResult {
+  const value = title.trim().slice(0, CONVERSATION_TITLE_MAX);
+  const current = (getConversationMeta(db, tenantId, conversationId)?.title ?? '').trim();
+  if (current === value) return { changed: false, title: value, summaryRefresh: 'not-needed' };
+  const hasClosedTurn =
+    db.prepare(
+      `SELECT 1 AS one FROM tasks WHERE tenant_id = ? AND conversation_id = ? AND state = 'done'
+         AND NOT ${hiddenTurnSql('tasks')} LIMIT 1`
+    ).get(tenantId, conversationId) !== undefined;
+  db.prepare(
+    `INSERT OR IGNORE INTO conversation_meta (conversation_id, tenant_id, updated_at)
+     VALUES (?, ?, ?)`
+  ).run(conversationId, tenantId, nowIso);
+  db.prepare(
+    `UPDATE conversation_meta SET title = ?, title_updated_at = ?, recap_refresh_at = ?
+     WHERE conversation_id = ? AND tenant_id = ?`
+  ).run(value, nowIso, hasClosedTurn ? nowIso : null, conversationId, tenantId);
+  return { changed: true, title: value, summaryRefresh: hasClosedTurn ? 'queued' : 'not-needed' };
+}
+
+export interface ForkRef {
+  /** The parent conversation's id. */
+  conversationId: string;
+  /** The parent's CURRENT stored title; null when it has none. */
+  title: string | null;
+}
+
+/** v30: the fork lineage of one conversation — undefined when it is not a fork. */
+export function forkRefOf(db: Database.Database, tenantId: string, conversationId: string): ForkRef | undefined {
+  const from = getConversationMeta(db, tenantId, conversationId)?.forked_from ?? null;
+  if (from === null || from === '') return undefined;
+  return { conversationId: from, title: getConversationMeta(db, tenantId, from)?.title ?? null };
+}
+
+export interface PendingRecapRefresh {
+  tenant_id: string;
+  conversation_id: string;
+}
+
+/** v30: conversations whose recap is due for a refresh at or before `nowIso`, oldest first. */
+export function listPendingRecapRefreshes(
+  db: Database.Database,
+  nowIso: string,
+  limit: number
+): PendingRecapRefresh[] {
+  return db.prepare(
+    `SELECT tenant_id, conversation_id FROM conversation_meta
+     WHERE recap_refresh_at IS NOT NULL AND recap_refresh_at <= ?
+     ORDER BY recap_refresh_at ASC LIMIT ?`
+  ).all(nowIso, limit) as PendingRecapRefresh[];
+}
+
+/** v30: the summary-refresh job finished (or gave up): no refresh is pending. */
+export function clearRecapRefresh(db: Database.Database, tenantId: string, conversationId: string): void {
+  db.prepare(
+    'UPDATE conversation_meta SET recap_refresh_at = NULL WHERE conversation_id = ? AND tenant_id = ?'
+  ).run(conversationId, tenantId);
+}
+
+/** v30: a failed refresh attempt — the same marker moves `retryAtIso` forward so the next tick does not retry at once. */
+export function deferRecapRefresh(db: Database.Database, tenantId: string, conversationId: string, retryAtIso: string): void {
+  db.prepare(
+    'UPDATE conversation_meta SET recap_refresh_at = ? WHERE conversation_id = ? AND tenant_id = ?'
+  ).run(retryAtIso, conversationId, tenantId);
+}
+
+/**
+ * v30: the summary-refresh job's write — the new recap and its stamp, and the
+ * pending marker cleared. Never touches `updated_at` (the needs-you freshness
+ * of next_action) and bypasses the sticky gates on purpose: the operator's
+ * rename is what made the old recap stale. Throws on an empty or over-long recap.
+ */
+export function writeRefreshedRecap(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string,
+  recap: string,
+  nowIso: string
+): void {
+  const value = recap.trim();
+  if (value.length < 1 || value.length > CONVERSATION_RECAP_MAX) {
+    throw new LedgerError('invalid-input', `recap must be text of 1 to ${CONVERSATION_RECAP_MAX} characters`);
+  }
+  db.prepare(
+    `INSERT OR IGNORE INTO conversation_meta (conversation_id, tenant_id, updated_at)
+     VALUES (?, ?, ?)`
+  ).run(conversationId, tenantId, nowIso);
+  db.prepare(
+    `UPDATE conversation_meta SET recap = ?, recap_updated_at = ?, recap_refresh_at = NULL
+     WHERE conversation_id = ? AND tenant_id = ?`
+  ).run(value, nowIso, conversationId, tenantId);
+}
+
 function isUnresolvedFailureRow(task: TaskRow, inputs: ReadonlyMap<string, TaskStatusInput>): boolean {
   return isUnresolvedFailure({
     state: task.state,
@@ -3512,6 +3705,50 @@ export function listCancellableTasks(
   if (tasksAsc.length === 0) return null;
   const inputs = taskStatusInputsFor(db, tenantId, tasksAsc.map((task) => task.task_id));
   return tasksAsc.filter((task) => LIVE_TASK_STATES.has(task.state) || isUnresolvedFailureRow(task, inputs));
+}
+
+/** A task in a conversation whose NEWEST scheduled marker still says armed
+ *  (an unresolved `scheduled_callback`, no later `scheduled_resolved`).
+ *  `crId` is the callback's `id` (e.g. `cr-deadbeef`) or null when absent. */
+export interface ArmedScheduledCallback {
+  taskId: string;
+  crId: string | null;
+}
+
+/** Every conversation task whose scheduled follow-up is still armed
+ *  (Scheduled-visibility `input.scheduled.armed === true`), oldest first.
+ *  [] when the conversation has no visible task. */
+export function listArmedScheduledCallbacks(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string
+): ArmedScheduledCallback[] {
+  const tasksAsc = listVisibleConversationTasks(db, tenantId, conversationId);
+  if (tasksAsc.length === 0) return [];
+  const inputs = taskStatusInputsFor(db, tenantId, tasksAsc.map((task) => task.task_id));
+  const armed: ArmedScheduledCallback[] = [];
+  for (const task of tasksAsc) {
+    const input = inputs.get(task.task_id);
+    if (input?.scheduled?.armed === true) armed.push({ taskId: task.task_id, crId: input.scheduled.crId ?? null });
+  }
+  return armed;
+}
+
+/** Cancel every still-armed scheduled callback in a conversation (operator
+ *  Stop): append `scheduled_resolved { outcome: 'cancelled' }` so the
+ *  conversation drops Delayed/Scheduled. Returns the count cleared. */
+export function clearConversationScheduledCallbacks(
+  db: Database.Database,
+  tenantId: string,
+  conversationId: string
+): number {
+  const armed = listArmedScheduledCallbacks(db, tenantId, conversationId);
+  for (const entry of armed) {
+    appendEvent(db, tenantId, entry.taskId, 'task.progress', {
+      payload: { step: 'Scheduled follow-up cancelled by operator', scheduled_resolved: { id: entry.crId ?? 'scheduled', outcome: 'cancelled' } },
+    });
+  }
+  return armed.length;
 }
 
 // --- Conversation shares (AI-227, schema v6) --------------------------------

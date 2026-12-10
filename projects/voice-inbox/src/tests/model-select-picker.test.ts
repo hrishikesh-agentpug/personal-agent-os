@@ -62,6 +62,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url)); // dist/tests
 const PKG_ROOT = join(TEST_DIR, '..', '..'); // projects/voice-inbox
 const APP_SRC = readFileSync(join(PKG_ROOT, 'public', 'app.js'), 'utf8');
 const SW_SRC = readFileSync(join(PKG_ROOT, 'public', 'sw.js'), 'utf8');
+const STYLES_SRC = readFileSync(join(PKG_ROOT, 'public', 'styles.css'), 'utf8');
 
 /** sliceFn + the async walk-back (steer-queue-ui harness rule 1). */
 function sliceFn(s: string, name: string): string {
@@ -121,6 +122,21 @@ function fakeH(tag: string, props: Record<string, unknown> | null = {}, ...child
     el.textContent = (el.children as string[]).join('');
   }
   return el;
+}
+
+/** Give a fake tree the small DOM surface closeSheet reads: parentage,
+ *  connection and remove(). Rows later created inside a level do not need it;
+ *  closeSheet removes only the direct scrim/sheet roots. */
+function domify(node: FakeNode, parent?: FakeNode): void {
+  node.parentNode = parent || null;
+  node.isConnected = true;
+  node.remove = () => {
+    node.isConnected = false;
+    if (parent) parent.children = parent.children.filter((c) => c !== node);
+  };
+  for (const c of node.children || []) {
+    if (c && typeof c === 'object') domify(c as FakeNode, node);
+  }
 }
 
 function walkAll(node: unknown, acc: FakeNode[] = []): FakeNode[] {
@@ -460,13 +476,80 @@ async function tick(): Promise<void> {
   await new Promise((r) => setImmediate(r));
 }
 
+interface ComposerSheetApi {
+  openModelSelectSheet: SheetApi['openModelSelectSheet'];
+  closeSheet: () => void;
+  primeComposer: (el: FakeNode) => void;
+  currentSheet: () => FakeNode | null;
+  releasePut: () => void;
+  state: { settingsModels: unknown; composer: unknown; capture: unknown };
+  picks: unknown[];
+  body: FakeNode;
+}
+
+/** The REAL closeSheet + model picker sharing the sheet-slot variables, with
+ *  a fake composer already occupying that slot. This is the regression harness
+ *  for the picker-over-composer contract; the ordinary sheetApi stubbing
+ *  closeSheet cannot see that interaction. */
+function composerSheetApi(opts: { deferredPut?: boolean } = {}): ComposerSheetApi {
+  const composer = { items: [], promptSelect: null, creationSelect: null };
+  const state = { settingsModels: rosterFixture(), composer, capture: null };
+  const picks: unknown[] = [];
+  let releasePut: () => void = () => {};
+  const apiImpl = (path: string, init: ApiCall['init'] = {}) => {
+    if (init.method === 'PUT' && opts.deferredPut) {
+      return new Promise((resolve) => {
+        releasePut = () => resolve({ ok: true, manual_select: null });
+      });
+    }
+    if (init.method === 'PUT') return Promise.resolve({ ok: true, manual_select: null });
+    if (path === '/settings/models') return Promise.resolve({ ok: true, workers: rosterFixture() });
+    return Promise.resolve({ ok: true });
+  };
+  const doc = {
+    body: fakeH('body'),
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const adaptSettingsSnapshot = (body: { workers: unknown[] }) => body.workers;
+  const armSheetKeyboard = () => {};
+  const factory = new Function(
+    'h', 'document', 'state', 'api', 'adaptSettingsSnapshot', 'armSheetKeyboard',
+    `let sheetEl = null; let scrimEl = null; let sheetTrigger = null; let sheetKeyHandler = null; let composerUi = null; let preservedComposerEl = null;
+`
+      + `${clearMarkerDecl()}
+`
+      + `${sliceFn(APP_SRC, 'plainWorkerLabel')}
+`
+      + `${sliceFn(APP_SRC, 'closeSheet')}
+`
+      + `${sliceFn(APP_SRC, 'openModelSelectSheet')}
+`
+      + 'return { openModelSelectSheet, closeSheet, primeComposer: (el) => { sheetEl = el; }, currentSheet: () => sheetEl };',
+  );
+  const api = factory(fakeH, doc, state, apiImpl, adaptSettingsSnapshot, armSheetKeyboard) as {
+    openModelSelectSheet: SheetApi['openModelSelectSheet'];
+    closeSheet: () => void;
+    primeComposer: (el: FakeNode) => void;
+    currentSheet: () => FakeNode | null;
+  };
+  return {
+    ...api,
+    releasePut: () => releasePut(),
+    state,
+    picks,
+    body: doc.body,
+  };
+}
+
 describe('model select sheet (WP-G)', () => {
   it('opens on the assistant level from the settings cache — no second roster read', async () => {
     const s = sheetApi({});
     const conv: { conversation_id: string; manual_select?: unknown } = { conversation_id: 'c1' };
     s.openModelSelectSheet(conv);
     const sheet = s.sheet()!;
-    assert.equal(sheet.className, 'sheet', 'the sheet mounts the .sheet idiom');
+    assert.ok(String(sheet.className).split(/\s+/).includes('sheet'), 'the sheet mounts the .sheet idiom');
     const rows = levelRows(sheet);
     assert.equal(rowText(rows[0]), 'Auto', 'Auto sits first on every level');
     const labels = rows.map(rowText);
@@ -485,10 +568,12 @@ describe('model select sheet (WP-G)', () => {
     assert.ok(rows.some((t) => t.includes('Opus 5.5')), 'live models list');
     assert.ok(!rows.some((t) => t.includes('Old one')), 'deprecated rows are excluded');
     assert.ok(!rows.some((t) => t.includes('Haiku 5.5')), 'prefs-disabled rows are excluded');
+    assert.ok(textOf(s.sheet()!).includes('1 model is switched off in Settings'),
+      'the picker explains why known rows are absent without listing them as choices');
     assert.equal(rows[0], 'Auto', 'Auto still first');
   });
 
-  it('a model pick advances to effort — and a tunable-none worker offers only Auto', () => {
+  it('a model pick advances to effort — and a tunable-none model resolves immediately', () => {
     const s = sheetApi({});
     s.openModelSelectSheet({ conversation_id: 'c1' });
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Claude'))!);
@@ -497,11 +582,12 @@ describe('model select sheet (WP-G)', () => {
     assert.deepEqual(rows, ['Auto', 'low', 'medium', 'high'], 'the worker effort vocabulary, Auto first');
 
     const s2 = sheetApi({});
-    s2.openModelSelectSheet({ conversation_id: 'c1' });
+    s2.open({ conversation_id: 'c1' });
     fire(levelRows(s2.sheet()!).find((r) => rowText(r).includes('Antigravity'))!);
     fire(levelRows(s2.sheet()!).find((r) => rowText(r).includes('Gemini 3.8 Flash'))!);
-    const rows2 = levelRows(s2.sheet()!).map(rowText);
-    assert.deepEqual(rows2, ['Auto'], 'tunable-none: only Auto at level 3');
+    assert.deepEqual(s2.picks[0], { cli: 'agy', model: 'gemini-3.8-flash-high' },
+      'no effort vocabulary means the model tap is the pick — no lone-Auto confirmation trap');
+    assert.equal(s2.closes, 1, 'the resolved sheet closes');
   });
 
   it('Auto at level 1 with no standing default resolves locally to null — no PUT', async () => {
@@ -606,26 +692,136 @@ describe('model select sheet (WP-G)', () => {
 
   it('manual_only worker is selectable at level 1 (Only when picked)', () => {
     const s = sheetApi({});
-    s.openModelSelectSheet({ conversation_id: 'c1' });
+    s.open({ conversation_id: 'c1' });
     const rows = levelRows(s.sheet()!);
     const zRow = rows.find((r) => rowText(r).includes('Z-Claude'))!;
     assert.ok(rowText(zRow).includes('Only when picked'), 'manual_only carries its status label');
     fire(zRow);
-    const level2 = levelRows(s.sheet()!).map(rowText);
-    assert.deepEqual(level2, ['Auto'], 'catalog-less worker offers only Auto — no model levels');
+    assert.deepEqual(s.picks[0], { cli: 'zclaude' },
+      'a catalog-less manual_only worker resolves as a bare cli pick');
+    assert.equal(s.closes, 1, 'there is no meaningless second level to confirm');
   });
 
-  it('catalog-less worker offers no model levels (bare cli pick only)', async () => {
+  it('catalog-less worker resolves immediately as a bare cli pick', async () => {
     const s = sheetApi({});
     s.open({ conversation_id: 'c1' });
     fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Qwen4'))!);
-    const level2 = levelRows(s.sheet()!).map(rowText);
-    assert.deepEqual(level2, ['Auto'], 'qwen4 level 2 is Auto only — no model rows');
-    // Picking Auto at level 2 resolves a bare {cli} envelope (no model key).
-    const autoBtn = levelRows(s.sheet()!).find((r) => rowText(r) === 'Auto')!;
-    await fireAsync(autoBtn);
+    await tick();
     assert.equal(s.calls.filter((c) => c.init.method === 'PUT').length, 0, 'no PUT');
     assert.deepEqual(s.picks[0], { cli: 'qwen4' }, 'bare {cli} pick, no model key');
+    assert.equal(s.closes, 1, 'selecting Qwen4 arms it at once — no hidden lone-Auto step');
+  });
+
+  it('a very large catalog drills down through provider/type groups, with Fusion lead models nested inside Fusion', async () => {
+    const rows: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 8; i++) {
+      const fusionWords = ['Low', 'Medium Fast', 'High', 'Max Fast'][i % 4];
+      const lead = i % 2 === 0
+        ? { label: 'Claude Opus 5.5', id: 'claude-opus-5-5' }
+        : { label: 'GPT-5.6 Sol', id: 'gpt-5-6-sol' };
+      rows.push({ id: `fusion-${lead.id}-medium-sidekick-swe-2-medium-${i}`, name: `Fusion (${lead.label} ${fusionWords} + SWE-2 Medium)`, family: 'Fusion', free: false, enabled: true, retired: false, selectable: true, limitedUntil: null, limited: null });
+      rows.push({ id: `claude-opus-5-5-medium-${i}`, name: `Claude model ${i}`, family: 'Claude Opus 5.5', free: false, enabled: true, retired: false, selectable: true, limitedUntil: null, limited: null });
+      rows.push({ id: `gemini-4-carbon-medium-${i}`, name: `Gemini model ${i}`, family: 'Gemini 4 Carbon', free: false, enabled: true, retired: false, selectable: true, limitedUntil: null, limited: null });
+    }
+    const s = sheetApi({
+      settingsModels: [{ id: 'bigdevin', enabled: true, selectable: true, statusKind: 'ready', statusText: 'Ready', models: rows, efforts: ['low', 'medium'] }],
+    });
+    s.open({ conversation_id: 'c1' });
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Bigdevin'))!);
+    const level2 = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(level2, [
+      'Auto',
+      'Fusion — 8 models',
+      'Claude — 8 models',
+      'Google — 8 models',
+    ], 'Fusion is ONE top-level category beside the other provider/type categories');
+    assert.ok(!level2.some((t) => t.includes('Fusion ·')), 'lead-model labels do not fragment the top-level Fusion row');
+    assert.ok(!level2.some((t) => t.includes('Fusion (')), 'individual models stay off the category level');
+
+    fire(levelRows(s.sheet()!).find((r) => rowText(r) === 'Fusion — 8 models')!);
+    const level3 = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(level3, [
+      'Auto',
+      'Claude Opus 5.5 — 4 models',
+      'GPT-5.6 Sol — 4 models',
+    ], 'the first/lead Fusion model is a separate subheading inside Fusion');
+    assert.ok(!level3.some((t) => t.includes('Fusion (')), 'individual combinations stay below the Fusion subheading level');
+
+    fire(levelRows(s.sheet()!).find((r) => rowText(r) === 'Claude Opus 5.5 — 4 models')!);
+    const level4 = levelRows(s.sheet()!).map(rowText);
+    assert.equal(level4[0], 'Auto', 'Auto still offers the bare worker pick inside the subgroup');
+    assert.ok(level4.some((t) => t.includes('Fusion (Claude Opus 5.5')), 'the picked Fusion subgroup lists its models');
+    assert.ok(!level4.some((t) => t.includes('Fusion (GPT-5.6 Sol')), 'other Fusion subgroups stay out of the drilled-down list');
+    assert.ok(!level4.some((t) => t.includes('Claude model 0')), 'non-Fusion categories stay out of the drilled-down list');
+
+    fire(levelRows(s.sheet()!).find((r) => rowText(r).includes('Fusion (Claude Opus 5.5 Low'))!);
+    const level5 = levelRows(s.sheet()!).map(rowText);
+    assert.deepEqual(level5, ['Auto', 'low', 'medium'], 'a nested Fusion model still reaches its own effort level');
+    await fireAsync(levelRows(s.sheet()!).find((r) => rowText(r) === 'medium')!);
+    assert.deepEqual(s.picks[0], {
+      cli: 'bigdevin',
+      model: 'fusion-claude-opus-5-5-medium-sidekick-swe-2-medium-0',
+      effort: 'medium',
+    }, 'the nested grouping is display-only — the exact model/effort envelope is unchanged');
+  });
+
+  it('the model picker is a real vertical scroll surface on sheet and level', () => {
+    assert.match(APP_SRC, /class: 'sheet model-select-sheet'/,
+      'the picker sheet carries its own class instead of inheriting the generic no-pan sheet behavior');
+    assert.match(STYLES_SRC, /\.sheet\.model-select-sheet \{ touch-action: pan-y; \}/,
+      'the picker sheet permits vertical panning');
+    assert.match(STYLES_SRC, /\.menu-rows\.model-select-levels \{[^}]*overflow-y: auto;[^}]*touch-action: pan-y;/s,
+      'the cascade level itself scrolls and accepts vertical touch panning');
+  });
+
+  it('opening over a composer preserves the composer and restores it with the armed pick', async () => {
+    const s = composerSheetApi();
+    const composerEl = fakeH('div', { class: 'cap-bar composer' });
+    s.body.append(composerEl);
+    domify(s.body);
+    s.primeComposer(composerEl);
+    const composerState = s.state.composer;
+
+    s.openModelSelectSheet({ conversation_id: 'c1' }, {
+      onPicked: (sel: unknown) => { s.picks.push(sel); },
+    });
+    domify(s.body);
+    assert.ok(s.body.children.includes(composerEl), 'the composer bar stays mounted under the picker');
+    assert.equal(s.state.composer, composerState, 'opening the picker must not discard composer state');
+    assert.notEqual(s.currentSheet(), composerEl, 'the picker owns the sheet slot while open');
+
+    fire(levelRows(s.currentSheet()!).find((r) => rowText(r).includes('Qwen4'))!);
+    await tick();
+    assert.deepEqual(s.picks[0], { cli: 'qwen4' });
+    assert.equal(s.currentSheet(), composerEl, 'closing the picker restores the composer to the sheet slot');
+    assert.equal(s.state.composer, composerState, 'the composer state survives the completed pick');
+    assert.ok(s.body.children.includes(composerEl), 'the composer bar is still mounted after the pick');
+  });
+
+  it('a late Auto-clear resolution cannot close the composer after the picker was dismissed', async () => {
+    const s = composerSheetApi({ deferredPut: true });
+    const composerEl = fakeH('div', { class: 'cap-bar composer' });
+    s.body.append(composerEl);
+    domify(s.body);
+    s.primeComposer(composerEl);
+    const composerState = s.state.composer;
+    const conv: { conversation_id: string; manual_select?: unknown } = {
+      conversation_id: 'c1', manual_select: { cli: 'zclaude' },
+    };
+    s.openModelSelectSheet(conv, {
+      onPicked: (sel: unknown) => { s.picks.push(sel); },
+    });
+    domify(s.body);
+    const picker = s.currentSheet()!;
+    await fireAsync(levelRows(picker)[0]); // Auto starts the deferred standing-default clear
+    s.closeSheet(); // the operator dismisses the picker; the composer is restored
+    assert.equal(s.currentSheet(), composerEl);
+    s.releasePut();
+    await tick();
+    await tick();
+    assert.equal(s.currentSheet(), composerEl, 'the late clear resolution must not close the restored composer');
+    assert.equal(s.state.composer, composerState, 'the composer state survives the late clear');
+    assert.deepEqual(s.picks[0], null, 'the late clear still resolves the pick to Auto');
   });
 
   it('the sheet is SILENT about switch latency (operator decision 3)', () => {
@@ -1133,7 +1329,7 @@ describe('shell bump (WP-G)', () => {
     const lines = SW_SRC.split('\n');
     const cacheIdx = lines.findIndex((l) => l.includes("const SHELL_CACHE = 'voice-inbox-shell-"));
     const above = lines[cacheIdx - 1];
-    assert.match(above, new RegExp('^// ' + appVersion + ': .+ \\(app\\.js, sw\\.js\\)\\.$'),
+    assert.match(above, new RegExp('^// ' + appVersion + ': .+ \\(app\\.js, sw\\.js(?:, styles\\.css)?\\)\\.$'),
       'the changelog line sits immediately above the new SHELL_CACHE line');
     const logged = [...SW_SRC.matchAll(/^\/\/ v(\d+):/gm)].map((m) => Number(m[1]));
     assert.equal(Math.max(...logged), Number(swVersion.slice(1)),

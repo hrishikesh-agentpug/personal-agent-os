@@ -108,11 +108,11 @@ describe('model-router-profiles-catalog (WP-2 named regressions)', () => {
       'live model: keeps its shipped strengths');
   });
 
-  it('(b) devin catalog default (swe-2) beats stale workerDefaults (deepseek-v4-1-flash-max)', () => {
+  it('(b) devin catalog default (swe-2) beats workerDefaults (retired from the lineup)', () => {
     const catalog = devinCatalog();
     assert.equal(resolveShippedModelId('devin', undefined, catalog), 'swe-2');
-    assert.equal(resolveShippedModelId('devin', undefined, undefined), 'deepseek-v4-1-flash-max',
-      'without catalog, the stale workerDefault applies');
+    assert.equal(resolveShippedModelId('devin', undefined, undefined), 'swe-2',
+      'without catalog, the workerDefault floor applies');
     const merged = mergeProfiles(undefined, NOW, { catalog });
     assert.deepEqual(merged.lookup('devin').strengths, {},
       'swe-2 is not a shipped id — empty strengths via the catalog default');

@@ -120,6 +120,7 @@ from typing import NoReturn
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _member_tenant_guard  # noqa: E402  (member-tenant fence, C32)
 import topic_ownership  # noqa: E402  (account-isolation §3.9.6: ONE python twin of the ownership rule)
+import machine_noise  # noqa: E402  (operator directive 2026-12-06: ONE noise table for the gate and the purge)
 
 # ---------------------------------------------------------------------------
 # BEGIN SHARED LEDGER HELPER
@@ -1411,6 +1412,131 @@ def promise_refusal(task_id: str, matched: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Condition-resume follow-up close guard (2026-11-24 incident: a worker closed
+# an `Automatic follow-up [cr-710a6d78]` turn done WITHOUT calling
+# condition_resume.py resolve/rearm; the consumed reminder left
+# cr-710a6d78.json status "active", pinning the conversation as Delayed).
+# When projects/reminders/condition_resume.py fires a scheduled check it
+# injects a system turn whose request_text starts with
+# `Automatic follow-up [cr-<8hex>]: <label>. ...`. The reminder entry in
+# reminders.json was consumed when that turn fired, so the worker MUST call
+# `condition_resume.py resolve --id <cr-id> --outcome ...` OR
+# `condition_resume.py rearm --id <cr-id>` before closing the turn. A done
+# close whose closing task(s) include such a task while its
+# `<PA_HOME>/condition-resume/<cr_id>.json` is still `status: "active"` and
+# has no `rearmed` history event at/after the task's created_at is REFUSED
+# inside the close transaction (everything rolls back). Fail-OPEN everywhere:
+# non-CR tasks, missing/corrupt/non-dict state, non-active status,
+# unparseable created_at, --glance, --replace-routing-receipt and
+# PA_VOICE_SALVAGE_CLOSE are never blocked.
+# ---------------------------------------------------------------------------
+CR_FOLLOWUP_RE = re.compile(r"^Automatic follow-up \[(cr-[0-9a-f]{8})\]:")
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp to an aware UTC datetime, safely. A
+    trailing `Z` means UTC; a naive timestamp is treated as UTC; any
+    non-string / empty / unparseable input returns None (never raises)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def unresolved_cr_followup(conn, task_ids: list[str], home: str | None = None) -> tuple[str, str] | None:
+    """First closing task that is an unresolved condition-resume follow-up.
+
+    Returns (task_id, cr_id) or None. `task_ids` is deduped preserving order;
+    empty -> None. A task matches when its request_text starts with
+    `Automatic follow-up [cr-<8hex>]:`; its `<home or pa_home()>/condition-
+    resume/<cr_id>.json` must exist, be a JSON dict, have status == "active",
+    have a parseable created_at, AND have NO history entry with event ==
+    "rearmed" at/after that task's created_at. Any read error, corrupt JSON,
+    non-dict, non-active status, or unparseable timestamp skips the task
+    (fail-open)."""
+    seen: set[str] = set()
+    ids: list[str] = []
+    for tid in task_ids:
+        if tid in seen:
+            continue
+        seen.add(tid)
+        ids.append(tid)
+    if not ids:
+        return None
+    root = home or pa_home()
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT task_id, request_text, created_at FROM tasks WHERE task_id IN ({placeholders})",
+        ids).fetchall()
+    for row in rows:
+        match = CR_FOLLOWUP_RE.match(row["request_text"] or "")
+        if not match:
+            continue
+        cr_id = match.group(1)
+        try:
+            with open(os.path.join(root, "condition-resume", cr_id + ".json"),
+                      encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        if state.get("status") != "active":
+            continue
+        task_created = _parse_iso_utc(row["created_at"])
+        if task_created is None:
+            continue
+        history = state.get("history")
+        if isinstance(history, list):
+            rearmed = False
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("event") != "rearmed":
+                    continue
+                at = _parse_iso_utc(entry.get("at"))
+                if at is not None and at >= task_created:
+                    rearmed = True
+                    break
+            if rearmed:
+                continue
+        return (row["task_id"], cr_id)
+    return None
+
+
+def cr_followup_refusal(task_id: str, cr_id: str) -> str:
+    """The refusal message: names task_id + cr_id and BOTH exits - resolve
+    (met/cancelled/exhausted) or rearm - with the exact condition_resume.py
+    script path computed the same way promise_refusal does."""
+    script = os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "reminders", "condition_resume.py")).replace("\\", "/")
+    return (
+        "condition-resume follow-up guard: task "
+        f"{task_id} is an `Automatic follow-up [{cr_id}]:` turn whose "
+        f"condition-resume state ({cr_id}.json) is still status \"active\" and "
+        "was not rearmed in this turn. The reminder was already consumed when "
+        "this turn fired, so nothing will re-check it: the turn cannot close "
+        "done until the follow-up is owned. Either resolve it or re-arm it "
+        f"FIRST, then complete again. Call `condition_resume.py resolve` or "
+        f"`condition_resume.py rearm` for {cr_id}: "
+        f'python "{script}" resolve --id {cr_id} --outcome met '
+        '--note "<what happened>" (or --outcome cancelled / --outcome '
+        "exhausted) - condition_resume.py resolve; or "
+        f'python "{script}" rearm --id {cr_id} - condition_resume.py rearm')
+
+
+# ---------------------------------------------------------------------------
 # Quick-reply chips (--suggest, AI-234): the worker emits 0..4 plain-language
 # follow-up labels in the SAME task_complete.py call as the answer. The
 # plain-language guard (sanitize_suggested_items) is the Python twin of the
@@ -2092,6 +2218,19 @@ def run_create(args: argparse.Namespace) -> None:
     """Execute the --create path (post-parse legality is all checked by the
     caller): mint + write a born-done/failed skill deliverable in one
     transaction, page (unless --quiet / always on failure), emit the JSON ack."""
+    # Machine-noise gate (operator directive 2026-12-06): a card the shared
+    # classifier names is NEVER minted — no row, no filing ask, no page. The
+    # caller gets a success ack carrying `suppressed`, so every producer reads
+    # it as delivered (no retry storm, no failure escalation); the rule is on
+    # stderr and in the ack. PA_MACHINE_NOISE_GATE=0 turns the gate off (the
+    # can-fail test seam and the one-off override).
+    noise_rule = (None if os.environ.get("PA_MACHINE_NOISE_GATE") == "0"
+                  else machine_noise.classify(args.skill, args.title))
+    if noise_rule is not None:
+        print(f"[INFO] --create: card not created — machine noise ({noise_rule}): "
+              f"skill={args.skill!r} title={args.title!r}", file=sys.stderr)
+        emit({"suppressed": "machine-noise", "rule": noise_rule})
+        return
     # 1. --long-file reads before anything else can fail (fail() on OSError,
     #    non-empty after strip — an empty file is an authoring mistake).
     file_text: str | None = None
@@ -4325,6 +4464,23 @@ def main(argv: list[str] | None = None) -> None:
                             " WHERE ref_id = ? AND task_id = ?",
                             (json.dumps(completed_payload, ensure_ascii=False),
                              ref_id, args.task))
+            # Condition-resume follow-up guard (2026-11-24 incident): an
+            # `Automatic follow-up [cr-<8hex>]:` turn cannot close done while
+            # its condition-resume state is still active and unrearmed. Runs
+            # inside the transaction; fail() exits with the transaction
+            # UNCOMMITTED, rolling back args.task, parked_closed AND
+            # closed_members. Skipped for receipt replacement, --glance, and
+            # PA_VOICE_SALVAGE_CLOSE salvage closes.
+            if not replace_mode and not args.glance and not salvage_source:
+                if args.covered_by is None:
+                    closing_ids = [args.task, *parked_closed, *closed_members]
+                else:
+                    closing_ids = [args.task]
+                unresolved_cr = unresolved_cr_followup(conn, closing_ids)
+                if unresolved_cr is not None:
+                    print(cr_followup_refusal(unresolved_cr[0], unresolved_cr[1]),
+                          file=sys.stderr)
+                    fail(cr_followup_refusal(unresolved_cr[0], unresolved_cr[1]))
             # The duplicate-close gate: engage when the worker names a cover
             # OR when the summary's phrasing claims one. A refusal exits 1 and
             # rolls the completion above back — the task stays in its state.

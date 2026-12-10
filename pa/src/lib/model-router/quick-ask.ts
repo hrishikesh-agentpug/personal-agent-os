@@ -30,16 +30,19 @@ import {
   GLANCE_WRITER_FAMILIES,
   callGroqWriter,
   defaultFamilyRunner,
+  parseFamilyJsonOutput,
   glanceWriterArgs,
   glanceWriterEnv,
   neutraliseMentions,
 } from './glance-writer.js';
-import { resolveHopModel, loadModelResolutionDeps } from './model-resolution.js';
-import { isCliEnabled, loadModelPrefs } from '../../model-prefs.js';
+import { resolveHopModel, loadModelResolutionDeps, type ModelResolutionDeps } from './model-resolution.js';
+import { isCliEnabled, loadModelPrefs, type ModelPrefs } from '../../model-prefs.js';
 import { loadConfig } from '../../config.js';
+import type { PaConfig } from '../../types.js';
 import { paHome } from '../../paths.js';
 import { createClaudeLabelerRunner } from '../typesafe-judge-eval.js';
 import { isMemberLaneStoreKey } from '../lane-engine/lane-key.js';
+import { isPeakWindow } from '../peak-window.js';
 import { redactSecrets } from '../redact.js';
 import { log } from '../log.js';
 
@@ -83,17 +86,31 @@ export const TYPESAFE_MAX_MS = 10_000;
 export const DEFAULT_CHOICE_BUDGET_MS = 30_000;
 export const DEFAULT_TEXT_BUDGET_MS = 60_000;
 
+/** Injectable stores/clock for the rung-2 resolve — tests pin config, prefs,
+ *  resolution and the peak window through this seam, never the real clock. */
+export interface ToolLessResolveDeps {
+  loadConfigFn?: () => Promise<PaConfig>;
+  prefs?: ModelPrefs;
+  resolution?: ModelResolutionDeps;
+  nowFn?: () => Date;
+}
+
 /** The cheapest tool-less model: the first enabled, non-manual-only config
  *  worker of a verified tool-less family, at its `quick_lookup` tier model. */
-export async function resolveCheapestToolLessModel(families: ReadonlySet<string> = GLANCE_WRITER_FAMILIES): Promise<{ cli: string; command: string; model: string } | undefined> {
+export async function resolveCheapestToolLessModel(families: ReadonlySet<string> = GLANCE_WRITER_FAMILIES, deps: ToolLessResolveDeps = {}): Promise<{ cli: string; command: string; model: string } | undefined> {
   try {
-    const config = await loadConfig();
-    const prefs = loadModelPrefs();
-    const resolution = loadModelResolutionDeps();
+    const config = await (deps.loadConfigFn ?? loadConfig)();
+    const prefs = deps.prefs ?? loadModelPrefs();
+    const resolution = deps.resolution ?? loadModelResolutionDeps();
+    const nowFn = deps.nowFn ?? (() => new Date());
     for (const worker of config.workers ?? []) {
       if (!families.has(worker.name)) continue;
       if (worker.manual_only === true) continue;
       if (!isCliEnabled(worker.name, prefs)) continue;
+      // z.ai quiet-window directive (2026-12-04 rung-2 wave): zclaude never
+      // becomes the rung-2 pick inside the z.ai peak-billing window; outside it
+      // zclaude is a first-class candidate.
+      if (worker.name === 'zclaude' && isPeakWindow(nowFn())) continue;
       const res = resolveHopModel(worker.name, { tier: 'quick_lookup', score: 1 }, resolution);
       if (res.model !== undefined) return { cli: worker.name, command: worker.command, model: res.model };
     }
@@ -124,8 +141,8 @@ export function parseQuickUsage(parsed: unknown): QuickUsage | undefined {
 
 function parseRunOutput(stdout: string, model: string): ModelCallResult {
   try {
-    const parsed = JSON.parse(stdout.trim()) as { is_error?: unknown; result?: unknown };
-    if (parsed.is_error === true || typeof parsed.result !== 'string' || parsed.result.trim() === '') return { ok: false };
+    const parsed = parseFamilyJsonOutput(stdout) as { is_error?: unknown; result?: unknown } | undefined;
+    if (parsed === undefined || parsed === null || parsed.is_error === true || typeof parsed.result !== 'string' || parsed.result.trim() === '') return { ok: false };
     const usage = parseQuickUsage(parsed);
     return { ok: true, text: parsed.result.trim(), model, ...(usage ? { usage } : {}) };
   } catch {

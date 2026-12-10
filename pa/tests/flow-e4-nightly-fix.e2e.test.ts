@@ -1,6 +1,7 @@
 // E4 (build-spec section 6, WP-10): the nightly release run and its fix loop. Red until WP-13a..WP-17 land.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { createWorld, World } from './helpers/flow-world.js';
 
 const T = { timeout: 600_000 };
@@ -20,9 +21,21 @@ test('quiet night', T, () => world(async (w) => {
 
 test('green night promotes the exact commit', T, () => world(async (w) => {
   const { q } = w.outsiderMerge({ 'contrib.txt': 'green change\n' }, 21);
+  const prCreates = (): string[][] => {
+    if (!existsSync(w.ghState)) return [];
+    const calls = (JSON.parse(readFileSync(w.ghState, 'utf8')).calls ?? []) as string[][];
+    return calls.filter((c) => c[0] === 'pr' && c[1] === 'create');
+  };
+  assert.equal(prCreates().length, 0, 'no release pull request before the night');
   const r = await w.runRelease().done;
   assert.ok(r.last.startsWith(`RELEASE PROMOTED release=${sha12(w.S0)}..${sha12(q)} pullback=`), r.stdout + r.stderr);
   assert.equal(w.publicTip('main'), q);
+  // The move to main rides a pull request from merge to main (operator decision 2026-12-10).
+  const made = prCreates();
+  assert.equal(made.length, 1, JSON.stringify(made));
+  const arg = (k: string) => made[0][made[0].indexOf(k) + 1];
+  assert.equal(arg('--base'), 'main');
+  assert.equal(arg('--head'), 'merge');
 }));
 
 test('mechanical red is fixed, published and promoted', T, () => world(async (w) => {

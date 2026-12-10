@@ -281,7 +281,7 @@ Verify: `node pa/dist/bin/pa.js list` shows all three with their nightly crons.
 
 Both `update-brain` and `self-improver` are git-optional: with the run-only default (`git_workflow.enabled: false`, see §12) they run file-only — no snapshot commits, no autonomous code-fix commits. Flip the switch before adopting them if you want the git behavior.
 
-Five more example skills ship in `examples/skills/` — three ops watchdogs (worker-capability-watch, rate-limit-retrospective, human-gated-blocker-watch), the injection-redteam regression test, and brain-recheck (brain audit). One-liners and links: [`docs/FEATURES.md`](FEATURES.md).
+Four more example skills ship in `examples/skills/` — two ops watchdogs (worker-capability-watch, human-gated-blocker-watch), the injection-redteam regression test, and brain-recheck (brain audit). One-liners and links: [`docs/FEATURES.md`](FEATURES.md).
 
 ## Next steps
 

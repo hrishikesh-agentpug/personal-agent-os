@@ -2,7 +2,7 @@ import './test-env-guard.js';
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, mkdir, rm, unlink, readFile } from 'fs/promises';
+import { writeFile, mkdir, rm, unlink, readFile, copyFile, utimes } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -748,6 +748,141 @@ describe('z.ai zoneless absolute resets parse as UTC+8 (2026-11-04 incident)', (
       const sgt = classifyClaudeText('Your limit will reset at 2026-11-04 20:53:21+08:00', 'zclaude');
       assert.equal(sgt.minutes, 75);
       assert.equal(sgt.resetsAtIST, formatIST(TRUE_RESET));
+    });
+  });
+});
+
+describe('relocated claude config dir: session evidence under CLAUDE_CONFIG_DIR (2026-12-09 zclaude 1310 incident)', () => {
+  const ROOT = join(tmpdir(), `rate-limits-relocated-${process.pid}`);
+  const FAKE_HOME = join(ROOT, 'home'); // ~/.claude/projects resolves here and stays empty
+  const CONFIG_DIR = join(ROOT, 'cli-config', 'claude'); // the profile's CLAUDE_CONFIG_DIR
+  const SLUG_DIR = join(CONFIG_DIR, 'projects', '-home-example');
+  const FIXTURES = join(__dirname, '..', '..', 'tests', 'fixtures');
+  const SID_1310 = 'c6529cd3-baae-4260-a412-198c5c7a431c';
+  const SID_WEEKLY = '5cf80153-0b2d-4acd-ab23-e00c8392fc53';
+  const SPECIMEN_STDOUT = 'API Error: Request rejected (429) · [1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-14 02:22:28][202612081937322cf3f0db8d164507]';
+  const WEEKLY_TEXT = "You've hit your weekly limit · resets Dec 8 at 5:30pm (Asia/Calcutta)";
+  const NOW_1310_MS = Date.parse('2026-12-08T11:38:28.000Z');
+  const NOW_WEEKLY_MS = Date.parse('2026-12-06T16:52:00.269Z');
+  const SAVED: Record<string, string | undefined> = {};
+  const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'];
+
+  function withFrozenNow<T>(nowMs: number, fn: () => Promise<T>): Promise<T> {
+    const realNow = Date.now;
+    Date.now = () => nowMs;
+    return fn().finally(() => {
+      Date.now = realNow;
+    });
+  }
+
+  async function resetStateFile(): Promise<void> {
+    try { await unlink(join(PA_HOME, 'rate-limit-state.json')); } catch {}
+    clearRateLimitCache();
+  }
+
+  async function readStateEntry(worker: string): Promise<{ cooldown_until?: string } | undefined> {
+    try {
+      const state = JSON.parse(await readFile(join(PA_HOME, 'rate-limit-state.json'), 'utf8')) as Record<string, { cooldown_until?: string }>;
+      return state[worker];
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function readLedgerRows(): Promise<Array<Record<string, unknown>>> {
+    try {
+      const text = await readFile(join(PA_HOME, 'rate-limit-unparseable.jsonl'), 'utf8');
+      return text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as Record<string, unknown>);
+    } catch {
+      return [];
+    }
+  }
+
+  before(async () => {
+    await mkdir(PA_HOME, { recursive: true });
+    await mkdir(join(FAKE_HOME, '.claude', 'projects'), { recursive: true });
+    await mkdir(SLUG_DIR, { recursive: true });
+    // Weekly first, then 1310, so the 1310 session is the newest file in the tree.
+    await copyFile(join(FIXTURES, 'claude-weekly-at-session.jsonl'), join(SLUG_DIR, `${SID_WEEKLY}.jsonl`));
+    await copyFile(join(FIXTURES, 'zclaude-1310-session.jsonl'), join(SLUG_DIR, `${SID_1310}.jsonl`));
+    const past = new Date(Date.now() - 60_000);
+    await utimes(join(SLUG_DIR, `${SID_WEEKLY}.jsonl`), past, past);
+    for (const k of ENV_KEYS) SAVED[k] = process.env[k];
+    process.env.HOME = FAKE_HOME;
+    process.env.USERPROFILE = FAKE_HOME;
+    process.env.CLAUDE_CONFIG_DIR = CONFIG_DIR;
+  });
+
+  after(async () => {
+    for (const k of ENV_KEYS) {
+      if (SAVED[k] === undefined) delete process.env[k];
+      else process.env[k] = SAVED[k];
+    }
+    try { await rm(ROOT, { recursive: true, force: true }); } catch {}
+    try { await unlink(join(PA_HOME, 'rate-limit-state.json')); } catch {}
+    clearRateLimitCache();
+  });
+
+  it('can-fail incident: the zclaude 1310 refusal classifies from the relocated session and the cooldown lands at the true reset', async () => {
+    await resetStateFile();
+    const before = (await readLedgerRows()).length;
+    await withFrozenNow(NOW_1310_MS, async () => {
+      const result = await classifyRateLimit('zclaude', SPECIMEN_STDOUT, '', SID_1310, '~/.claude/projects', '*.jsonl');
+      assert.ok(result, 'the 1310 refusal must classify from the relocated session');
+      assert.equal(result!.classification, 'usage-limit-session');
+      assert.equal(result!.source, 'claude-session');
+      assert.equal(result!.minutes, 7604);
+      assert.equal(result!.resetsAtIST, formatIST(new Date('2026-12-13T18:22:28.000Z')));
+      await recordRateLimit('zclaude', result!.minutes, '[usage-limit-session] claude-session — 1310 specimen', 'usage-limit-session');
+      const entry = await readStateEntry('zclaude');
+      assert.equal(entry?.cooldown_until, '2026-12-13T18:22:28.000Z');
+    });
+    assert.equal((await readLedgerRows()).length, before);
+  });
+
+  it('a session id found in neither tree still ledgers no-session-evidence (the absence path is unchanged)', async () => {
+    await resetStateFile();
+    const before = (await readLedgerRows()).length;
+    await withFrozenNow(NOW_1310_MS, async () => {
+      const result = await classifyRateLimit('zclaude', SPECIMEN_STDOUT, '', 'no-such-session', '~/.claude/projects', '*.jsonl');
+      assert.equal(result, null);
+    });
+    const rows = await readLedgerRows();
+    assert.equal(rows.length, before + 1);
+    const last = rows[rows.length - 1]!;
+    assert.equal(last.reason, 'no-session-evidence');
+    assert.equal(last.session_id, 'no-such-session');
+  });
+
+  it('claude weekly limit "resets Dec 8 at 5:30pm" is a stated reset (sibling shape)', async () => {
+    await resetStateFile();
+    const before = (await readLedgerRows()).length;
+    await withFrozenNow(NOW_WEEKLY_MS, async () => {
+      const result = await classifyRateLimit('claude', '', '', SID_WEEKLY, '~/.claude/projects', '*.jsonl');
+      const target = new Date(2026, 11, 8, 17, 30, 0, 0);
+      assert.ok(result, 'the weekly "at" shape must classify');
+      assert.equal(result!.classification, 'usage-limit-session');
+      assert.equal(result!.resetsAtIST, formatIST(target));
+      assert.equal(result!.minutes, Math.ceil((target.getTime() - NOW_WEEKLY_MS) / 60000));
+    });
+    assert.equal((await readLedgerRows()).length, before);
+  });
+
+  it('the "at" shape parses from the event alone, against the frozen clock (no real-clock year rollover)', async () => {
+    await withFrozenNow(NOW_WEEKLY_MS, async () => {
+      const result = classifyClaudeErrors([{
+        status: 429,
+        code: 'synthetic_assistant',
+        message: WEEKLY_TEXT,
+        retryAttempt: 999,
+        maxRetries: 10,
+        timestamp: new Date(NOW_WEEKLY_MS - 1000).toISOString(),
+      }], 'claude');
+      const target = new Date(2026, 11, 8, 17, 30, 0, 0);
+      assert.ok(result);
+      assert.equal(result!.classification, 'usage-limit-session');
+      assert.equal(result!.resetsAtIST, formatIST(target));
+      assert.equal(result!.minutes, Math.ceil((target.getTime() - NOW_WEEKLY_MS) / 60000));
     });
   });
 });

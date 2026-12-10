@@ -416,6 +416,11 @@ export function evalQueue(ctx: FlowContext, now: Date, input: DetectInput = {}):
 }
 
 // ---------------------------------------------------------------------------------------- morning ----
+/** The machines whose nightly backup the morning check expects: `flow.backup_machines`, else every machine. */
+export function backupMachines(ctx: FlowContext): string[] {
+  return ctx.flow.backup_machines ?? ctx.flow.machines ?? [];
+}
+
 export function evalMorning(ctx: FlowContext, now: Date, state: DetectorState | null, input: DetectInput = {}): Evaluation {
   const w = lastFinishedNight(ctx, now);
   if (!w) return { alarms: [] };
@@ -423,9 +428,11 @@ export function evalMorning(ctx: FlowContext, now: Date, state: DetectorState | 
   const alarms: Alarm[] = [];
   const terminal = rows.find((r) => r.event === 'terminal');
   if (!terminal) alarms.push({ reason: 'no-terminal' });
-  // both backups done since 22:00 of that night
+  // every backup machine's backup done since 22:00 of that night (flow.backup_machines; default every machine).
+  // A machine left out has no nightly push: its branch reaches the private repo through the 15-minute exchange,
+  // whose own absence detector pages after 2 hours of failed exchanges.
   const since = atLocal(w.night, '22:00');
-  for (const m of ctx.flow.machines ?? []) {
+  for (const m of backupMachines(ctx)) {
     let seen = state?.backupSeen[m] ? new Date(state.backupSeen[m]).getTime() : 0;
     const staged = stagedStatus(input, m, now);
     if (staged && staged.phase === 'backup-done') seen = Math.max(seen, new Date(staged.at).getTime());

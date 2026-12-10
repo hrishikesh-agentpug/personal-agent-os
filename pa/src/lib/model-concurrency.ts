@@ -605,9 +605,14 @@ export async function noteModelRunSuccess(tag: string, home?: string): Promise<v
   if (row && row.source === 'operator') return;
   const newState = mutateGroup(state, tag, (r) => {
     r.successSinceDrop += 1;
+    // Quiet window measured from the last penalty OR the last raise: a tag
+    // never penalized (and never raised) is eligible immediately once
+    // RAISE_MIN_RUNS successes accrue — without the `?? lastRaiseAtMs ?? 0`
+    // fallback a healthy tag could never grow (2026-12-05 wave,
+    // plans/2026-12-05-autonomous-cap-raise-rule.md).
+    const refMs = r.lastRateLimitedAtMs ?? r.lastRaiseAtMs ?? 0;
     if (
-      r.lastRateLimitedAtMs !== null &&
-      now - r.lastRateLimitedAtMs >= getRaiseQuietMs() &&
+      now - refMs >= getRaiseQuietMs() &&
       r.successSinceDrop >= getRaiseMinRuns() &&
       r.cap < getMaxCap()
     ) {

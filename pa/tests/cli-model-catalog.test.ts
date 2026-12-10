@@ -17,6 +17,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { findJob } from '../src/lib/maintenance/registry.js';
+import { catalogContentHealth } from '../src/lib/model-catalog.js';
 import type { MaintenanceJobContext } from '../src/lib/maintenance/types.js';
 import { createTempPaHome, cleanup, createTempConfig } from './helpers.js';
 
@@ -1946,6 +1947,21 @@ describe('output + job run', () => {
     assert.deepEqual(result.detail?.counts, { kgzclaude: { live: 1, deprecated: 0 } });
   });
 
+  it('run 2 keeps the previous catalogue beside the new one (generatedAt from run 1)', async () => {
+    await loadCatalogMod();
+    await createTempConfig(home, [worker('kgzclaude', ['glm-5.3-flash'])]);
+    const t1 = NOW;
+    const t2 = NOW + 60_000;
+    const job = findJob('cli-model-catalog');
+    assert.ok(job, 'registered job needed for the run test');
+    await job.run(ctx(t1));
+    await job.run(ctx(t2));
+    const live = JSON.parse(await readFile(join(home, 'model-catalog.json'), 'utf8')) as { generatedAt: string };
+    const previous = JSON.parse(await readFile(join(home, 'model-catalog.previous.json'), 'utf8')) as { generatedAt: string };
+    assert.equal(previous.generatedAt, new Date(t1).toISOString(), 'previous file is run 1\'s output');
+    assert.equal(live.generatedAt, new Date(t2).toISOString(), 'live file is run 2\'s output');
+  });
+
   it('a missing config fails soft: empty catalog, no throw, skipped noted', async () => {
     const mod = await loadCatalogMod();
     const catalog = await mod.buildModelCatalog({ now: NOW });
@@ -2377,6 +2393,50 @@ describe('claude settings-dynamic class fallbacks', () => {
     // Brief 04: with the (empty) CLI catalog unreadable, the previous-catalog
     // carry fires before the settings.json fallback and names that reason.
     assert.ok(c.source.includes('Claude Code model catalog unreadable'));
+  });
+
+  // F2 (2026-12-04): the seam test — the REAL writer's output through the REAL
+  // classifier. A build where every probe failed carries the previous lineups
+  // (source starts with 'stale cached lineup') yet still writes a fresh
+  // generatedAt; only the content-health signal can see that the run produced
+  // nothing usable.
+  it('content health: an all-probes-failed build is unusable; one live probe makes it ok', async () => {
+    const mod = await loadCatalogMod();
+    await createTempConfig(home, [worker('agy', undefined)]);
+    const fixtures = await writeDynamicFixtures(home);
+    const previous = {
+      version: 1,
+      generatedAt: new Date(NOW - 86_400_000).toISOString(),
+      workers: {
+        agy: {
+          live: ['gemini-3.8-flash-high', 'claude-sonnet-4-6'],
+          source: 'live probe: agy models (2026-12-03T00:00:00.000Z)',
+          probed: true,
+        },
+      },
+      deprecated: {},
+    };
+    await writeFile(join(home, 'model-catalog.json'), JSON.stringify(previous), 'utf8');
+
+    const failed = await mod.buildModelCatalogDetailed(fixtureOpts(fixtures, {
+      probe: async () => null,
+    }));
+    const carriedAgy = failed.file.workers['agy'];
+    assert.ok(carriedAgy, 'the failed probe still writes the agy row (carried lineup)');
+    assert.ok(carriedAgy.source.startsWith('stale cached lineup'), `carried source: ${carriedAgy.source}`);
+    assert.deepEqual(carriedAgy.live, ['gemini-3.8-flash-high', 'claude-sonnet-4-6'], 'previous lineup carried');
+    assert.deepEqual(catalogContentHealth(failed.file), {
+      status: 'unusable', fresh: [], stale: ['agy'], unverified: [], broken: [],
+    });
+
+    const succeeded = await mod.buildModelCatalogDetailed(fixtureOpts(fixtures, {
+      probe: async (cli: string) => (cli === 'agy' ? 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n' : null),
+    }));
+    const probedAgy = succeeded.file.workers['agy'];
+    assert.ok(probedAgy.probed, 'the live probe resolved the lineup');
+    const health = catalogContentHealth(succeeded.file);
+    assert.equal(health.status, 'ok');
+    assert.ok(health.fresh.includes('agy'), `fresh workers: ${JSON.stringify(health.fresh)}`);
   });
 
   it('unreadable settings.json with no previous entry yields ladder-only with an explicit note', async () => {

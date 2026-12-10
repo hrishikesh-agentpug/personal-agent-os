@@ -2,8 +2,8 @@
 /**
  * opencode free-model dispatcher.
  *
- * opencode's free models have SEPARATE allowances (live matrix 2026-10-24:
- * beam-free answered while eight others were exhausted). opencode 2 reports a
+ * opencode's free models have SEPARATE allowances (live matrix 2026-10-24),
+ * and only the catalogue knows which of them are live today. opencode 2 reports a
  * typed `provider.free-limit` error on stdout with `retryAfterMs`, so this
  * wrapper can remember each model's own window and never treat one model's
  * exhaustion as "opencode is down".
@@ -11,6 +11,10 @@
  * Usage (pa passes the opencode argv through):
  *   node opencode-free-models.js run --standalone --format json --auto @prompt [-s ses_x]
  *
+ * - The free-model roster comes ONLY from ~/.pa/model-catalog.json (operator
+ *   2026-12-04, one source of truth): this wrapper no longer probes
+ *   `opencode models` and keeps no roster cache. It owns only the
+ *   healthiest-first ordering and the per-model cooldowns.
  * - A caller-supplied `--model` wins outright (the pa `model` tunable): one
  *   attempt, no ladder.
  * - Otherwise: free models whose window has passed are tried healthiest-first;
@@ -29,7 +33,6 @@ const os = require('os');
 const path = require('path');
 
 const MAX_ATTEMPTS = 3;
-const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const ATTEMPT_TIMEOUT_MS = 60_000;
 
 const paHome = process.env.PA_HOME || path.join(os.homedir(), '.pa');
@@ -38,9 +41,9 @@ const healthPath = path.join(paHome, 'opencode-model-health.json');
 function readHealth() {
   try {
     const h = JSON.parse(fs.readFileSync(healthPath, 'utf8'));
-    return { models: h.models && typeof h.models === 'object' ? h.models : {}, catalog: Array.isArray(h.catalog) ? h.catalog : [], catalogAt: h.catalogAt };
+    return { models: h.models && typeof h.models === 'object' ? h.models : {} };
   } catch {
-    return { models: {}, catalog: [], catalogAt: undefined };
+    return { models: {} };
   }
 }
 
@@ -55,19 +58,15 @@ function writeHealth(h) {
   }
 }
 
-function freeCatalog(h) {
-  if (h.catalog.length > 0 && h.catalogAt && Date.now() - Date.parse(h.catalogAt) < CATALOG_TTL_MS) return h.catalog;
-  const r = spawnSync('opencode', ['models', '--standalone'], { encoding: 'utf8', shell: true, timeout: 90_000 });
-  const models = (r.stdout || '')
-    .split('\n')
-    .map((s) => s.trim())
-    .filter((s) => /^opencode\/.+free$/.test(s));
-  if (models.length > 0) {
-    h.catalog = models;
-    h.catalogAt = new Date().toISOString();
-    writeHealth(h);
+function catalogFreeModels() {
+  try {
+    const catalog = JSON.parse(fs.readFileSync(path.join(paHome, 'model-catalog.json'), 'utf8'));
+    const live = catalog && catalog.workers && catalog.workers.opencode && catalog.workers.opencode.live;
+    if (!Array.isArray(live)) return [];
+    return live.filter((m) => typeof m === 'string' && /^opencode\/.+free$/.test(m));
+  } catch {
+    return [];
   }
-  return models;
 }
 
 function stripModel(args) {
@@ -162,9 +161,9 @@ function runAttempt(model, args) {
   }
 
   const h = readHealth();
-  const models = pin ? [pin] : freeCatalog(h);
+  const models = pin ? [pin] : catalogFreeModels();
   if (models.length === 0) {
-    process.stderr.write('opencode-free-models: no free models in the catalog\n');
+    process.stderr.write('opencode-free-models: the catalogue (~/.pa/model-catalog.json) has no live free opencode models\n');
     process.exit(2);
   }
 

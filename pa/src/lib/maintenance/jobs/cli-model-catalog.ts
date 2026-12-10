@@ -56,7 +56,7 @@
  * never thrown — the same shape as the cooldown job's per-item tolerance.
  */
 
-import { readFileSync, readdirSync } from 'fs';
+import { copyFileSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { homedir } from 'os';
 import { spawn } from 'child_process';
 import { join } from 'path';
@@ -64,7 +64,7 @@ import { parse as parseYaml } from 'yaml';
 import { paHome } from '../../../paths.js';
 import { writeFileAtomic } from '../../atomic-write.js';
 import { readObservedTunableValues } from '../../tunables-observed.js';
-import { modelCatalogPath, readModelCatalogFile } from '../../model-catalog.js';
+import { catalogContentHealth, modelCatalogPath, readModelCatalogFile } from '../../model-catalog.js';
 import type { CatalogWorkerEntry, ModelCatalogFile, RosterStatus } from '../../model-catalog.js';
 import { modelCapabilitiesPath, readModelCapabilitiesFile, uncapabilityedLiveIds } from '../../model-capabilities.js';
 import { SHIPPED_PROFILES } from '../../model-router/profiles-shipped.js';
@@ -1805,7 +1805,16 @@ export const cliModelCatalogJob: MaintenanceJob = {
   runWhen: 'idle',
   async run(ctx: MaintenanceJobContext): Promise<MaintenanceJobResult> {
     const { file, detail } = await buildModelCatalogDetailed({ now: ctx.now });
+    // Keep the previous catalogue beside the new one so a lineup change can be
+    // diffed after a refresh (2026-12-04 leftover).
+    const catalogOut = modelCatalogPath();
+    const previousOut = catalogOut.replace(/\.json$/, '.previous.json');
+    try {
+      if (existsSync(catalogOut)) copyFileSync(catalogOut, previousOut);
+    } catch { /* best-effort */ }
     await writeFileAtomic(modelCatalogPath(), `${JSON.stringify(file, null, 2)}\n`);
-    return { touched: Object.keys(file.workers).length, detail };
+    // F2 (2026-12-04): the job's own result carries the content-health signal, so
+    // `pa maintenance status` shows what the last run actually resolved.
+    return { touched: Object.keys(file.workers).length, detail: { ...detail, health: catalogContentHealth(file) } };
   },
 };

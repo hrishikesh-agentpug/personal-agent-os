@@ -16,7 +16,7 @@ Publishing runs from the publisher clone at `<PA_HOME>/flow/publisher.git`. Its 
 |---|---|---|---|
 | `refs/heads/<machine>` | the trunk tip | that machine, on backup and handover | fast-forward only |
 | `refs/tags/approval/<machine>/<stamp>` | the candidate commit | `pa flow handover` | immutable |
-| `refs/tags/verdict/<scanner>/<machine>/<stamp>` | the candidate commit | `scan_verdict.py --record-tag` | immutable |
+| `refs/tags/verdict/<scanner>/<machine>/<stamp>` | the candidate commit | `scan_verdict.py --record-tag`, only for a read started by hand | immutable |
 | `refs/tags/outcome/<machine>/<stamp>` | the published commit | the Mac publisher | one per approval, immutable |
 | `refs/heads/fix/<YYYYMMDD>-<n>` | the fix commit | the Mac nightly runner | fast-forward only |
 | `refs/heads/status/<machine>` | one parentless empty-tree commit | that machine | the only force-updated ref |
@@ -42,30 +42,38 @@ Three files on the Mac hold the state of the flow.
 | `config --json` | prints the resolved refs, flow block, `degenerate` flag, `paHome` and trunk | JSON, exit 0 |
 | `handover --message-file <f> [--task <id>]` | pushes the machine branch to `private` and creates the approval tag | `FLOW HANDOVER OK approval=<tag> candidate=<sha40> base=<sha40> uncommitted=<n>` |
 | `handover --fix --commit <F> --branch fix/<d>-<n> --message-file <f>` | pushes a nightly fix commit and creates its approval | the same lines |
-| `publish --approval <tag> [--wait-min <n>]` | checks the approval, runs missing verdicts, takes the lock, pushes `merge` and records the outcome | `FLOW PUBLISH PUBLISHED approval=<tag> merge=<old12>..<new12> commit=<sha40>` |
+| `publish --approval <tag> [--wait-min <n>]` | checks the approval, takes the lock, pushes `merge` and records the outcome; no privacy read | `FLOW PUBLISH PUBLISHED approval=<tag> merge=<old12>..<new12> commit=<sha40>` |
 | `publish --pending [--wait-min <n>]` | publishes every approval that has no outcome, oldest first | one line per approval, then `FLOW PUBLISH PENDING done=<n> queued=<n> refused=<n>` |
-| `promote --to <M> --expect <R>` | pushes the release tip to `main` through the publisher clone | `FLOW PROMOTE PROMOTED release=<R12>..<M12>` |
+| `promote --to <M> --expect <R>` | opens or reuses the pull request from `merge` to `main`, then pushes the release tip to `main` through the publisher clone, which closes that pull request as merged | `FLOW PROMOTE PROMOTED release=<R12>..<M12> pr=<open\|opened\|none>` |
 | `lock acquire\|release\|status` | takes, drops or reads the public-write lock | `FLOW LOCK ACQUIRED holder=<h>` |
 | `recover` | closes dangling ledger rows | `FLOW RECOVER done=<n> void=<n> unexplained=<n>` |
 | `status set --phase <p>` / `status get <machine>` | writes or reads the machine's status ref | `FLOW STATUS SET machine=<m> phase=<p>` |
-| `privacy-check --commit <M> --since <R>` | scans the new public commits | `FLOW PRIVACY CLEAN commits=<n>` |
+| `privacy-check --commit <M> --since <R>` | the one privacy read: every commit since `R` must be explained, then the full read judges `M`'s tree and every commit message since `R` | `FLOW PRIVACY CLEAN commits=<n>` |
 | `ruleset-check` | compares the live rulesets with the expected set | `FLOW RULESETS EQUAL` |
 | `probe write-path` | proves a hand write to `main` and `merge` is refused | `FLOW PROBE write-path REFUSED main=refused merge=refused create=refused` |
 | `detect <name> [--as-of <ISO>] [--input <json>]` | evaluates one detector once, without recovering or paging | `FLOW DETECT <name> OK`, or `FLOW DETECT <name> ALARM <reason>` |
 | `watch` | one Mac watch cycle | one `FLOW WATCH <check> <OK\|ALARM\|SKIP\|DONE> <detail>` line per check |
 | `peer` | one Windows peer cycle | one `FLOW PEER <check> …` line per check |
 
-`publish` refuses with a reason key when anything about the approval is wrong. The keys cover a malformed tag, a stale base, a candidate off its machine branch, an overlap with another machine's commits, a dirty verdict, a content id that differs, and a rejected push.
+`publish` refuses with a reason key when anything about the approval is wrong. The keys cover a malformed tag, a stale base, a candidate off its machine branch, a dirty verdict, a content id that differs, and a rejected push. A candidate may hold the other machine's commits, because the machines exchange their work directly (see below).
 
-Verdicts that do not exist yet are polled every 60 seconds up to `--wait-min`. The approval then comes back `QUEUED`, naming the machines still missing.
+Publication runs no privacy read. The merge branch is the operator's internal integration branch; the one privacy read runs on the Mac before `merge` moves to `main` (the nightly release's privacy step). No other machine starts a read.
 
 ## Sync-in and `pa update --from`
 
 `pa update --from <merge|release>` brings new public commits into a trunk. It fetches the public branch and the outcome and approval tags, then walks the public commits that the trunk does not have.
 
-A commit the records show as already merged by this machine is recorded with a merge commit that changes no files. A run of other commits is merged in a scratch worktree, never in the live trunk. The trunk then moves only when its tip has not changed and the merge touches no path the trunk has open.
+A publication whose candidate has the same files is recorded with a merge commit that changes no files, whichever machine published it. When that candidate is not in the trunk yet, the candidate itself is merged first, so the merge works on the real history rather than on the rewritten public copy. A run of other commits is merged in a scratch worktree, never in the live trunk. The trunk then moves only when its tip has not changed and the merge touches no path the trunk has open.
 
 A conflict leaves the scratch worktree in place and prints `SYNC-IN CONFLICT worktree=<path> files=<n>`. `--continue` accepts the listed files once no conflict marker remains, and `--abort` undoes the merge. `SYNC-IN REFUSED-OVERLAP` means the trunk has uncommitted work on the same paths, and `SYNC-IN NO-RECORDS` means the outcome records could not be fetched.
+
+## Exchange between machines
+
+`pa update --from peers` gives each machine the other machines' latest work without waiting for publication. It brings in every other machine's branch from the private repository through the same sync-in walk, then pushes this machine's branch there. When the other machine's branch already contains this trunk, the trunk fast-forwards to it, so the two machines settle instead of merging into each other forever. A failed rebuild after an exchange pages at once.
+
+A conflict is never left behind. The scratch merge is aborted, the trunk stays as it was, and one page names the files; each later exchange tries again. Every run writes its outcome to `<PA_HOME>/flow/exchange-state.json` and its output to `<PA_HOME>/flow/exchange-log.txt`.
+
+Publication to the public repository is not part of the exchange. It stays with the publisher machine's own flow and the operator's approval.
 
 On a merge that lands commits, `pa update --from` rebuilds `pa` and runs `verify-install`, exactly as the plain `pa update` path does. Without `--from`, `pa update` behaves as it always has.
 
@@ -84,9 +92,9 @@ The nightly release moves `main` to the current tip of `merge`. It runs between 
 | worktree | makes a clean detached worktree of `merge` under `<PA_HOME>/flow/wt/release` |
 | install | runs `npm ci` in `pa` and `projects/voice-inbox` of that worktree |
 | gate | runs the full push gate on the pinned sha; a red gate is re-run once on the same sha |
-| privacy | runs the privacy check over the commits since `main` |
+| privacy | the one privacy read: the full read of `merge`'s tree and every commit message since `main` |
 | ci | requires every workflow run for the sha to end `success` or `skipped` |
-| promote | pushes `merge`'s tip to `main` through the publisher clone |
+| promote | opens or reuses the pull request from `merge` to `main` and fast-forwards `main` to `merge`'s tip, which closes it as merged |
 | pullback | runs `pa update --from release` on the trunk and records `pullback=<done\|overlap\|conflict>` |
 | report | writes the `terminal` night row, sends any page and releases the lock |
 
@@ -102,9 +110,10 @@ The run ends with one terminal line: `RELEASE QUIET`, `RELEASE PROMOTED`, `RELEA
 | `release-nightly` | Mac, every 5 minutes in the nightly window | dispatches the release once per night and records `dispatched` |
 | `flow-watch` | Mac, every 5 minutes | one watch cycle: disk, recover, pending publications, pull requests, public state, rulesets, queue age, detectors, morning note |
 | `flow-pullback` | Mac, hourly when idle | pulls `main` back into the trunk when promotion has left it behind |
+| `flow-exchange` | both machines, every 15 minutes | runs `pa update --from peers` when this branch is unshared or another machine has new commits; pages when exchanges have kept failing for over 2 hours while there is something to exchange |
 | `push-flow-resume` | both machines, every 15 minutes | resumes a journal whose runner is gone |
 
-The Windows peer job scans the oldest approval that still needs a verdict, feeds the off-host detector and reports its own liveness.
+The Windows peer job starts no privacy read. It feeds the off-host detector, which watches the Mac's nightly run from outside, and reports its own liveness.
 
 ## Supervision
 
@@ -117,7 +126,7 @@ Eight detectors cover the unattended runs. Each one prints `FLOW DETECT <name> O
 | freshness | the other machine's status ref is under 26 hours old | `stale:<machine>` |
 | public-state | public tips match the ledger, `main` is an ancestor of `merge`, and no extra branch exists | `unexplained:<ref>`, `main-not-ancestor`, `extra-branch:<name>` |
 | rulesets | the live rulesets and deploy keys match the expected set | `differ:<keys>`, `probe-accepted:<names>` |
-| morning | last night has a terminal row and both backups ran | `no-terminal`, `backup-missing:<machine>` |
+| morning | last night has a terminal row and every machine in `flow.backup_machines` (default: every machine) ran its backup | `no-terminal`, `backup-missing:<machine>` |
 | scans | every running scan still has a live pid and fresh progress | `scan-stalled:<label>` |
 | queue | no approval waits longer than 24 hours for an outcome | `FLOW DETECT queue ALARM approval=<tag> ageH=<n>` |
 

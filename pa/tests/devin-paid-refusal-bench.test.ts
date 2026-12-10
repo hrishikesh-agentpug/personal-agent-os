@@ -1,14 +1,12 @@
-// Devin bench scope (devin quota hotfix, operator-directed 2026-11-12 —
-// supersedes the WP-S 2026-11-07 paid-refusal exemption): a weekly-credit
-// refusal from a PAID model is an EXHAUSTION and now benches at BOTH cli and
-// model granularity (4 h, the free-lane doctrine), so runWithFailover skips
-// the worker and the router's candidate pool drops the refused model. The
-// old "free models stay usable" exemption was the incident's root cause: the
-// refusal classified fine (catalog last_classified account-exhausted
-// 06:37:29Z) but benched NOTHING, so the router re-picked devin twice within
-// the hour. Free/default refusals bench as before. Drives the REAL
-// runWithFailover + classifier + cooldown store with a fake `devin` that
-// prints the real refusal text, over a catalog built by the REAL devin parser.
+// Devin bench scope: a weekly-credit refusal from a positively-PAID model
+// benches the shared paid-model pool and that claimed model, never the whole
+// worker — Devin's Free rows still answer while the paid allowance is spent.
+// This preserves the 2026-11-12 incident fix (the router cannot re-pick the
+// exhausted paid lane) without repeating its over-broad worker lockout.
+// Free/default/unknown refusals still bench the worker because there is no
+// evidence the free path remains usable. Drives the REAL runWithFailover +
+// classifier + cooldown store with a fake `devin` that prints the real refusal
+// text, over a catalog built by the REAL devin parser.
 
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -84,18 +82,19 @@ async function backup(): Promise<WorkerConfig> {
 }
 
 describe('devin credit refusal — bench scope', () => {
-  it('DB1: paid alias refused => failover answers, devin benched at BOTH cli and model granularity (4 h)', async () => {
+  it('DB1: paid alias refused => failover answers, paid pool + model bench; the worker stays usable', async () => {
     await createTempConfig(tempDir, [await devinWorker('fable'), await backup()]);
     const { result, worker } = await runWithFailover('hello', { timeout: 30, resource: 'devin-bench-1' });
     assert.equal(worker, 'w2');
     assert.ok(result.output.includes('backup answered'));
-    assert.equal(await isWorkerCoolingDown('devin'), true, 'the exhaustion now benches the worker (WP-S exemption retired)');
+    assert.equal(await isWorkerCoolingDown('devin'), false, 'a paid-only exhaustion must not lock out Free rows');
     const modelBench = await getModelCooldown('devin', 'fable');
     assert.ok(modelBench, 'the refused (alias) model carries its own bench key');
-    const cli = await getWorkerCooldown('devin');
-    assert.ok(cli);
-    assert.equal(modelBench!.cooldown_until, cli!.cooldown_until, 'one bench event, both granularities');
-    const minutes = (new Date(cli!.cooldown_until).getTime() - Date.now()) / 60_000;
+    const poolBench = await getModelCooldown('devin', '__paid__');
+    assert.ok(poolBench, 'the shared paid-model pool carries the bench');
+    assert.equal(await getWorkerCooldown('devin'), null, 'no cli-wide bench for a paid-only refusal');
+    assert.equal(modelBench!.cooldown_until, poolBench!.cooldown_until, 'one bench event, both paid granularities');
+    const minutes = (new Date(poolBench!.cooldown_until).getTime() - Date.now()) / 60_000;
     assert.ok(minutes > 235 && minutes <= 241, `4 h bench expected, got ~${minutes.toFixed(0)} min`);
   });
 

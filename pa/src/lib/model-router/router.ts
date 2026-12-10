@@ -54,6 +54,9 @@ export interface RouteTurnInput {
   candidates?: PlacementCandidateView[];
   /** In-flight run views (§4.1) — when non-empty, the ask gains steer_wait. */
   currentInflight?: InflightRunView[];
+  /** D4 (2026-12-09): the running turn's newest work-step progress lines,
+   *  oldest first. Non-empty only on answer/redirect fresh asks. */
+  progressLog?: readonly string[];
   /** Unified routing brain phase B: the union placement question (brain.ts).
    *  When present the R1 `candidates` question is not asked. */
   union?: UnionPlacementInput;
@@ -184,7 +187,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       reason: string,
       needs?: NeedsProfile,
       stickBreakReason?: ShadowRecord['stickBreakReason'],
-      extras?: Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume' | 'effortScore' | 'effortMove'>,
+      extras?: Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume' | 'effortScore' | 'effortMove' | 'progressLines'>,
     ): void => {
       try {
         emitShadow(shadowPath, {
@@ -223,8 +226,8 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
     const shadowExtras = (
       classified?: ClassifiedTurn,
       chain?: Array<{ worker: string; p?: number }>,
-    ): Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume'> => {
-      const extras: Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume'> = {};
+    ): Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume' | 'progressLines'> => {
+      const extras: Pick<ShadowRecord, 'chain' | 'placement' | 'steerWait' | 'resume' | 'progressLines'> = {};
       const p = classified?.placement;
       if (p) {
         extras.placement = {
@@ -267,6 +270,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
         };
       }
       if (chain) extras.chain = chain;
+      if (input.progressLog !== undefined && input.progressLog.length > 0) extras.progressLines = input.progressLog.length;
       return extras;
     };
 
@@ -326,6 +330,7 @@ export async function routeTurn(input: RouteTurnInput): Promise<RouteTurnResult>
       },
       candidates: input.candidates,
       currentInflight: input.currentInflight,
+      ...(input.progressLog !== undefined && input.progressLog.length > 0 ? { progressLog: input.progressLog } : {}),
       union: input.union,
       chainWorkers,
       ...(input.resumeAsk !== undefined ? { resumeAsk: input.resumeAsk } : {}),

@@ -107,6 +107,11 @@ SUBCOMMAND_VALUE_SOURCES: dict[str, dict] = {
     "agyc": {"setting": "model", "args": ["models"], "via": "powershell", "filter": "non-gemini"},
 }
 
+# Static last-resort value vocabularies per worker — the documented fail-open
+# floor. The model catalogue (pa_home()/model-catalog.json, the SOT for model
+# metadata, written daily by the cli-model-catalog maintenance job) is
+# consulted FIRST in probe_worker (catalog_model_values); these lists apply
+# only for a worker the catalogue does not cover or when it cannot be read.
 STATIC_VALUE_DEFAULTS: dict[str, dict[str, list[str]]] = {
     "zclaude": {
         "model": [
@@ -162,6 +167,23 @@ INFO = "INFO"
 
 def pa_home() -> Path:
     return Path(os.environ.get("PA_HOME") or (Path.home() / ".pa"))
+
+
+def catalog_model_values(name: str, path: Path | None = None) -> list[str]:
+    """The live model lineup for one worker from the model catalogue — the SOT
+    for model metadata (~/.pa/model-catalog.json, written daily by the
+    cli-model-catalog maintenance job). Empty on any read/parse failure, so a
+    missing catalogue fails open to STATIC_VALUE_DEFAULTS below and never
+    crashes the scan.
+    """
+    target = path or (pa_home() / "model-catalog.json")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        entry = (data.get("workers") or {}).get(name) or {}
+        live = entry.get("live") or []
+        return [str(x) for x in live if isinstance(x, str) and x]
+    except Exception:
+        return []
 
 
 # The alert destination is ONE: the operator's voice-inbox card door. There is
@@ -1037,6 +1059,13 @@ def probe_worker(name: str, worker: dict, cli_timeout: float,
                     errors.append(f"{' '.join(source['args'])}: no model names parsed")
             else:
                 errors.append(f"{' '.join(source['args'])}: {(r['err'] or 'no output')[:120]}")
+
+    # Catalogue first (operator directive 2026-12-04): the live lineup is the
+    # SOT; the static list below is only the last resort for a worker the
+    # catalogue does not cover.
+    catalog_values = catalog_model_values(name)
+    if catalog_values and "model" not in probe["values"]:
+        probe["values"]["model"] = catalog_values
 
     static_defaults = STATIC_VALUE_DEFAULTS.get(name)
     if static_defaults:

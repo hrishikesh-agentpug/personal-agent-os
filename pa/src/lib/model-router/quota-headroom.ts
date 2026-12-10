@@ -8,8 +8,11 @@
 // snapshot (WP-RP7), the audit (WP-RP15) and the CLI (WP-RP17).
 //
 // Headroom semantics (§2.10, decisions D3/D9): `unknown` changes NOTHING —
-// cooldowns stay the only unavailability fact, scoring uses `unknown_headroom`
-// and low headroom is a DEMOTE, never a ban, never a cooldown write.
+// scoring uses `unknown_headroom` and low headroom is a DEMOTE, never a ban,
+// never a cooldown write. A FULL window (usedPct >= 100) is a different fact:
+// a fresh measurement benches the worker until that window resets, in
+// `worker-availability.ts` (operator directive 2026-12-04 — the measurement is
+// the authority; a reading is trusted, never second-guessed).
 //
 // Every export is fault-tolerant: no IO fault ever throws to the caller.
 
@@ -145,12 +148,23 @@ export interface ComputeHeadroomOpts {
   freeModelsOn?: boolean;
 }
 
-export function computeHeadroom(file: QuotaStateFile, nowMs: number, opts?: ComputeHeadroomOpts): number | 'unknown' {
-  if (!file || typeof file !== 'object' || file.source === 'none') return 'unknown';
+/**
+ * True when `file` is a live measurement of the kind every consumer may trust:
+ * a real source, a parseable stamp, and younger than that source's freshness
+ * limit. The single freshness gate — computeHeadroom and the availability
+ * seam's measured-exhaustion bench both read it, so the two can never disagree
+ * about whether a file still speaks for the provider.
+ */
+export function quotaFileFresh(file: QuotaStateFile, nowMs: number): boolean {
+  if (!file || typeof file !== 'object' || file.source === 'none') return false;
   const atMs = Date.parse(typeof file.at === 'string' ? file.at : '');
-  if (Number.isNaN(atMs)) return 'unknown';
+  if (Number.isNaN(atMs)) return false;
   const freshLimit = FRESH_LIMIT_MS[file.source];
-  if (freshLimit === undefined || nowMs - atMs > freshLimit) return 'unknown';
+  return freshLimit !== undefined && nowMs - atMs <= freshLimit;
+}
+
+export function computeHeadroom(file: QuotaStateFile, nowMs: number, opts?: ComputeHeadroomOpts): number | 'unknown' {
+  if (!quotaFileFresh(file, nowMs)) return 'unknown';
   const live = (Array.isArray(file.windows) ? file.windows : []).filter(
     (w) => w && (w.resetsAt == null || Date.parse(w.resetsAt) > nowMs),
   );

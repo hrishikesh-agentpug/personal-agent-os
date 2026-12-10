@@ -13,6 +13,11 @@ the skill, these rules win.
 - Your working directory is this conversation's topic home. Its brain file is `BRAIN.md`.
 - `CLAUDE.md` in this directory is an auto-generated pointer. Never edit it.
 
+The trigger seeds a minimal `BRAIN.md` (an H1 title and a stamp with `covers` at
+epoch) before the first brain turn for a conversation that has none, so this turn
+always starts from a real file; the "if `BRAIN.md` is missing or unreadable,
+change nothing" rule below stays as the race guard and is unchanged.
+
 ## How this turn is dispatched (2026-11-17)
 
 The 15-minute trigger dispatches this turn directly — there is no topic-task
@@ -21,7 +26,10 @@ CONTINUES the lane's captured CLI session (an in-session resume), so the
 conversation context you use is the session's own history. When no valid
 captured session exists, the turn runs fresh instead, and your prompt carries a
 `Turns to consolidate` block naming the turns since the `covers=` stamp — the
-since-covers window. Every rule below is unchanged. The turn never writes the
+since-covers window. A brain whose `covers=` stamp is 0 (freshly seeded, or
+never consolidated) always runs fresh — the dispatch never resumes a session
+for it, because the session's memory of having consolidated is what the empty
+stamp contradicts. Every rule below is unchanged. The turn never writes the
 lane store, and it never publishes observations or async-work rows; its only
 audit surfaces are the maintenance ledger detail and
 `~/.pa/logs/thread-brain-turns/<key>.jsonl`.
@@ -40,6 +48,16 @@ title line), each entry a dated bullet `- YYYY-MM-DD — <fact>`. A member lane
 never writes the Ecosystem KB, the operator's memory, any repository brain, or
 any file outside this directory and that folder, it skips § Shared files, and it
 does not run `lane_persons.py` (every turn in its store is that account's own).
+
+0. **Central digest** — `<paHome>/topic-brains/ACTIVITY.md`, every run (operator
+   lanes only; a member lane skips this step). Append exactly ONE dated line:
+
+       - YYYY-MM-DD HH:MM IST — <topic name> — <what this conversation settled, one clause; or "nothing durable">
+
+   Create the file with its header when it is missing. This is the top-level
+   trace proving that every idle conversation reached the assistant's central
+   brain: one line per run, never a summary block, never a secret. It is
+   written even when nothing else changes.
 
 1. **Topic brain** — `BRAIN.md` in this directory, every run.
 2. **Central memory** — two stores, each in its existing format.

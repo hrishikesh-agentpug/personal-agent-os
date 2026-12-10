@@ -22,6 +22,7 @@ const WORKERS = ['agy', 'codex', 'zclaude'];
 function baseIo(over: {
   workers?: Array<any>;
   cooldown?: Record<string, { cooldown_until?: string }>;
+  quota?: Record<string, any>;
   fail?: boolean;
   availability_ttl_ms?: number;
 } = {}): AvailabilityIo {
@@ -42,6 +43,7 @@ function baseIo(over: {
       cooldownReads++;
       return over.cooldown ?? {};
     },
+    ...(over.quota !== undefined ? { quota: async () => over.quota as any } : {}),
     now: () => clockMs,
   };
 }
@@ -80,6 +82,41 @@ describe('getCachedAvailability', () => {
       cooldown: { codex: { cooldown_until: new Date(clockMs + 60_000).toISOString() } },
     }));
     assert.equal(await getCachedAvailability('codex', WORKERS), false);
+    assert.equal(await getCachedAvailability('agy', WORKERS), true);
+  });
+
+  it('a fresh provider-measured spent window benches the worker (2026-12-04 trusting rule)', async () => {
+    setAvailabilityIoForTests(baseIo({
+      quota: {
+        agy: {
+          schemaVersion: 1,
+          worker: 'agy',
+          at: new Date(clockMs).toISOString(),
+          source: 'provider-api',
+          windows: [{ minutes: 10080, label: 'weekly', usedPct: 100, resetsAt: new Date(clockMs + 4 * 86_400_000).toISOString(), pool: 'gemini' }],
+          headroom: 0,
+          confidence: 'measured',
+        },
+      },
+    }));
+    assert.equal(await getCachedAvailability('agy', WORKERS), false, 'a 100%-spent worker must not stay eligible');
+    assert.equal(await getCachedAvailability('zclaude', WORKERS), true);
+  });
+
+  it('a stale or unreadable quota read changes nothing (measurement, not a ban)', async () => {
+    setAvailabilityIoForTests(baseIo({
+      quota: {
+        agy: {
+          schemaVersion: 1,
+          worker: 'agy',
+          at: new Date(clockMs - 2 * 3_600_000).toISOString(), // older than the 60-min provider-api limit
+          source: 'provider-api',
+          windows: [{ minutes: 10080, label: 'weekly', usedPct: 100, resetsAt: new Date(clockMs + 4 * 86_400_000).toISOString(), pool: 'gemini' }],
+          headroom: 0,
+          confidence: 'measured',
+        },
+      },
+    }));
     assert.equal(await getCachedAvailability('agy', WORKERS), true);
   });
 

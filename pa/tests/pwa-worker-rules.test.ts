@@ -432,11 +432,11 @@ describe('PWA_WORKER_RULES_MEMBER seam: every taught command line is runnable by
 });
 
 // Operator byte-identity pin (spec §2.11, F11): the built PWA_WORKER_RULES
-// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833).
+// sha256 must match the pinned value for the member capabilities wave (re-pinned on the Mac trunk after its operator-rules change in 04b8833). Re-pinned 2026-12-06 after the same-thread follow-up guidance change (operator ruling 2026-12-06).
 describe('PWA_WORKER_RULES operator byte-identity (member capabilities wave)', () => {
   it('has the pinned sha256 hash', () => {
     const hash = createHash('sha256').update(PWA_WORKER_RULES, 'utf8').digest('hex');
-    assert.equal(hash, 'e3dba28c4ee9556ec4ca191e3ee403ecc74f5dd40c6dd3470e538739a12b66f4');
+    assert.equal(hash, '45b13729876af1f0046bdc01c226d600fa46cdefc3c40f149170a84a8e0802b1');
   });
 });
 

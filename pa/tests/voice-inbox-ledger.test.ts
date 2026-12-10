@@ -776,3 +776,11 @@ describe('voiceInboxInputRequestAuthUrl (auth broker, deep-recheck 2026-09-10)',
     assert.equal(voiceInboxInputRequestAuthUrl(REQUEST_ID), AUTH_URL);
   });
 });
+
+describe('voiceInboxProgressLog (D4, 2026-12-09)', () => {
+  it('P4: the progress reader fails open (no fall-through from a bad taskIds list)', () => {
+    assert.deepEqual(viLedger.voiceInboxProgressLog({ anchorTaskId: 'vi-000000000001', taskIds: ['vi-000000000001'] }, '/nonexistent/ledger.sqlite'), []);
+    assert.deepEqual(viLedger.voiceInboxProgressLog({ anchorTaskId: 'bad', conversationId: 'vi-000000000001' }, '/nonexistent/ledger.sqlite'), []);
+    assert.deepEqual(viLedger.voiceInboxProgressLog({ anchorTaskId: 'vi-000000000001', taskIds: ['bad'], conversationId: 'vi-000000000001' }, '/nonexistent/ledger.sqlite'), []);
+  });
+});

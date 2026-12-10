@@ -21,7 +21,7 @@ import type { ModelCatalogFile } from '../model-catalog.js';
 import { readModelCapabilitiesFile, modelCapabilitiesPath } from '../model-capabilities.js';
 import type { ModelCapabilitiesFile } from '../model-capabilities.js';
 import { modelTag } from '../model-concurrency.js';
-import { peekActiveBenches } from '../availability-store.js';
+import { peekActiveBenches, paidModelBenchTag } from '../availability-store.js';
 import { loadModelPrefs, isModelEnabled } from '../../model-prefs.js';
 import type { ModelPrefs } from '../../model-prefs.js';
 import { SHIPPED_PROFILES } from './profiles-shipped.js';
@@ -99,9 +99,18 @@ export function resolveHopModel(
     const aliases = new Set<string>(entry.aliases ?? []);
     const live = entry.live ?? [];
     const enabled = live.filter((id) => isModelEnabled(worker, id, deps.prefs, entry.aliasTargets));
+    const paidPoolBenched = deps.benches !== undefined && deps.benches.models.has(paidModelBenchTag(worker));
+    const positivelyPaid = (id: string): boolean => {
+      const detail = entry.details?.[id];
+      if (detail?.free !== undefined) return detail.free === false;
+      const targets = entry.aliasTargets?.[id];
+      return targets !== undefined && targets.length > 0
+        && targets.every((target) => entry.details?.[target]?.free === false);
+    };
     const benchDrops = (id: string): boolean =>
       deps.benches !== undefined
-      && (deps.benches.cli.has(worker) || deps.benches.models.has(modelTag(worker, id)));
+      && (deps.benches.cli.has(worker) || deps.benches.models.has(modelTag(worker, id))
+        || (paidPoolBenched && positivelyPaid(id)));
     const pool = enabled.filter((id) => !benchDrops(id));
     const candidates: string[] = [
       ...pool.filter((id) => !aliases.has(id)),

@@ -65,8 +65,14 @@ import { STATUS_CHASE_PHRASES } from '../status-chase.js';
 const TEST_DIR = dirname(fileURLToPath(import.meta.url)); // dist/tests
 const PKG_ROOT = join(TEST_DIR, '..', '..'); // projects/voice-inbox
 
+// CRLF-tolerant: this repo's blobs are LF, but a Windows checkout materialises
+// them with CRLF line endings (autocrlf), and every extraction below assumes
+// LF (`)\n`, `\n)\n`, `print(f"..."\n`, indexOf('\n}\n')). On a CRLF tree ten
+// twins red with "not found" although their bytes are equal. Normalising here
+// fixes the READ side only: both sides of every compare go through the same
+// normalisation, so byte-equality keeps its exact meaning.
 function readSource(relativePath: string): string {
-  return readFileSync(join(PKG_ROOT, relativePath), 'utf8');
+  return readFileSync(join(PKG_ROOT, relativePath), 'utf8').replace(/\r\n/g, '\n');
 }
 
 describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
@@ -139,6 +145,31 @@ describe('sync twins: hand-duplicated shared text stays byte-equal', () => {
     const tsOrig = /export const WORK_CONTRACT = `([^`]*)`;/.exec(tsSource)?.[1];
     assert.ok(tsOrig, 'WORK_CONTRACT not found in src/bridge-writer.ts');
     assert.equal(tsOrig, pyOrig, 'WORK_CONTRACT drifted from route_task.py ORIGINAL_WORK_CONTRACT — edit BOTH twins in one commit');
+  });
+
+  it('FORK_TURN_CONTRACT is twin-equal (conversation forks, 2026-12-07)', () => {
+    // The fork turn's shared-history work order exists in BOTH twins
+    // (route_task.py's drain and bridge-writer.ts's API reroute path); a
+    // wording edit on one side silently diverges what a worker is told
+    // depending on which path routed the task. Same extraction recipe as the
+    // FEEDBACK_TURN_CONTRACT sibling above — only the constant's name differs.
+    const pySource = readSource(join('scripts', 'route_task.py'));
+    const tsSource = readSource(join('src', 'bridge-writer.ts'));
+
+    const pyContractBlock = /FORK_TURN_CONTRACT = \(([\s\S]*?)\)\n/.exec(pySource)?.[1];
+    assert.ok(pyContractBlock, 'FORK_TURN_CONTRACT not found in scripts/route_task.py');
+    const pyContract = [...pyContractBlock.matchAll(/"((?:[^"\\]|\\.)*)"/g)]
+      .map((m) => m[1].replace(/\\(.)/g, '$1')).join('');
+    const tsContractBlock = /FORK_TURN_CONTRACT = \(([\s\S]*?)\n\)/.exec(tsSource)?.[1];
+    assert.ok(tsContractBlock, 'FORK_TURN_CONTRACT not found in src/bridge-writer.ts');
+    const tsContract = [...tsContractBlock.matchAll(/"((?:[^"\\]|\\.)*)"/g)]
+      .map((m) => m[1].replace(/\\(.)/g, '$1')).join('');
+    assert.ok(pyContract.length > 0 && tsContract.length > 0, 'no literals parsed from a contract copy');
+    assert.equal(tsContract, pyContract, 'FORK_TURN_CONTRACT drifted between TS and python — edit BOTH twins in one commit');
+    // The contract ends in exactly ONE trailing space (the slot renders it
+    // verbatim, never with an appended separator).
+    assert.ok(pyContract.endsWith('. '), 'python contract must end in one trailing space');
+    assert.ok(!pyContract.endsWith('.  '), 'python contract must not end in a double space');
   });
 
   it('STATUS_CHASE_PHRASES is list-equal to route_task.py\'s tuple (WP-3 chase detector, 2026-10-15)', () => {

@@ -170,7 +170,7 @@ Usage:
   pa auth answer --request <request-id> [--tenant <t-id>]  Deliver a value from stdin (app/interactive shells only)
   pa auth learn --provider <name> --shape S1..S5 --command <text>  Record a provider profile in ~/.pa/auth-profiles.yaml
   pa admit --class operator|background [--json]              Check global memory admission status
-  pa topic-task add <chatId>_<threadId> --title "<t>" --prompt "<p>" [--origin-task <vi-id>]  Start a follow-up turn (app card + turn; --origin-task resumes that conversation)
+  pa topic-task add <chatId>_<threadId> --title "<t>" --prompt "<p>" [--origin-task <vi-id> | --new-conversation]  Start a follow-up turn (from inside a voice task it continues that conversation; --origin-task names it explicitly, --new-conversation opens a separate card)
   pa topic-task list <topicKey>  List a topic's queued + in-flight (running/parked) tasks
   pa topic-note add <topicKey> "<text>" [--key <k>] [--expires YYYY-MM-DD]  Add an OPEN note to the topic store (rendered into the prompt's Open items)
   pa topic-note list <topicKey>  List the topic's notes from the store

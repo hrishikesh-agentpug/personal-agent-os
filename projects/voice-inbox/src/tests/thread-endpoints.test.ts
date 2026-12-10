@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  appendEvent,
   createInputRequest,
   createTask,
   getConversationMeta,
@@ -20,6 +21,7 @@ import {
   listInputRequests,
   mintConversationShare,
   openLedger,
+  taskStatusInputsFor,
   transitionTask,
   upsertTenant,
 } from '../ledger.js';
@@ -638,6 +640,120 @@ describe('POST /conversations/:id/cancel (v14)', () => {
       const retried = await detail(fx, b);
       assert.equal(retried.failed_unresolved, 0);
       assert.equal(retried.status, 'recorded');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('a done task with an overdue scheduled_callback marker (cr-deadbeef): conversation cancel clears the arm, keeps { ok, tasks } shape, drops Delayed, and is idempotent', async () => {
+    const fx = makeFixture();
+    try {
+      const root = doneTask(fx, 'answered, but a follow-up is armed');
+      sleepMs(5);
+      const armAt = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      appendEvent(fx.db, TENANT, root, 'task.progress', {
+        payload: {
+          scheduled_callback: { id: 'cr-deadbeef', label: 'Check billing', condition: 'quota resets', next_check_at: armAt, attempt: 1, max_attempts: 5 },
+        },
+      });
+      const before = await detail(fx, root);
+      assert.equal(before.status, 'delayed');
+      assert.equal(before.band, 'live');
+      assert.equal(taskStatusInputsFor(fx.db, TENANT, [root]).get(root)?.scheduled?.armed, true);
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${root}/cancel`, {}));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, tasks: [] });
+
+      const after = await detail(fx, root);
+      assert.notEqual(after.status, 'delayed', 'conversation no longer Delayed');
+      assert.equal(taskStatusInputsFor(fx.db, TENANT, [root]).get(root)?.scheduled?.armed, false, 'scheduled.armed cleared');
+      const resolved = listEvents(fx.db, TENANT, root).filter(
+        (e) => e.kind === 'task.progress' && (JSON.parse(e.payload_json) as Row).scheduled_resolved !== undefined
+      );
+      assert.equal(resolved.length, 1, 'exactly one scheduled_resolved marker appended');
+      assert.deepEqual((JSON.parse(resolved[0].payload_json) as Row).scheduled_resolved, { id: 'cr-deadbeef', outcome: 'cancelled' });
+
+      const again = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${root}/cancel`, {}));
+      assert.equal(again.status, 200);
+      assert.deepEqual(again.body, { ok: true, tasks: [] }, 'repeat cancel is idempotent');
+      const resolvedAgain = listEvents(fx.db, TENANT, root).filter(
+        (e) => e.kind === 'task.progress' && (JSON.parse(e.payload_json) as Row).scheduled_resolved !== undefined
+      );
+      assert.equal(resolvedAgain.length, 1, 'no second scheduled_resolved on repeat cancel');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('clearing armed scheduled callbacks does not disturb live/failed tasks: tasks still lists them normally', async () => {
+    const fx = makeFixture();
+    try {
+      const root = doneTask(fx, 'answered, but a follow-up is armed');
+      sleepMs(5);
+      appendEvent(fx.db, TENANT, root, 'task.progress', {
+        payload: { scheduled_callback: { id: 'cr-deadbeef', label: 'L', condition: 'c', next_check_at: new Date(Date.now() - 30 * 60 * 1000).toISOString() } },
+      });
+      const live = createTask(fx.db, TENANT, { source: 'text', requestText: 'working on it', conversationId: root });
+      transitionTask(fx.db, TENANT, live.task_id, 'routed', { eventKind: 'task.routed', routedTo: TOPIC });
+      transitionTask(fx.db, TENANT, live.task_id, 'running', { eventKind: 'task.progress' });
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${root}/cancel`, {}));
+      assert.equal(res.status, 200);
+      const body = res.body as { ok: boolean; tasks: Row[] };
+      assert.equal(body.ok, true);
+      assert.deepEqual(body.tasks, [{ task_id: live.task_id, outcome: 'cancelled', stop_requested: false }], 'live task listed normally');
+      assert.equal(taskStatusInputsFor(fx.db, TENANT, [root]).get(root)?.scheduled?.armed, false, 'armed callback still cleared on the done member');
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('cancelScheduledFn is invoked once for cr-deadbeef before the ledger sweep (fail-open seam)', async () => {
+    const fx = makeFixture();
+    try {
+      const root = doneTask(fx, 'answered, but a follow-up is armed');
+      sleepMs(5);
+      appendEvent(fx.db, TENANT, root, 'task.progress', {
+        payload: { scheduled_callback: { id: 'cr-deadbeef', label: 'L', condition: 'c', next_check_at: new Date(Date.now() - 30 * 60 * 1000).toISOString() } },
+      });
+      const calls: string[] = [];
+      const order: string[] = [];
+      fx.deps.cancelScheduledFn = async (crId: string) => {
+        calls.push(crId);
+        const resolvedSoFar = listEvents(fx.db, TENANT, root).filter(
+          (e) => e.kind === 'task.progress' && (JSON.parse(e.payload_json) as Row).scheduled_resolved !== undefined
+        ).length;
+        order.push(resolvedSoFar === 0 ? 'before-sweep' : 'after-sweep');
+      };
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${root}/cancel`, {}));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, tasks: [] });
+      assert.deepEqual(calls, ['cr-deadbeef'], 'cancelScheduledFn invoked exactly once for cr-deadbeef');
+      assert.deepEqual(order, ['before-sweep'], 'invoked before the ledger sweep appends scheduled_resolved');
+      assert.equal(taskStatusInputsFor(fx.db, TENANT, [root]).get(root)?.scheduled?.armed, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('cancelScheduledFn failure is fail-open: the ledger sweep still clears the arm', async () => {
+    const fx = makeFixture();
+    try {
+      const root = doneTask(fx, 'answered, but a follow-up is armed');
+      sleepMs(5);
+      appendEvent(fx.db, TENANT, root, 'task.progress', {
+        payload: { scheduled_callback: { id: 'cr-deadbeef', label: 'L', condition: 'c', next_check_at: new Date(Date.now() - 30 * 60 * 1000).toISOString() } },
+      });
+      let called = 0;
+      fx.deps.cancelScheduledFn = async () => { called++; throw new Error('boom'); };
+
+      const res = await fx.handle(req(fx, 'POST', `/api/v1/conversations/${root}/cancel`, {}));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body, { ok: true, tasks: [] });
+      assert.equal(called, 1);
+      assert.equal(taskStatusInputsFor(fx.db, TENANT, [root]).get(root)?.scheduled?.armed, false);
     } finally {
       fx.cleanup();
     }

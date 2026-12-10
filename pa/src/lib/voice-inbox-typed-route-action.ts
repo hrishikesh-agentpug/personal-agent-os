@@ -109,6 +109,8 @@ export interface TypedRouteTaskRow {
   transcript: string | null;
   conversation_id: string;
   feedback_about: string | null;
+  /** Schema v30 (2026-12-07): `conversation_meta.forked_from` of the conversation this task heads — set only on a ROOT task that opens a fork of another conversation. */
+  forked_from?: string | null;
 }
 
 export type TypedRouteOutcome =
@@ -220,11 +222,24 @@ export function readTypedRouteTask(ledgerPath: string, taskId: string): TypedRou
   let db: Database.Database | undefined;
   try {
     db = openReadonly(ledgerPath);
-    return db
+    const row = db
       .prepare(
         'SELECT task_id, tenant_id, state, source, request_text, transcript, conversation_id, feedback_about FROM tasks WHERE task_id = ?'
       )
       .get(taskId) as TypedRouteTaskRow | undefined;
+    if (row === undefined) return undefined;
+    // Schema v30: a fork's lineage lives in conversation_meta. Only a ROOT
+    // task can head a fork, and the read is fail-open — a ledger older than
+    // v30 has no such column, and every task then reads "not a fork".
+    if (row.task_id !== row.conversation_id) return { ...row, forked_from: null };
+    try {
+      const meta = db
+        .prepare('SELECT forked_from FROM conversation_meta WHERE conversation_id = ? AND tenant_id = ?')
+        .get(row.conversation_id, row.tenant_id) as { forked_from: string | null } | undefined;
+      return { ...row, forked_from: meta?.forked_from ?? null };
+    } catch {
+      return { ...row, forked_from: null };
+    }
   } catch (err) {
     log('warn', MODULE, 'task read failed; not routing it', { taskId, error: errText(err) });
     return undefined;
@@ -514,6 +529,47 @@ async function routeClaimed(taskId: string, ctx: TypedRouteContext, deps: TypedR
         action = { ...action, basis: 'brain-continuation', carryJson: carried.carryJson };
         resumeAnswer = carried.resumeAnswer;
       }
+    }
+  } else if (typeof row.forked_from === 'string' && row.forked_from !== '') {
+    // Fork root (schema v30, 2026-12-07): the operator opened a NEW conversation
+    // from an existing one (POST /tasks with fork_of). It is never joined into
+    // another conversation, so the placement question is never asked: it starts
+    // in its parent's lane (the parent ROOT's routed_to — readConversationTopic),
+    // else the default place (the continuation arm's lineage rule).
+    const forkOf = row.forked_from;
+    let topicKey =
+      conversationTopicFn(ctx.ledgerPath, row.tenant_id, forkOf, forkOf) ?? defaultTopic;
+    const topicExists = registry.some((e) => e.key === topicKey);
+    if (!topicExists) {
+      // Same retarget as the continuation arm (WP-1): a folded or retired lane
+      // sends the fork to the chat's bucket so it is placed, never failed.
+      const sep = topicKey.lastIndexOf('_');
+      const chatId = sep === -1 ? topicKey : topicKey.slice(0, sep);
+      const bucketKey = resolveBucketKey(registry, chatId) ?? `${chatId}_0`;
+      logTypedRouteAction('info', ctx.caller, taskId, 'typed-route-retargeted', {
+        from: topicKey,
+        to: bucketKey,
+        basis: 'fork',
+      });
+      topicKey = bucketKey;
+    }
+    action = {
+      kind: 'route',
+      topicKey,
+      basis: 'fork',
+      reason: capReason(
+        `Sent to ${nameOf(topicKey)} automatically — it was forked from a conversation there.` +
+          (topicExists
+            ? ''
+            : ` Its original topic was consolidated away, so the fork was placed in the chat's default topic instead.`) +
+          suffix
+      ),
+    };
+    if (brainMode === 'live' && text !== '') {
+      // The PIN arm's shape: the carry alone (the worker choice), never a
+      // placement or resume question — a fork never resumes its parent's session.
+      const carried = await brainCarryWithoutPlacement(taskId, row, text, topicKey, inboxTopic, deps, ladderMode);
+      if (carried !== undefined) action = { ...action, basis: 'brain-fork', carryJson: carried.carryJson };
     }
   } else {
     const pin = text === '' || memberRow ? undefined : matchKeywordPin(text, ctx.fileConfig.keywordTopics);

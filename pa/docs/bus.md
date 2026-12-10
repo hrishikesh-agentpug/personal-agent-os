@@ -16,7 +16,7 @@ The code described here is in the repository. What runs on a given machine depen
 |------|--------------------|
 | Hook wake, counts and Stop delivery | Live only after `pa bus hooks install` has put the five entries in the user-level Claude settings. Before that, only the older project-level hook wiring inside a PA checkout runs, so a session started in another directory gets no bus hooks |
 | Card arm and fallback ladder | Run inside the `bus-deliver` maintenance job, which is always on |
-| Cross-machine mail | Works only when both machines have a version 2 machine list (see Machine list), an installed receiver, the matching forced-command key line on the peer and a running maintenance service. Until both ends have these, a qualified send fails with a stated code |
+| Cross-machine mail | Works only when both ends have a version 2 machine list (see Machine list) and a running maintenance service. A machine-to-machine link also needs an installed receiver and the matching forced-command key line on the peer; a same-machine profile peer needs a `transport: "local"` entry with the peer's `paHome` (see Profile peers). Until both ends have these, a qualified send fails with a stated code |
 | Current rollout | The Mac installs the hooks at its cutover step. Windows keeps its existing behaviour until the operator, the human who runs the install, approves its step |
 
 The two install commands are `pa bus hooks install` and `pa bus receiver install` (see Operations). `pa verify-install` reports what is missing.
@@ -553,6 +553,58 @@ Four environment variables override a timing constant. They are read at call tim
 | `PA_BUS_LIMIT_MS` | Unread-notice limit | 900000 |
 | `PA_BUS_ACCEPT_WAIT_MS` | Sender wait for the accept receipt | 150000 |
 | `PA_BUS_RECEIPT_BACKOFF_MS` | Base of the receipt retry backoff | 60000 |
+
+## Profile peers (local transport)
+
+Two installs on the same machine — one per assistant profile — exchange bus mail over a plain directory instead of ssh. The peer install's data directory is the transport: the sender writes the envelope into the peer's spool, and the peer's own `bus-ingest` gate judges it with the same fence as cross-machine mail. No ssh, no key, no network.
+
+### Machine list entry
+
+A version 2 entry carries `transport: "local"` and `paHome` in place of `route`.
+
+| Field | Rule |
+|-------|------|
+| `profile` | The profile name of the install that owns this `PA_HOME`, matched by `^[a-z][a-z0-9-]{0,30}$` (so `member2` is valid) |
+| `self` | Boolean. Exactly one entry is `self: true` |
+| `transport` | When present, the exact string `"local"` |
+| `paHome` | Required with `transport: "local"`: the peer install's data directory, `~` expanded. Non-empty, no whitespace or control characters |
+
+An entry with both `route` and `transport` is invalid and is dropped. An entry with neither stays known but is refused loudly at send (`no-route`). The `version` stays 2, and the legacy array form still reads as names only.
+
+```json
+{
+  "version": 2,
+  "machines": {
+    "member2": { "profile": "member2", "self": true },
+    "second": { "profile": "second", "transport": "local",
+                "paHome": "<second profile home>/.pa" }
+  }
+}
+```
+
+Both installs must list each other. On the receiving install, the sender's entry must carry the SENDER's profile name; on the sending install, the receiver's entry carries the RECEIVER's profile name. The fence's `profile-mismatch` check compares `sender_profile` to that entry's `profile`, so a wrong name refuses every message.
+
+### Sending to a profile peer
+
+`pa bus send <peer>/<local> …` runs the same local pre-send checks as the ssh path, in the same order, with two differences: `no-route` cannot happen (a local entry carries `paHome`), and the body cap is `BUS_XM_MAX_BODY_CHARS` (8192), because the peer's fence refuses more.
+
+The send writes one envelope file at `<peerPaHome>/bus/spool/<selfMachine>/bus-<12hex>` through a hidden `.bus-<12hex>.tmp` sibling and a rename, so the peer's ingest never sees a partial file under the real name. It appends a `spooled` record to this install's ledger, prints the line below on stdout and exits 0.
+
+```
+<id> → <peer>/<to> spooled for local delivery
+```
+
+Delivery is asynchronous and, in this wave, unconfirmed: no accept receipt exists for a local peer, so a successful send only means the envelope reached the peer's spool. The drain's unread notices (`limit`, `expiry`, `xm-limit`, `xm-expiry`) are keyed to the cross-machine ledger and do not fire for a qualified local send. To see what happened, check `pa bus status <id>` (this install's ledger shows `spooled`) and, after the peer's next ingest pass, the peer's own ledger and queue.
+
+### The fence, unchanged
+
+The peer's `bus-ingest` job applies exactly the fence described under The fence — shape, origin, `profile`, tags, value checks, the 8192-character body cap, class, addressee, secret patterns and the 60-per-hour rate limit. Accepted mail lands in the addressee's local queue with `to` local, `from` still qualified, `hops` incremented and `origin` added. A refused envelope is quarantined and recorded on the peer, exactly as for ssh mail.
+
+### Delivery after accept
+
+Once the peer accepts, the envelope is ordinary local mail on that install: the peer's own delivery arms, cursors and hooks carry it. An offline addressee waits in the peer's queue and expires unread after the existing 24 h `bus-prune` bound.
+
+A peer whose maintenance service is not running never runs `bus-ingest`, so the envelope sits in its spool until the service runs — the same as an ssh peer with a stopped service. Nothing is confirmed and nothing expires in the spool; `pa bus status <id>` on the sender keeps showing `spooled`.
 
 ## Operations — how the wiring is installed
 

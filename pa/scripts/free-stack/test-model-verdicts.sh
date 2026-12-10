@@ -163,7 +163,7 @@ else
   printf 'Write the single line DONE to %s/REPORT-zz-mv-e2e.md, then end your reply with a final line reading exactly: VERDICT: PASS\n' "$E2ED/briefs" > "$E2ED/briefs/zz-mv-e2e.md"
   printf 'zz-mv-e2e\n' > "$E2ED/queue.txt"
   # Pin the chain via LANE_CHAINS (chains.sh is re-sourced before every brief and clobbers
-  # BUILDERS/VERIFIERS unconditionally; URB_BUILDERS is only the startup default). Keep the
+  # BUILDERS/VERIFIERS unconditionally). Keep the
   # single-line quoted assignment shape chains.sh documents.
   printf 'BUILDERS="kilo:kilo/liquid/lfm-2.5-2.6b:free"\nVERIFIERS="kilo:kilo/liquid/lfm-2.5-2.6b:free"\n' > "$E2ED/chains.sh"
   run_e2e_lane() { BRIEFS_DIR="$E2ED/briefs" LANE_LOG_DIR="$E2ED/$1" LANE_CHAINS="$E2ED/chains.sh" \

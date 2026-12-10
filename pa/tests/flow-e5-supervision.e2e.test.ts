@@ -91,8 +91,6 @@ test('publisher killed between push and ledger is recovered', T, async () => {
       w.commit(w.mac, { 'lib/x.txt': 'x\n' }, 'mac change');
       const h = await w.handover(w.mac, w.writeMessage(w.mac, MSG));
       assert.match(h.run.last, /^FLOW HANDOVER OK /, h.run.stdout + h.run.stderr);
-      const v = w.verdictRef('windows', h.tag);
-      assert.ok(await w.peerUntil(() => w.hasTag(v), 60_000), 'Windows verdict did not appear');
       const p = await w.publish(h.tag, 2, { PA_FLOW_CRASH_AFTER: crash });
       assert.equal(p.status, 137, `crash=${crash}: ${p.stdout}${p.stderr}`);
       const r = await w.pa(w.mac, ['flow', 'recover']);

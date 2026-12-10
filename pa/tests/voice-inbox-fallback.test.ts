@@ -255,7 +255,9 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   title_updated_at TEXT,                      -- sticky summary lines: ISO Z time the stored title last actually changed (setConversationMeta's gates); NULL = never rewritten
   recap_updated_at TEXT,                      -- sticky summary lines: ISO Z time the stored recap last actually changed (setConversationMeta's gates); NULL = never rewritten
   manual_select   TEXT,                       -- v24 — the operator's model pick for the conversation, raw JSON-TEXT as validated by the PUT endpoint (operator model select, 2026-11-13); NULL = Auto
-  pinned_at       TEXT                        -- v29 — the operator's pin time (pinned conversations, 2026-11-30); NULL = not pinned
+  pinned_at       TEXT,                       -- v29 — the operator's pin time (pinned conversations, 2026-11-30); NULL = not pinned
+  forked_from     TEXT,                       -- v30 — the conversation this one was forked from; NULL = not a fork
+  recap_refresh_at TEXT                       -- v30 — when the recap became due for a refresh; NULL = none
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (

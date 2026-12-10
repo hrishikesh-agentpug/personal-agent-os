@@ -17,7 +17,7 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { paHome } from '../paths.js';
 import { BUS_MACHINE_RE } from './bus-addresses.js';
-import { BUS_SENDER_PROFILES, type BusSenderProfile } from './bus-queue.js';
+import { isValidBusSenderProfile, type BusSenderProfile } from './bus-queue.js';
 import { readProfileBlockSync } from './profiles.js';
 
 /** Cross-machine bus state dir — deliberately NOT busDir() (queues live in
@@ -92,6 +92,12 @@ export interface BusMachineEntry {
   profile?: BusSenderProfile;
   self: boolean;
   route?: BusMachineRoute;
+  /** `"local"` marks a PROFILE PEER on this machine: its `paHome` directory is
+   *  the route, so the send writes straight into the peer's spool. Mutually
+   *  exclusive with `route`. */
+  transport?: 'local';
+  /** The peer install's PA_HOME, `~` expanded. Required iff transport is local. */
+  paHome?: string;
 }
 
 // eslint-disable-next-line no-control-regex
@@ -118,14 +124,28 @@ function parseRoute(raw: unknown): BusMachineRoute | null {
   return route;
 }
 
+/** A `paHome` value: the keyPath token rule — a non-empty string without
+ *  whitespace or control characters (expanded later). */
+function isPathToken(v: unknown): v is string {
+  return typeof v === 'string' && v.trim() !== '' && !BAD_TOKEN_RE.test(v);
+}
+
 function parseEntry(name: string, raw: unknown): BusMachineEntry | null {
   if (!BUS_MACHINE_RE.test(name)) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const e = raw as Record<string, unknown>;
-  if (typeof e.profile !== 'string' || !(BUS_SENDER_PROFILES as readonly string[]).includes(e.profile)) return null;
+  if (!isValidBusSenderProfile(e.profile)) return null;
   if (e.self !== undefined && typeof e.self !== 'boolean') return null;
-  const entry: BusMachineEntry = { name, profile: e.profile as BusSenderProfile, self: e.self === true };
-  if (e.route !== undefined) {
+  // `transport` is optional; when present it must be the exact string "local".
+  if (e.transport !== undefined && e.transport !== 'local') return null;
+  // A route and a local transport are exclusive: an entry with both is invalid.
+  if (e.transport === 'local' && e.route !== undefined) return null;
+  const entry: BusMachineEntry = { name, profile: e.profile, self: e.self === true };
+  if (e.transport === 'local') {
+    if (!isPathToken(e.paHome)) return null;
+    entry.transport = 'local';
+    entry.paHome = expandHome(e.paHome);
+  } else if (e.route !== undefined) {
     const route = parseRoute(e.route);
     if (!route) return null;
     entry.route = route;
@@ -188,9 +208,7 @@ export function senderProfile(): BusSenderProfile | undefined {
     if (!dataRepo) return undefined;
     const manifest: unknown = JSON.parse(readFileSync(join(expandHome(dataRepo), 'pa-profile.json'), 'utf8'));
     const v = (manifest as Record<string, unknown> | null)?.['profile'];
-    return typeof v === 'string' && (BUS_SENDER_PROFILES as readonly string[]).includes(v)
-      ? (v as BusSenderProfile)
-      : undefined;
+    return isValidBusSenderProfile(v) ? v : undefined;
   } catch {
     return undefined;
   }

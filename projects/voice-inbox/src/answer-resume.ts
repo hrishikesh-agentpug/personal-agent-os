@@ -19,12 +19,134 @@
  * consumer instead.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
-import { answerInputRequest, type InputRequestRow, type TaskRow } from './ledger.js';
-import { appendRouteEntry, buildAnswerPointerText } from './bridge-writer.js';
-import { splitTopicKey } from './config.js';
+import { answerInputRequest, TERMINAL_TASK_STATES, type InputRequestRow, type TaskRow } from './ledger.js';
+import { answerPointerRequestIds, appendRouteEntry, buildAnswerPointerText } from './bridge-writer.js';
+import { INPUT_LIMITS } from './contracts.js';
+import { openSqliteDb } from './sqlite-driver.js';
+import { splitTopicKey, voiceInboxDir } from './config.js';
+
+/** Answer turns (operator, 2026-12-09): each answer and each question is
+ *  clipped to this many chars before it reaches the routing ask. */
+export const ANSWER_ROUTING_TEXT_MAX = INPUT_LIMITS.PROMPT_MAX;
+/** At most this many pointers of one turn are read. */
+export const ANSWER_TURN_MAX_REQUESTS = 3;
+/** What the routing ask reads for a file answer — never its path or bytes. */
+export const UPLOADED_FILE_WORDS = 'the operator uploaded a file';
+
+export type AnswerTurn =
+  | { kind: 'auth'; requestIds: string[] }
+  | { kind: 'answer'; requestIds: string[]; leadText: string };
+
+export function answerTurnPaths(dir: string = voiceInboxDir()): { ledgerPath: string; answersDir: string } {
+  return { ledgerPath: join(dir, 'ledger.sqlite'), answersDir: join(dir, 'answers') };
+}
+
+const clipForRouting = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, ANSWER_ROUTING_TEXT_MAX);
+
+interface AnswerTurnRow {
+  request_id: string;
+  task_id: string;
+  tenant_id: string;
+  kind: string;
+  prompt: string;
+  status: string;
+  answer_pointer: string | null;
+}
+
+/** What the routing ask reads for one answered request, or undefined to skip the row. */
+function answerWords(row: AnswerTurnRow, answersDir: string): string | undefined {
+  if (row.kind === 'file') return UPLOADED_FILE_WORDS;
+  const pointer = row.answer_pointer;
+  if (typeof pointer !== 'string' || pointer === '') return undefined;
+  if (!resolve(pointer).startsWith(resolve(answersDir) + sep)) return undefined;
+  const raw = readFileSync(pointer, 'utf8');
+  let words: string;
+  if (row.kind === 'confirm') {
+    const v = raw.trim();
+    if (v === 'true') words = 'yes';
+    else if (v === 'false') words = 'no';
+    else return undefined;
+  } else if (row.kind === 'form') {
+    const parsed = JSON.parse(raw) as { steps?: unknown; files?: unknown };
+    const parts: string[] = [];
+    const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+    if (isObj(parsed.steps)) {
+      for (const [id, v] of Object.entries(parsed.steps)) parts.push(`${id}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+    }
+    if (isObj(parsed.files) && Object.keys(parsed.files).length > 0) parts.push(UPLOADED_FILE_WORDS);
+    words = parts.join('; ');
+  } else {
+    words = raw;
+  }
+  const clipped = clipForRouting(words);
+  return clipped === '' ? undefined : clipped;
+}
+
+/** Reads the answers this turn's own text points at (§1). Never throws. */
+export function readAnswerTurn(
+  turnText: string,
+  heldTaskIds: readonly string[],
+  paths: { ledgerPath: string; answersDir: string },
+): AnswerTurn | undefined {
+  let db: Database.Database | undefined;
+  try {
+    const ids = answerPointerRequestIds(turnText, ANSWER_TURN_MAX_REQUESTS);
+    if (ids.length === 0) return undefined;
+    const held = new Set(heldTaskIds);
+    db = openSqliteDb(paths.ledgerPath, { readonly: true, fileMustExist: true });
+    db.pragma('busy_timeout = 3000');
+    const valid: AnswerTurnRow[] = [];
+    for (const id of ids) {
+      const row = db.prepare(
+        'SELECT request_id, task_id, tenant_id, kind, prompt, status, answer_pointer FROM input_requests WHERE request_id = ?',
+      ).get(id) as AnswerTurnRow | undefined;
+      if (row === undefined || row.status !== 'answered' || !held.has(row.task_id)) continue;
+      const newest = db.prepare(
+        'SELECT request_id FROM input_requests WHERE task_id = ? AND tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+      ).get(row.task_id, row.tenant_id) as { request_id: string } | undefined;
+      if (newest?.request_id !== row.request_id) continue;
+      const task = db.prepare('SELECT state FROM tasks WHERE task_id = ? AND tenant_id = ?').get(row.task_id, row.tenant_id) as
+        | { state: string }
+        | undefined;
+      if (task === undefined || TERMINAL_TASK_STATES.has(task.state) || task.state === 'awaiting_input') continue;
+      valid.push(row);
+    }
+    if (valid.length === 0) return undefined;
+    if (valid.some((r) => r.kind === 'secret' || r.kind === 'oauth')) {
+      return { kind: 'auth', requestIds: valid.map((r) => r.request_id) };
+    }
+    const kept: Array<{ id: string; answer: string; question: string }> = [];
+    for (const row of valid) {
+      let answer: string | undefined;
+      try {
+        answer = answerWords(row, paths.answersDir);
+      } catch {
+        answer = undefined; // an unreadable or unparseable answer skips its row
+      }
+      if (answer === undefined) continue;
+      kept.push({ id: row.request_id, answer, question: clipForRouting(row.prompt) });
+    }
+    if (kept.length === 0) return undefined;
+    return {
+      kind: 'answer',
+      requestIds: kept.map((k) => k.id),
+      leadText:
+        kept.map((k) => `The operator answered: ${k.answer}\nThe question was: ${k.question}`).join('\n') +
+        '\nThe original request follows.',
+    };
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* already closed or never opened */
+    }
+  }
+}
 
 /** The value either arrived inline (a JSON/text answer) or already lives at
  * a pointer path (a file upload, or a non-secret oauth completion marker). */

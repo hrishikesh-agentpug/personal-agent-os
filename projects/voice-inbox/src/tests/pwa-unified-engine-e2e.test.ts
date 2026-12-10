@@ -34,6 +34,12 @@
  * config and lock chains are reset in every test's finally.
  */
 
+// Bind the process-wide SQLite driver BEFORE any pa module loads (side-effect import, first in the file, so it
+// evaluates first). This suite mixes the vi ledger (fx.db) with pa modules and python helpers on one WAL file;
+// two better-sqlite3 copies in one process split the WAL on POSIX (macOS/Linux) because a close by one copy drops
+// the other's locks. Without the runner's --import preload (a bare `node --test dist/tests/<file>`) the helpers
+// then stop seeing fx.db's writes. See src/sqlite-driver.ts and src/tests/test-env-setup.ts.
+import './test-env-setup.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';

@@ -1,18 +1,16 @@
 /** `pa flow publish`, `publish --pending` and `recover` (build-spec 2.3, 2.5.1): one approval becomes one
  *  public commit on the merge branch, pushed from the publisher clone. Every refusal is a reason key; no
  *  private string, matched text or git stderr is ever printed, written to a tag or put in the ledger. */
-import { spawn } from 'child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { contentId } from './content-id.js';
 import { acquireLock, releaseLock } from './lock.js';
 import { closeIntent, openIntents, readLedger, writeIntent, type LedgerRow } from './ledger.js';
 import { page } from './page.js';
 import {
-  approvalName, createTag, isoOf, outcomeName, parseApproval, parseApprovalName, parseOutcome, parseVerdict, readTagBody, sha256Hex,
-  tagCommit, verdictName, writeOutcome, type Approval, type OutcomeResult,
+  approvalName, createTag, isoOf, outcomeName, parseApproval, parseApprovalName, parseOutcome, readTagBody, sha256Hex,
+  tagCommit, writeOutcome, type Approval, type OutcomeResult,
 } from './records.js';
-import { flowNow, gitOut, isSha40, lsRemoteTip, runGit, scriptsDir, sha12, sleepMs, type FlowContext } from './run-git.js';
+import { flowNow, gitOut, isSha40, lsRemoteTip, runGit, sha12, type FlowContext } from './run-git.js';
 
 export interface PublishResult { line: string; code: number; kind: 'published' | 'queued' | 'refused' | 'failed' | 'superseded' }
 
@@ -124,47 +122,8 @@ export function settleFailedPush(ctx: FlowContext, gd: string, intent: LedgerRow
   return { state: landed ? 'done' : 'void', tip };
 }
 
-// -------------------------------------------------------------------------------- verdicts ----
-type VerdictEval = { state: 'ok'; tags: string[] } | { state: 'privacy' } | { state: 'tree-mismatch' } | { state: 'missing'; missing: string[]; tags: string[] } | { state: 'no-machines' };
-
-export function evaluateVerdicts(ctx: FlowContext, gd: string, a: { name: string; machine: string; stamp: string; candidate: string; messageSha256: string }, cid: string): VerdictEval {
-  let dirty = false; let mismatch = false;
-  const missing: string[] = [];
-  const tags: string[] = [];
-  const machines = ctx.flow.machines ?? [];
-  if (machines.length === 0) return { state: 'no-machines' }; // no required verdict set: never publish
-  for (const m of machines) {
-    const tag = verdictName(m, a.machine, a.stamp);
-    const body = readTagBody({ gitDir: gd }, tag);
-    if (body === null) { missing.push(m); continue; }
-    tags.push(tag);
-    let v;
-    try { v = parseVerdict(body); } catch { mismatch = true; continue; }
-    if (v.scanner !== m || v.approval !== a.name || v.candidate !== a.candidate || v.contentId !== cid || v.messageSha256 !== a.messageSha256) { mismatch = true; continue; }
-    if (v.result === 'DIRTY') dirty = true;
-    else if (v.result !== 'CLEAN') mismatch = true;
-  }
-  if (dirty) return { state: 'privacy' };
-  if (mismatch) return { state: 'tree-mismatch' };
-  if (missing.length > 0) return { state: 'missing', missing, tags };
-  return { state: 'ok', tags };
-}
-
-/** Run scan_verdict.py for the local machine on the publisher clone, recording the tag in the private repo.
- *  Output is discarded (it holds locations only, but the flow prints none). Resolves with the exit code. */
-function runOwnScan(ctx: FlowContext, gd: string, approval: string): Promise<number> {
-  const script = join(scriptsDir(), 'scan_verdict.py');
-  const args = [script, '--repo', gd, '--approval', approval, '--scanner', ctx.refs.machine, '--record-tag', ctx.refs.private_remote,
-    '--engine', ctx.flow.scan.engine, '--jobs', String(ctx.flow.scan.jobs)];
-  if (ctx.flow.scan.engine_cmd) args.push('--engine-cmd', ctx.flow.scan.engine_cmd);
-  return new Promise((resolve) => {
-    const c = spawn(ctx.flow.python_bin, args, { stdio: 'ignore', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome } });
-    c.on('error', () => resolve(3));
-    c.on('close', (code) => resolve(code ?? 137));
-  });
-}
-
 // ---------------------------------------------------------------------------------- publish ----
+/** `waitMin` is accepted for older callers; publication no longer waits for any privacy read. */
 export interface PublishOpts { waitMin?: number; lockHolder?: string }
 
 interface Parsed { name: string; machine: string; stamp: string; a: Approval; target: string }
@@ -192,13 +151,9 @@ function shapeCheck(ctx: FlowContext, gd: string, p: Parsed, tip: string): strin
     const parents = gitOut(['rev-list', '--parents', '-n', '1', cand], { gitDir: gd }).split(' ').slice(1);
     if (parents.length !== 1 || parents[0] !== tip) return 'foreign-commits';
   }
-  const mine = new Set(revList(gd, [cand, '--not', tip]));
-  for (const m of ctx.flow.machines ?? []) {
-    if (m === p.machine) continue;
-    const ref = `refs/remotes/${refs.private_remote}/${m}`;
-    if (runGit(['rev-parse', '-q', '--verify', ref], { gitDir: gd }).code !== 0) continue;
-    for (const c of revList(gd, [ref, '--not', tip])) if (mine.has(c)) return 'foreign-commits';
-  }
+  // A machine candidate may hold the other machines' commits: the machines exchange their work through the
+  // private repo (`pa update --from peers`), and every machine's verdict covers the whole candidate. Sync-in
+  // records the publication on each machine that already holds the candidate (any machine's outcome counts).
   return null;
 }
 
@@ -226,8 +181,6 @@ export async function publishOne(ctx: FlowContext, approval: string, o: PublishO
   const fail = (why: string): PublishResult => ({ line: `FLOW PUBLISH FAILED approval=${approval} reason=${why}`, code: 1, kind: 'failed' });
   if (!gd) return fail('no-publisher-clone');
   const holder = o.lockHolder ?? `publish:${approval}`;
-  const startMs = Date.now();
-  const deadline = startMs + Math.max(0, o.waitMin ?? 0) * 60_000;
   const now = flowNow();
 
   // 1. recover first, then fetch
@@ -241,29 +194,13 @@ export async function publishOne(ctx: FlowContext, approval: string, o: PublishO
     return refuse(ctx, gd, approval, 'bad-approval', { target: tc && tip ? tc : null, tip, now });
   }
 
-  const cid = contentId({ gitDir: gd }, p.a.candidate);
-  let tip = '';
-  for (;;) {
-    // 2. shape check against the current public tip
-    if (!fetchPublic(ctx, gd)) return fail('cannot-fetch-public');
-    tip = gitOut(['rev-parse', `refs/remotes/${refs.public_remote}/${refs.merge_branch}`], { gitDir: gd });
-    const bad = shapeCheck(ctx, gd, p, tip);
-    if (bad) return refuse(ctx, gd, approval, bad, { target: p.target, tip, now });
-    // 3. verdicts (the local machine's own is produced when absent)
-    const local = refs.machine;
-    if ((flow.machines ?? []).includes(local) && readTagBody({ gitDir: gd }, verdictName(local, p.machine, p.stamp)) === null) {
-      await runOwnScan(ctx, gd, approval);
-      fetchPrivate(ctx, gd);
-    }
-    const ev = evaluateVerdicts(ctx, gd, { name: approval, machine: p.machine, stamp: p.stamp, candidate: p.a.candidate, messageSha256: p.a.messageSha256 }, cid);
-    if (ev.state === 'privacy') return refuse(ctx, gd, approval, 'privacy', { target: p.target, tip, now });
-    if (ev.state === 'tree-mismatch') return refuse(ctx, gd, approval, 'tree-mismatch', { target: p.target, tip, now });
-    if (ev.state === 'no-machines') return fail('machines-unknown');
-    if (ev.state === 'ok') break;
-    if (Date.now() >= deadline) return { line: `FLOW PUBLISH QUEUED approval=${approval} missing=${ev.missing.join(',')}`, code: 10, kind: 'queued' };
-    await sleepMs(Math.min(60_000, Math.max(100, deadline - Date.now())));
-    fetchPrivate(ctx, gd);
-  }
+  // 2. shape check against the current public tip. No privacy read here: the merge branch is the operator's
+  // internal integration branch, and the one privacy read runs on the publisher before merge moves to the
+  // release branch (`pa flow privacy-check`, the nightly release's privacy step).
+  if (!fetchPublic(ctx, gd)) return fail('cannot-fetch-public');
+  let tip = gitOut(['rev-parse', `refs/remotes/${refs.public_remote}/${refs.merge_branch}`], { gitDir: gd });
+  const bad0 = shapeCheck(ctx, gd, p, tip);
+  if (bad0) return refuse(ctx, gd, approval, bad0, { target: p.target, tip, now });
 
   // 4. lock
   const lock = await acquireLock(ctx.paHome, holder, process.pid, LOCK_WAIT_SEC);
@@ -274,8 +211,6 @@ export async function publishOne(ctx: FlowContext, approval: string, o: PublishO
     tip = gitOut(['rev-parse', `refs/remotes/${refs.public_remote}/${refs.merge_branch}`], { gitDir: gd });
     const bad = shapeCheck(ctx, gd, p, tip);
     if (bad) return refuse(ctx, gd, approval, bad, { target: p.target, tip, now });
-    const ev = evaluateVerdicts(ctx, gd, { name: approval, machine: p.machine, stamp: p.stamp, candidate: p.a.candidate, messageSha256: p.a.messageSha256 }, cid);
-    if (ev.state !== 'ok') return fail('verdicts-changed');
 
     // 5. ledger intent, then one commit, then one plain push
     const ident = flow.public_identity;
@@ -297,7 +232,7 @@ export async function publishOne(ctx: FlowContext, approval: string, o: PublishO
     }
     if (!isSha40(sha)) return fail('commit-failed');
     const ref = `refs/heads/${refs.merge_branch}`;
-    const intent = writeIntent(ctx.paHome, flowNow(), { kind: isFix ? 'fix' : 'publish', ref, old: tip, new: sha, approval, verdicts: ev.tags });
+    const intent = writeIntent(ctx.paHome, flowNow(), { kind: isFix ? 'fix' : 'publish', ref, old: tip, new: sha, approval, verdicts: [] });
     crashAfter('ledger');
     const push = runGit(['push', '--quiet', refs.public_remote, `${sha}:${ref}`], { gitDir: gd, env: { PA_HOME: ctx.paHome } });
     if (push.code !== 0) {

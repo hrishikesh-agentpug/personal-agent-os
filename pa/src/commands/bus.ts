@@ -20,13 +20,23 @@ import {
   type BusEnvelope,
   type BusMessageClass,
 } from '../lib/bus-queue.js';
-import { parseBusAddress, busAddressKind } from '../lib/bus-addresses.js';
-import { selfMachine, senderProfile, busLedgerPath } from '../lib/bus-machines.js';
-import { busLedgerLine, foldLedger, type BusLedgerLine } from '../lib/bus-acks.js';
+import { parseBusAddress, busAddressKind, BUS_XM_KINDS } from '../lib/bus-addresses.js';
+import {
+  selfMachine,
+  senderProfile,
+  busLedgerPath,
+  readMachineList,
+  type BusMachineEntry,
+} from '../lib/bus-machines.js';
+import { busLedgerLine, foldLedger, appendLedger, type BusLedgerLine } from '../lib/bus-acks.js';
 import { sendCrossMachine, readLinkHealth, installBusReceiver } from '../lib/bus-ingest.js';
+import { deliverToLocalSpool } from '../lib/bus-deliver.js';
+import { BUS_XM_MAX_BODY_CHARS, BUS_XM_MAX_BYTES } from '../lib/bus-fence.js';
+import { redactSecrets } from '../lib/redact.js';
 import { installBusHooks, busHooksStatus } from '../lib/provision.js';
 import { repoRootFromModule } from '../lib/git-root.js';
 import { isProcessAlive } from '../worker-pids.js';
+import { createHash, randomBytes } from 'node:crypto';
 import { watch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -97,6 +107,106 @@ async function nobodyReading(to: string): Promise<boolean> {
   return !row;
 }
 
+function peerContentHash(to: string, body: unknown, replyTo: string | null): string {
+  return createHash('sha256').update(`${to}|${JSON.stringify(body)}|${replyTo}`).digest('hex').slice(0, 16);
+}
+
+function failPeerSend(code: string, detail: string, to: string): number {
+  console.error(`pa bus send: ${code}: ${detail}`.trimEnd());
+  console.error(`  target: ${to}`);
+  return 1;
+}
+
+/**
+ * D2 (2026-12-06): send to a PROFILE PEER on this machine over local transport.
+ * A machine-list entry with `transport: "local"` + `paHome` is a plain
+ * directory route, so no ssh is involved. The sender checks are the ssh
+ * path's, in the same order, with two differences: `no-route` is unreachable
+ * (the parser guarantees `paHome`), and the body cap is the receiver fence's
+ * 8192 characters. The wire envelope is the ssh path's envelope; it is written
+ * as ONE file into `<peerPaHome>/bus/spool/<selfName>/` through a hidden temp
+ * sibling and a rename, so the peer's ingest never sees a partial message
+ * under its real id (deliverToLocalSpool — the receipt flush shares it). The
+ * send itself stays receipt-free: the local ledger records `spooled`, and the
+ * peer's ingest receipts flow back asynchronously through this install's own
+ * outbox flush (`pa bus status <id>` shows the fold).
+ */
+async function sendPeerLocal(input: {
+  to: string;
+  from: string;
+  body: string;
+  replyTo: string | null;
+  class: BusMessageClass;
+  peer: BusMachineEntry;
+  self: BusMachineEntry | undefined;
+}): Promise<number> {
+  const parsed = parseBusAddress(input.to);
+  if (!parsed.ok || parsed.machine === undefined) {
+    return failPeerSend('bad-address', parsed.ok ? 'the address has no machine prefix' : parsed.error, input.to);
+  }
+  const peerName = parsed.machine;
+  const local = parsed.session;
+  if (!validateAddress(local).ok || !BUS_XM_KINDS.includes(busAddressKind(local))) {
+    return failPeerSend('bad-address', `"${local}" is not an address a message can cross machines to`, input.to);
+  }
+  if (typeof input.from !== 'string' || input.from.includes('/') || !validateAddress(input.from).ok) {
+    return failPeerSend('bad-address', 'the sender address is not a valid local address', input.to);
+  }
+  if (typeof input.body !== 'string' || input.body.length === 0) {
+    return failPeerSend('bad-address', 'the message body must be a non-empty string', input.to);
+  }
+  if (!input.self) return failPeerSend('no-self', 'the machine list does not name exactly one self machine', input.to);
+  if (input.peer.self) return failPeerSend('bad-address', `"${peerName}" is this machine`, input.to);
+  // `no-route` is unreachable for a local entry (the parser drops one without
+  // paHome); the guard is defensive only.
+  if (typeof input.peer.paHome !== 'string' || input.peer.paHome === '') {
+    return failPeerSend('no-route', `the machine list has no local home for "${peerName}"`, input.to);
+  }
+  if (process.env.PA_WORKER_TENANT_ROLE === 'member') {
+    return failPeerSend('member-context', 'a member context cannot send across machines', input.to);
+  }
+  const profile = senderProfile();
+  if (!profile) return failPeerSend('missing-profile', 'this install has no profile in pa-profile.json', input.to);
+  const cls = input.class;
+  if (!(BUS_MESSAGE_CLASSES as readonly string[]).includes(cls) || cls !== 'coordination') {
+    return failPeerSend('class-denied', 'only the coordination class crosses machines', input.to);
+  }
+  const id = `bus-${randomBytes(6).toString('hex')}`;
+  const wireTo = `${peerName}/${local}`;
+  const ts = new Date().toISOString();
+  const wire = {
+    id,
+    from: `${input.self.name}/${input.from}`,
+    to: wireTo,
+    ts,
+    hops: 0,
+    reply_to: input.replyTo,
+    body: input.body,
+    hash: peerContentHash(wireTo, input.body, input.replyTo),
+    sender_profile: profile,
+    class: cls,
+    kind: 'message' as const,
+  };
+  const json = JSON.stringify(wire);
+  if (input.body.length > BUS_XM_MAX_BODY_CHARS || Buffer.byteLength(json, 'utf8') > BUS_XM_MAX_BYTES) {
+    return failPeerSend(
+      'oversize',
+      `a cross-machine message is at most ${BUS_XM_MAX_BODY_CHARS} characters and ${BUS_XM_MAX_BYTES} bytes on the wire`,
+      input.to,
+    );
+  }
+  if (redactSecrets(input.body) !== input.body) {
+    return failPeerSend('secret-pattern', 'the body matches a secret pattern', input.to);
+  }
+  const dropped = await deliverToLocalSpool(input.peer.paHome, input.self.name, id, json);
+  if (!dropped.ok) {
+    return failPeerSend('transport-failed', dropped.reason, input.to);
+  }
+  await appendLedger({ id, dir: 'out', peer: peerName, state: 'spooled', reason: null, ts, to: local, from: wire.from });
+  console.log(`${id} → ${wireTo} spooled for local delivery`);
+  return 0;
+}
+
 /**
  * `pa bus send <to> --from <addr> --body <text> [--reply-to <id>] [--class <c>]`
  *
@@ -148,10 +258,25 @@ async function busSend(args: string[]): Promise<number> {
   }
   let localTo = to;
   if (parsed.machine !== undefined) {
+    const machine = parsed.machine;
     const self = await selfMachine();
-    if (self && self.name === parsed.machine) {
+    if (self && self.name === machine) {
       localTo = parsed.session;
     } else {
+      // A profile peer on this machine: local transport, no ssh. `self` may be
+      // undefined (no self machine) — the helper refuses no-self in order.
+      const peer = (await readMachineList()).find((e) => e.name === machine);
+      if (peer?.transport === 'local') {
+        return await sendPeerLocal({
+          to,
+          from,
+          body,
+          replyTo: replyTo ?? null,
+          class: messageClass,
+          peer,
+          self,
+        });
+      }
       const result = await sendCrossMachine({ to, from, body, replyTo: replyTo ?? null, class: messageClass });
       if (result.ok) {
         console.log(`${result.id} → ${to} accepted at ${result.acceptedAt ?? new Date().toISOString()}`);

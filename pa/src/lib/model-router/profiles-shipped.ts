@@ -47,6 +47,14 @@ export interface ShippedModelProfile {
  * SWE-2 variants are $0 per token; paid variants carry exact
  * input/cached-input/output rates.
  */
+// RECORD LOOKUP, NOT A ROSTER (2026-12-04). Since the model-catalogue
+// single-source ruling, ~/.pa/model-catalog.json alone says which models are
+// live. Cards keyed by retired ids (glm-4.7, glm-5-turbo, the
+// gemini-3.7/3.8-flash-* rows, claude-sonnet-4-6, ...) stay as historical
+// metadata and as the fresh-install floor; mergeProfiles gates each one by
+// catalogStatus, so a retired card never puts a retired model on a roster.
+// Do not add a model card here for a new model: the runtime overlay
+// (~/.pa/model-capabilities.json) or the catalogue carries it.
 export const SHIPPED_PROFILES: { models: Record<string, ShippedModelProfile>; workerDefaults: Record<string, string> } = {
   models: {
     // 2026-09-18 group — transcribed from the pre-wave table
@@ -180,15 +188,14 @@ export const SHIPPED_PROFILES: { models: Record<string, ShippedModelProfile>; wo
    *   - gpt-5.4: a codex-only card, retired now that codex's catalog live set
    *     is [gpt-5.6-terra]. (Codex workerDefault removed 2026-11-09 per operator
    *     rule: routing brain picks model+effort, no fixed CLI defaults).
-   *   - workerDefaults.devin = 'deepseek-v4-1-flash-max': devin's catalog live
-   *     set is [swe-2, swe-2-max]; the old default falls through to
-   *     resolveDefaultModel(catalog, 'devin') → 'swe-2' when a catalog exists,
-   *     and only here to workerDefaults when the catalog is absent.
+   *   - workerDefaults.devin = 'swe-2' (devin's catalogue lineup is swe-* ids;
+   *     the old floor named a model outside the lineup, fixed 2026-12-04; used
+   *     only when the catalogue file is absent).
    */
   workerDefaults: {
     zclaude: 'glm-5.3',
     claude: 'sonnet',
-    devin: 'deepseek-v4-1-flash-max',
+    devin: 'swe-2',
     kgzclaude: 'glm-5.3-flash',
     kgqclaude: 'qwen3.8-27b',
   },

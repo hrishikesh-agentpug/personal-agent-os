@@ -397,6 +397,140 @@ describe('modelFromArgs', () => {
   });
 });
 
+// 2026-12-05 cap-raise-rule wave (plans/2026-12-05-autonomous-cap-raise-rule.md):
+// the raise precondition `lastRateLimitedAtMs !== null` froze never-penalized
+// tags at the default cap forever (incident: 107 consecutive successes, cap 3,
+// null penalty). The fix measures the quiet window from the last penalty OR the
+// last raise (a never-penalized/never-raised tag is eligible immediately).
+describe('raise eligibility without a prior penalty (2026-12-05 rule)', () => {
+  function seedRow(home: string, tag: string, row: ModelCapRow): void {
+    const state: ModelConcurrencyState = {
+      version: 1,
+      savedAtMs: 1_000_000_000_000,
+      groups: { [tag]: row },
+    };
+    writeFileSync(join(home, 'model-concurrency.json'), JSON.stringify(state));
+  }
+
+  // Test A (RED before the fix): a learned row with BOTH timestamps null is
+  // raise-eligible — +1 cap after getRaiseMinRuns successes.
+  it('A) never-penalized learned row gains +1 cap after min-run successes', async () => {
+    const home = makeTempHome();
+    let now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      seedRow(home, 'never-penalized', {
+        cap: 3, source: 'learned',
+        lastRateLimitedAtMs: null, lastRaiseAtMs: null,
+        successSinceDrop: 0, events: 0,
+      });
+      await noteModelRunSuccess('never-penalized', home); // 1 run < min 2
+      let state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'never-penalized'), 3, 'one success below min runs must not raise');
+      await noteModelRunSuccess('never-penalized', home); // 2 runs = min
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'never-penalized'), 4, 'min-run successes must raise a never-penalized tag');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+
+  // Test B: after the first raise, the next raise waits for the quiet window
+  // (measured from lastRaiseAtMs), then fires.
+  it('B) second raise waits for the quiet window after the first raise', async () => {
+    const home = makeTempHome();
+    let now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      seedRow(home, 'second-raise', {
+        cap: 3, source: 'learned',
+        lastRateLimitedAtMs: null, lastRaiseAtMs: null,
+        successSinceDrop: 0, events: 0,
+      });
+      await noteModelRunSuccess('second-raise', home);
+      await noteModelRunSuccess('second-raise', home);
+      let state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'second-raise'), 4);
+
+      // Well under RAISE_QUIET_MS (1.8M ms) since the raise: min runs met, no raise.
+      now += 500_000;
+      await noteModelRunSuccess('second-raise', home);
+      await noteModelRunSuccess('second-raise', home);
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'second-raise'), 4, 'raise must stay damped inside the quiet window');
+
+      // Past the quiet window from lastRaiseAtMs: raises again.
+      now += 1_400_000;
+      await noteModelRunSuccess('second-raise', home);
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'second-raise'), 5, 'second raise fires once quiet elapses');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+
+  // Test C: a rate-limited row keeps the existing behavior — no raise inside
+  // the quiet window measured from lastRateLimitedAtMs; penalize halves.
+  it('C) rate-limited row: no raise inside quiet window; penalize halves', async () => {
+    const home = makeTempHome();
+    let now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      seedRow(home, 'penalized', {
+        cap: 2, source: 'learned',
+        lastRateLimitedAtMs: now, lastRaiseAtMs: null,
+        successSinceDrop: 0, events: 1,
+      });
+      now += 100_000;
+      await noteModelRunSuccess('penalized', home);
+      await noteModelRunSuccess('penalized', home);
+      let state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'penalized'), 2, 'no raise inside the quiet window');
+
+      await noteModelRateLimit('penalized', 120, home);
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'penalized'), 1, 'penalize halves (floor 1)');
+
+      // Quiet window restarts from the NEW penalty: min runs met but no raise yet.
+      now += 100_000;
+      await noteModelRunSuccess('penalized', home);
+      await noteModelRunSuccess('penalized', home);
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'penalized'), 1, 'quiet window restarts on a new penalty');
+
+      now += 1_900_000;
+      await noteModelRunSuccess('penalized', home);
+      state = await readModelConcurrency(home);
+      assert.equal(effectiveCap(state, 'penalized'), 2, 'raise fires after quiet from the penalty');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+
+  // Test D: an operator row (both timestamps null) never raises on successes.
+  it('D) operator row never raises even with no prior penalty', async () => {
+    const home = makeTempHome();
+    let now = 1_000_000_000_000;
+    _setDepsForTest({ clock: () => now });
+    try {
+      await setOperatorCap('op-never-raise', 3, home);
+      for (let i = 0; i < 10; i++) {
+        now += 1_900_000;
+        await noteModelRunSuccess('op-never-raise', home);
+      }
+      const state = await readModelConcurrency(home);
+      assert.equal(state.groups['op-never-raise'].source, 'operator');
+      assert.equal(effectiveCap(state, 'op-never-raise'), 3, 'operator rows never learn');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      _resetForTest();
+    }
+  });
+});
+
 describe('new model-id tags inherit the CLI operator row', () => {
   // Seeds the state file directly: setOperatorCap clamps to PA_MODEL_CAP_MAX
   // (default 6), and the operator pin under test here is 10.

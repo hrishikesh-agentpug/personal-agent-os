@@ -60,11 +60,27 @@ export function isValidFromAddress(raw: string): boolean {
   return BUS_MACHINE_RE.test(machine) && BUS_ADDRESS_RE.test(local) && validateAddress(local).ok;
 }
 
+/** The two BUILT-IN profile names. Kept as the named baseline; the legal
+ *  vocabulary is the regex below, so a per-install profile name (e.g.
+ *  "member2") is a legal sender too. */
+export const BUS_SENDER_PROFILES = ['personal', 'work'] as const;
+
+/** Legal bus profile/sender names: the same anchored shape as
+ *  `PROFILE_NAME_RE` in `profiles.ts` — lowercase letter first, then up to 30
+ *  lowercase alphanumerics or "-". */
+export const BUS_SENDER_PROFILE_RE = /^[a-z][a-z0-9-]{0,30}$/;
+
+/** True when `v` is a legal bus sender/profile name (the widened vocabulary). */
+export function isValidBusSenderProfile(v: unknown): v is BusSenderProfile {
+  return typeof v === 'string' && BUS_SENDER_PROFILE_RE.test(v);
+}
+
 /** Who the sender claims to be (U-B3 PP1 pin). Part of the envelope's
  *  provenance: the receiver fence (bus-fence.ts) refuses an envelope that
- *  lacks a valid value — never defaults one in. */
-export const BUS_SENDER_PROFILES = ['personal', 'work'] as const;
-export type BusSenderProfile = (typeof BUS_SENDER_PROFILES)[number];
+ *  lacks a valid value — never defaults one in. WIDENED 2026-12-06 from the
+ *  two built-ins to every name matching BUS_SENDER_PROFILE_RE, so profile
+ *  peers (local transport) can exchange mail under their own profile names. */
+export type BusSenderProfile = string;
 
 /** The message's content class (U-B3 PP1 pin). The receiver fence allows ONLY
  *  'coordination' (addressed to the receiving conversation); every other
@@ -425,9 +441,9 @@ export async function appendBusMessage(input: {
   // U-B3 envelope tags: absent is tolerated (the receiver fence default-denies
   // tag-less envelopes), but a PRESENT tag must be a legal value — silently
   // storing "newsletter" as provenance would corrupt the receiver's decision.
-  if (input.sender_profile !== undefined && !BUS_SENDER_PROFILES.includes(input.sender_profile)) {
+  if (input.sender_profile !== undefined && !isValidBusSenderProfile(input.sender_profile)) {
     throw new Error(
-      `envelope.sender_profile must be one of ${BUS_SENDER_PROFILES.join('|')}, got "${String(input.sender_profile)}"`,
+      `envelope.sender_profile must be a lowercase profile name (${BUS_SENDER_PROFILE_RE}), got "${String(input.sender_profile)}"`,
     );
   }
   if (input.class !== undefined && !BUS_MESSAGE_CLASSES.includes(input.class)) {

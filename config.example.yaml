@@ -128,15 +128,7 @@ workers:
     tunables:
       model:
         args: ["--model", "{value}"]
-        values:
-          - "gemini-3.8-flash-high"
-          - "gemini-3.8-flash-medium"
-          - "gemini-3.8-flash-low"
-          - "gemini-3.7-flash-high"
-          - "gemini-3.7-flash-medium"
-          - "gemini-3.7-flash-low"
-          - "claude-sonnet-4-6"
-        description: "Model selection for Antigravity CLI."
+        description: "Any Antigravity model; the live lineup comes from the daily model catalogue (~/.pa/model-catalog.json), never a hand-written list here."
 
   # === zclaude (Priority 4 — Extended Claude CLI Wrapper) ===
   # zclaude — example Claude-compatible wrapper CLI; setup-required.

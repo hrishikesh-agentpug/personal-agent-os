@@ -51,7 +51,9 @@ $sources = @(
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\HealthProbe.java'),  # android namespace com/personalagentos/voiceinbox
   # auto-return to the direct path (2026-12-01): the pure policy + the page-side snippets
   (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\ReturnPolicy.java'),  # android namespace com/personalagentos/voiceinbox
-  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\SwitchSafetyShim.java')  # android namespace com/personalagentos/voiceinbox
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\SwitchSafetyShim.java'),  # android namespace com/personalagentos/voiceinbox
+  # back guard: back never crosses into another profile's pages (2026-12-09)
+  (Join-Path $root 'app\src\main\java\com\personalagentos\voiceinbox\ProfileHistoryPolicy.java')
 )
 $sources += @(Get-ChildItem -Recurse -Filter *.java (Join-Path $root 'test\java') | ForEach-Object FullName)
 
@@ -95,7 +97,10 @@ $testClasses = @(
   # 2026-12-01: auto-return to the direct path (policy, page-side snippets, wiring)
   'ReturnPolicyTest',
   'SwitchSafetyShimTest',
-  'ReturnWiringTest'
+  'ReturnWiringTest',
+  # 2026-12-09: back guard - back stays inside the current profile's pages
+  'ProfileHistoryPolicyTest',
+  'ProfileHistoryWiringTest'
 )
 # GatewayContractPinTest reads <vi package>/relay/gateway-protocol.js (the WP-04
 # codec) through this property; the other suites ignore it.

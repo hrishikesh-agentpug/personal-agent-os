@@ -6,7 +6,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { glanceWriterArgs, glanceWriterEnv, neutraliseMentions } from '../src/lib/model-router/glance-writer.js';
-import { quickText, toolLessModelCall, type FamilyRunner, type QuickPromptParts } from '../src/lib/model-router/quick-ask.js';
+import { quickText, resolveCheapestToolLessModel, toolLessModelCall, type FamilyRunner, type QuickPromptParts } from '../src/lib/model-router/quick-ask.js';
+import type { ModelResolutionDeps } from '../src/lib/model-router/model-resolution.js';
+import type { ModelPrefs } from '../src/model-prefs.js';
+import type { PaConfig } from '../src/types.js';
 import {
   ASK_STABLE_HEAD,
   ASK_STABLE_TAIL,
@@ -21,7 +24,15 @@ import {
   DEEP_INTRO,
   type ConversationContext,
 } from '../src/lib/model-router/followup-answer.js';
-import { NOTES_RULES, parseNotesOps, refreshConversationNotes } from '../src/lib/model-router/notes-refresher.js';
+import {
+  buildSummaryRefreshTurn,
+  NOTES_RULES,
+  parseNotesOps,
+  parseSummaryReply,
+  refreshConversationNotes,
+  refreshConversationSummary,
+  SUMMARY_RECAP_MAX,
+} from '../src/lib/model-router/notes-refresher.js';
 
 const choice = { cli: 'claude', command: 'claude', model: 'm' };
 const okOut = (result = 'ok') => JSON.stringify({ is_error: false, result });
@@ -203,6 +214,63 @@ describe('thread notes: notes refresher', () => {
   });
 });
 
+// Summary-line refresh (voice-inbox schema v30, 2026-12-07): a rename or a
+// fork under a new title rewrites the conversation's stored recap with the
+// same cheapest-tool-less ladder as the notes refresh.
+describe('summary-line refresh (schema v30)', () => {
+  it('SR1 buildSummaryRefreshTurn renders the title, the current line, (none) placeholders and the fork heading', () => {
+    const turn = buildSummaryRefreshTurn({ title: 'New title', currentRecap: 'Old line.', notes: ['n1', 'n2'], turns: 'T1\nT2' });
+    assert.ok(turn.includes('=== NEW TITLE ===\nNew title'));
+    assert.ok(turn.includes('=== CURRENT SUMMARY LINE ===\nOld line.'));
+    assert.ok(turn.includes('=== NOTES ===\n- n1\n- n2'));
+    assert.ok(turn.includes('=== FINISHED TURNS ===\nT1\nT2'));
+    const empty = buildSummaryRefreshTurn({ title: 'T', currentRecap: '   ', notes: [], turns: '' });
+    assert.ok(empty.includes('=== CURRENT SUMMARY LINE ===\n(none)'));
+    assert.ok(empty.includes('=== NOTES ===\n(none)'));
+    assert.ok(empty.includes('=== FINISHED TURNS ===\n(none)'));
+    const fork = buildSummaryRefreshTurn({ title: 'T', currentRecap: '', notes: [], turns: 'P1', forkedFrom: 'vi-222222222222' });
+    assert.ok(fork.includes('=== FINISHED TURNS OF THE CONVERSATION THIS ONE WAS FORKED FROM ===\nP1'));
+    assert.ok(!fork.includes('=== FINISHED TURNS ===\n'));
+  });
+
+  it('SR2 parseSummaryReply: recap, fenced recap, keep, and the unusable shapes', () => {
+    assert.equal(parseSummaryReply('{"recap":"A. B"}'), 'A. B');
+    assert.equal(parseSummaryReply('```json\n{"recap":"Fenced line."}\n```'), 'Fenced line.');
+    assert.equal(parseSummaryReply('{"keep":true}'), null);
+    assert.equal(parseSummaryReply('"just a string"'), undefined);
+    assert.equal(parseSummaryReply('{"note":"no recap key"}'), undefined);
+    assert.equal(parseSummaryReply(JSON.stringify({ recap: 'x'.repeat(401) })), undefined);
+    assert.equal(parseSummaryReply(JSON.stringify({ recap: 'x'.repeat(400) }))!.length, SUMMARY_RECAP_MAX);
+    assert.equal(parseSummaryReply('{"recap":"  spaced   out  "}'), 'spaced out');
+  });
+
+  it('SR3 refreshConversationSummary parses a model recap and never touches groq without allowGroq', async () => {
+    let groqCalls = 0;
+    const groqFn = async () => { groqCalls++; return '{"recap":"groq line"}'; };
+    const r = await refreshConversationSummary(
+      { title: 'T', currentRecap: 'Old.', notes: [], turns: 'T1' },
+      {},
+      { modelFn: async () => ({ ok: true as const, text: '{"recap":"New line."}', model: 'm' }), groqFn, nowFn: fixedNow },
+    );
+    assert.deepEqual(r, { ok: true, recap: 'New line.', by: 'model' });
+    assert.equal(groqCalls, 0);
+    const bad = await refreshConversationSummary(
+      { title: 'T', currentRecap: 'Old.', notes: [], turns: 'T1' },
+      {},
+      { modelFn: async () => ({ ok: false }), groqFn, nowFn: fixedNow },
+    );
+    assert.deepEqual(bad, { ok: false, reason: 'no-model' });
+    assert.equal(groqCalls, 0);
+    const viaGroq = await refreshConversationSummary(
+      { title: 'T', currentRecap: 'Old.', notes: [], turns: 'T1' },
+      { allowGroq: true },
+      { modelFn: async () => ({ ok: false }), groqFn, nowFn: fixedNow },
+    );
+    assert.deepEqual(viaGroq, { ok: true, recap: 'groq line', by: 'groq' });
+    assert.equal(groqCalls, 1);
+  });
+});
+
 describe('busy ask depth', () => {
   it('Q11 the busy prompt answers the question, not just status', () => {
     const p = buildAnswerPrompt({ question: 'q' });
@@ -256,5 +324,59 @@ describe('busy ask depth', () => {
     }
     assert.ok(!buildAnswerPrompt({ question: 'q' }).includes(DEEP_HEADER));
     assert.ok(!buildThreadAskTurn({ question: 'q', conversation: conv }).includes(DEEP_HEADER));
+  });
+});
+
+// Rung-2 resolve (2026-12-04 wave, spec plans/2026-12-04-autonomous-quick-ask-rung2-dead.md):
+// zclaude is a first-class tool-less candidate and is skipped during the z.ai
+// peak-billing window (weekday 06:00-10:00 UTC). The window is pinned via the
+// injected nowFn seam — never the real clock.
+describe('quick-ask rung 2: cheapest tool-less resolve', () => {
+  const claudeOff: ModelPrefs = { cli: { claude: false }, model: {} };
+  const config = async () =>
+    ({
+      workers: [
+        { name: 'claude', command: 'C:/fake/claude.exe' },
+        { name: 'zclaude', command: 'C:/fake/zclaude.cmd' },
+      ],
+    }) as unknown as PaConfig;
+  const resolution: ModelResolutionDeps = {
+    catalog: {
+      version: 1,
+      generatedAt: '2026-12-04T00:00:00Z',
+      workers: {
+        claude: { live: ['haiku'], source: 'test', probed: false, default: 'haiku' },
+        zclaude: { live: ['glm-5.3-flash'], source: 'test', probed: false, default: 'glm-5.3-flash' },
+      },
+      deprecated: {},
+    },
+    prefs: claudeOff,
+    runtime: {
+      version: 1,
+      models: {
+        haiku: { aliases: [], strengths: { speed: 0.9 }, latency: 'fast', quotaBurn: 'light', cost: { kind: 'flat', basis: 'subscription' }, asOf: '2026-12-04' },
+        'glm-5.3-flash': { aliases: [], strengths: { speed: 0.9 }, latency: 'fast', quotaBurn: 'light', cost: { kind: 'flat', basis: 'subscription' }, asOf: '2026-12-04' },
+      },
+    },
+  };
+
+  it('QA1 outside the peak window, with claude prefs-off, zclaude is the rung-2 candidate', async () => {
+    const r = await resolveCheapestToolLessModel(undefined, {
+      loadConfigFn: config,
+      prefs: claudeOff,
+      resolution,
+      nowFn: () => new Date('2026-12-04T14:00:00Z'), // Fri 19:30 IST — outside 06:00-10:00 UTC
+    });
+    assert.deepEqual(r, { cli: 'zclaude', command: 'C:/fake/zclaude.cmd', model: 'glm-5.3-flash' });
+  });
+
+  it('QA2 during the pinned peak window zclaude is skipped and resolve returns undefined', async () => {
+    const r = await resolveCheapestToolLessModel(undefined, {
+      loadConfigFn: config,
+      prefs: claudeOff,
+      resolution,
+      nowFn: () => new Date('2026-12-04T07:00:00Z'), // Fri 07:00 UTC — inside the window
+    });
+    assert.equal(r, undefined);
   });
 });

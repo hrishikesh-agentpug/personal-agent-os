@@ -202,7 +202,7 @@ function helpers(names: readonly string[] = HELPER_NAMES) {
     `const CANFAIL_S3_DELAYED_BRANCH_NEUTER = ${CANFAIL_DELAYED_SRC ?? 'false'};\n` +
     `const STEER_REDIRECT_CONFIRM_MIN_MS = ${STEER_REDIRECT_CONFIRM_MIN_MS_SRC ?? 'NaN'};\n` +
     (needsPending ? 'const pendingSteers = new Map();\n' : '') +
-    'let sheetEl = null; let scrimEl = null; let sheetTrigger = null; let sheetKeyHandler = null; let composerUi = null;\n' +
+    'let sheetEl = null; let scrimEl = null; let sheetTrigger = null; let sheetKeyHandler = null; let composerUi = null; let preservedComposerEl = null;\n' +
     `${decls}\n${extraDecls}\n${track}\n; return { ${names.join(', ')}, __els: () => ({ sheetEl, scrimEl }) };`
   );
   const api = factory(
@@ -1032,5 +1032,125 @@ describe('S3 - scheduled/delayed PWA rendering (scheduled-visibility spec §0)',
     // candidate itself and counts the same three states as the server.
     assert.match(APP_SRC, /task_id !== task\.task_id && \(t\.state === 'running' \|\| t\.state === 'transcribing' \|\| t\.state === 'awaiting_input'\)/,
       'the waitingActions busy set stays the server twin');
+  });
+});
+
+// ------------------------------------------------- Stop (openStopConfirmSheet)
+describe('openStopConfirmSheet Stop uses conversation cancel unless a live background run is on a terminal task', () => {
+  interface StopEl {
+    tag: string;
+    attrs: Record<string, unknown>;
+    children: Array<StopEl | string>;
+    handlers: Record<string, Array<(e?: unknown) => void>>;
+    addEventListener(k: string, fn: (e?: unknown) => void): void;
+    append(...kids: unknown[]): void;
+    setAttribute(k: string, v: unknown): void;
+    focus(): void;
+  }
+
+  function fakeH(tag: string, attrs: Record<string, unknown> | null, ...children: unknown[]): StopEl {
+    const el: StopEl = {
+      tag, attrs: attrs ?? {}, children: [], handlers: {},
+      addEventListener(k, fn) { (el.handlers[k] ??= []).push(fn); },
+      append(...kids) { el.children.push(...(kids as Array<StopEl | string>)); },
+      setAttribute() {},
+      focus() {},
+    };
+    for (const [k, v] of Object.entries(attrs ?? {})) {
+      if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v as (e?: unknown) => void);
+    }
+    for (const c of children.flat(Infinity)) {
+      if (c === null || c === undefined || c === false) continue;
+      el.children.push(c as StopEl | string);
+    }
+    return el;
+  }
+
+  function findYesStop(el: StopEl): StopEl | null {
+    if (el.tag === 'button' && el.children.some((c) => typeof c === 'string' && c === 'Yes, stop')) return el;
+    for (const c of el.children) {
+      if (typeof c === 'string') continue;
+      const hit = findYesStop(c);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  async function runStop(conv: Record<string, unknown>, view = 'conversation'): Promise<{
+    apiCalls: Array<{ path: string; opts: Record<string, unknown> }>;
+    refreshConversationCalls: number;
+    refreshConversationsArgs: unknown[];
+    notices: string[];
+  }> {
+    const src = sliceFn(APP_SRC, 'openStopConfirmSheet');
+    const apiCalls: Array<{ path: string; opts: Record<string, unknown> }> = [];
+    const notices: string[] = [];
+    let refreshConversationCalls = 0;
+    const refreshConversationsArgs: unknown[] = [];
+    const appended: StopEl[] = [];
+    const documentStub = {
+      activeElement: null,
+      body: { append(...nodes: StopEl[]) { appended.push(...nodes); } },
+      createElement(tag: string) { return fakeH(tag, null); },
+      createTextNode(t: string) { return t; },
+    };
+    const factory = new Function(
+      'api', 'refreshConversation', 'refreshConversations', 'showNotice', 'isTerminal',
+      'closeSheet', 'armSheetKeyboard', 'h', 'document', 'state',
+      `let sheetEl = null; let scrimEl = null; let sheetTrigger = null; let sheetKeyHandler = null;\n` +
+      `${src}\n; return { openStopConfirmSheet };`
+    ) as (...args: unknown[]) => { openStopConfirmSheet: (c: unknown) => void };
+    const { openStopConfirmSheet } = factory(
+      async (path: string, opts: Record<string, unknown> = {}) => { apiCalls.push({ path, opts }); return {}; },
+      async () => { refreshConversationCalls++; },
+      async (force: unknown) => { refreshConversationsArgs.push(force); },
+      (msg: string) => { notices.push(msg); },
+      (s: unknown) => ['done', 'failed', 'cancelled', 'transcribe_failed'].includes(String(s)),
+      () => {},
+      () => {},
+      fakeH,
+      documentStub,
+      { view },
+    );
+    openStopConfirmSheet(conv);
+    const sheet = appended.find((n) => n.tag === 'div' && (n.attrs as { class?: string }).class === 'sheet');
+    assert.ok(sheet, 'confirm sheet rendered');
+    const yes = findYesStop(sheet);
+    assert.ok(yes, 'Yes, stop button rendered');
+    for (const fn of yes.handlers.click ?? []) fn();
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    return { apiCalls, refreshConversationCalls, refreshConversationsArgs, notices };
+  }
+
+  it('delayed + done + no live background run: Yes, stop posts POST /conversations/:id/cancel and refreshes both', async () => {
+    const conv = { status: 'delayed', state: 'done', latest_task_id: 'vi-aaaaaaaaaaaa', conversation_id: 'vi-bbbbbbbbbbbb', orchestration_active: false };
+    const out = await runStop(conv, 'conversation');
+    assert.equal(out.apiCalls.length, 1, 'exactly one API call');
+    assert.equal(out.apiCalls[0].path, '/conversations/vi-bbbbbbbbbbbb/cancel', 'conversation cancel, NOT /tasks/:id/cancel');
+    assert.equal(out.apiCalls[0].opts.method, 'POST');
+    assert.deepEqual(out.apiCalls[0].opts.headers, { 'Content-Type': 'application/json' });
+    assert.equal(out.apiCalls[0].opts.body, '{}');
+    assert.ok(!out.apiCalls.some((c) => c.path === '/tasks/vi-aaaaaaaaaaaa/cancel'), 'never hits the done latest_task_id cancel');
+    assert.equal(out.refreshConversationCalls, 1, 'refreshConversation called (viewing conversation)');
+    assert.deepEqual(out.refreshConversationsArgs, [true], 'refreshConversations(true) called');
+  });
+
+  it('not viewing a conversation: conversation cancel still refreshes conversations', async () => {
+    const conv = { status: 'delayed', state: 'done', latest_task_id: 'vi-aaaaaaaaaaaa', conversation_id: 'vi-bbbbbbbbbbbb', orchestration_active: false };
+    const out = await runStop(conv, 'conversations');
+    assert.equal(out.apiCalls[0].path, '/conversations/vi-bbbbbbbbbbbb/cancel');
+    assert.equal(out.refreshConversationCalls, 0, 'refreshConversation only when viewing the conversation');
+    assert.deepEqual(out.refreshConversationsArgs, [true]);
+  });
+
+  it('state done + orchestration_active true (live background run on a terminal task): keeps POST /tasks/:id/cancel', async () => {
+    const conv = { status: 'delayed', state: 'done', latest_task_id: 'vi-aaaaaaaaaaaa', conversation_id: 'vi-bbbbbbbbbbbb', orchestration_active: true };
+    const out = await runStop(conv, 'conversation');
+    assert.equal(out.apiCalls.length, 1);
+    assert.equal(out.apiCalls[0].path, '/tasks/vi-aaaaaaaaaaaa/cancel', 'live-background-run stop contract preserved');
+    assert.equal(out.apiCalls[0].opts.method, 'POST');
+    assert.ok(!out.apiCalls.some((c) => c.path === '/conversations/vi-bbbbbbbbbbbb/cancel'));
+    assert.equal(out.refreshConversationCalls, 1);
+    assert.deepEqual(out.refreshConversationsArgs, [true]);
   });
 });

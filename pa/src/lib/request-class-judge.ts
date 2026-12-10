@@ -74,6 +74,12 @@ function resolveAgyShimCommand(): string {
   return 'agy.cmd';
 }
 
+/** The agy argv for one judge call. No model ⇒ NO `--model` (the CLI's own
+ *  default), never a name invented here. */
+export function agyJudgeArgs(model: string | undefined, prompt: string): string[] {
+  return model && model.trim().length > 0 ? ['--model', model, '-p', prompt] : ['-p', prompt];
+}
+
 /**
  * Classify a turn's text using the Antigravity (agy) CLI as a fast LLM judge.
  * Fail-open: returns undefined on timeout, non-zero exit, or unrecognized output,
@@ -81,13 +87,13 @@ function resolveAgyShimCommand(): string {
  */
 export function classifyWithAgy(
   text: string,
-  options: { model: string; timeoutMs: number; command?: string },
+  options: { model?: string; timeoutMs: number; command?: string },
 ): Promise<RequestClass | undefined> {
   return new Promise((resolve) => {
     try {
       const prompt = `You are a routing judge. Classify the user input as 'code' if it is about software engineering, programming, or coding tasks. Classify as 'general' otherwise. Reply ONLY with 'code' or 'general'.\n\nInput: ${text.slice(0, 1000)}`;
       const cmd = options.command || (process.platform === 'win32' ? resolveAgyShimCommand() : 'agy');
-      const rawArgs = ['--model', options.model, '-p', prompt];
+      const rawArgs = agyJudgeArgs(options.model, prompt);
       const args = process.platform === 'win32' ? rawArgs.map(quoteArg) : rawArgs;
       execFile(
         cmd,
@@ -220,5 +226,4 @@ export interface RequestClassJudgePolicy {
   judge_command?: string;
   code_patterns?: string[];
 }
-export const DEFAULT_AGY_JUDGE_MODEL = 'gemini-3.6-flash-low';
 export const DEFAULT_AGY_JUDGE_TIMEOUT_MS = 20000;

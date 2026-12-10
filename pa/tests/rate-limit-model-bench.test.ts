@@ -1,9 +1,10 @@
-// Model-granularity benches (devin quota hotfix, operator-directed 2026-11-12):
-// a classified exhaustion must bench at BOTH cli and model granularity so
-// runWithFailover skips the worker AND resolveHopModel's candidate pool drops
-// the benched model. The write seam is recordRateLimit (the ONE cooldown
-// writer); the read seam is peekActiveBenches (sync, fail-open) +
-// getModelCooldown. Drives the REAL store under a temp PA_HOME.
+// Model-granularity benches: a classified exhaustion benches the claimed model;
+// most workers also bench the CLI. Devin's positively-paid credit refusal is
+// narrower — the shared paid-model pool key, never the worker key, because its
+// Free rows still answer while the paid allowance is spent. The write seam is
+// recordRateLimit (the ONE cooldown writer); the read seam is peekActiveBenches
+// (sync, fail-open) + getModelCooldown. Drives the REAL store under a temp
+// PA_HOME.
 
 import './test-env-guard.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -18,7 +19,9 @@ import {
   peekActiveBenches,
   getModelCooldown,
   getWorkerCooldown,
+  paidModelCooldownKey,
 } from '../src/rate-limits.js';
+import { modelCatalogPath } from '../src/lib/model-catalog.js';
 
 let home = '';
 const statePath = (): string => join(home, 'rate-limit-state.json');
@@ -45,6 +48,35 @@ describe('benchModelFromCapTag', () => {
 });
 
 describe('recordRateLimit — dual-granularity bench', () => {
+  it('a positively-paid devin refusal benches the paid pool + claimed model, never the cli key', async () => {
+    const { writeFile } = await import('fs/promises');
+    await writeFile(modelCatalogPath(home), JSON.stringify({
+      version: 1,
+      generatedAt: '2026-12-08T00:00:00Z',
+      workers: {
+        devin: {
+          live: ['swe-2-high', 'claude-fable-5-2-high'],
+          source: 'fixture',
+          probed: true,
+          aliases: [],
+          details: {
+            'swe-2-high': { label: 'SWE-2 High', family: 'SWE-2', free: true },
+            'claude-fable-5-2-high': { label: 'Claude Fable 5.2 High', family: 'Claude Fable 5.2', free: false },
+          },
+        },
+      },
+      deprecated: {},
+    }), 'utf8');
+    await recordRateLimit('devin', 240, '[account-exhausted] devin-text', 'account-exhausted', 'devin-claude-fable-5-2-high');
+    assert.equal(await getWorkerCooldown('devin'), null, 'Free rows must remain dispatchable');
+    assert.ok(await getModelCooldown('devin', 'claude-fable-5-2-high'), 'the claimed paid model is benched');
+    const { readFile } = await import('fs/promises');
+    const raw = JSON.parse(await readFile(statePath(), 'utf8')) as Record<string, { cooldown_until?: string }>;
+    assert.ok(raw[paidModelCooldownKey('devin')]?.cooldown_until, 'the shared paid-model pool key is recorded');
+    assert.ok(peekActiveBenches(home).models.has('devin-__paid__'), 'the router read seam exposes the paid-pool tag');
+    assert.equal(peekActiveBenches(home).cli.has('devin'), false);
+  });
+
   it('a claimed model writes BOTH the cli key and the cli::model key with the same window', async () => {
     await recordRateLimit('devin', 240, '[account-exhausted] devin-text', 'account-exhausted', 'devin-claude-fable-5-2-high');
     const cli = await getWorkerCooldown('devin');

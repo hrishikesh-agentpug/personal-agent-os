@@ -10,8 +10,10 @@
 //
 // TWO slots, one TTL resolution (SPEC §2.11): the availability cache below, and
 // the fleet snapshot (quota headroom + merged profiles) that getFleetSnapshot
-// fills. They are deliberately separate so the availability path never pays for
-// a quota or profile read.
+// fills. The availability slot now also reads the small quota-state files: a
+// FRESH provider-measured spent window is an availability fact (2026-12-04
+// trusting rule), not only a scoring demote — without it a 100%-spent worker
+// stayed eligible and headed chains.
 
 import type { WorkerConfig } from '../../types.js';
 import type { ModelPrefs } from '../../model-prefs.js';
@@ -22,7 +24,7 @@ import { readModelCatalogFile } from '../model-catalog.js';
 // has no back-edge into this file, so the import is acyclic-safe. If tsc ever
 // surfaces a cycle in the CJS build, fall back to the productionIo dynamic
 // import pattern and say so in the wave report.
-import { evaluateAvailability } from '../worker-availability.js';
+import { evaluateAvailability, measuredExhaustion } from '../worker-availability.js';
 
 export const DEFAULT_AVAILABILITY_TTL_MS = 5000;
 
@@ -122,11 +124,23 @@ function resolveTtlMs(): number {
 // cache), so evaluate passes NO cliEnabled — the word exists in the module's
 // reason vocabulary but cannot fire here. Byte-identical to the pre-wave
 // predicate; a config-absent worker stays unavailable (the `!wc` arm).
-function evaluate(wc: Partial<WorkerConfig> | undefined, cooldownUntil: string | undefined, atMs: number, worker: string): boolean {
+function evaluate(
+  wc: Partial<WorkerConfig> | undefined,
+  cooldownUntil: string | undefined,
+  quotaFile: QuotaStateFile | undefined,
+  atMs: number,
+  worker: string,
+): boolean {
   if (!wc) return false;
+  // A live cooldown outranks the measurement; with none, a fresh spent window
+  // benches the worker until its reset (the 2026-12-04 trusting rule).
+  const measured = cooldownUntil === undefined ? measuredExhaustion(quotaFile, atMs) : undefined;
+  const until = cooldownUntil ?? measured;
   const v = evaluateAvailability({
     manualOnly: wc.manual_only === true,
-    cooldown: cooldownUntil !== undefined ? { key: worker, until: cooldownUntil } : null,
+    cooldown: until !== undefined
+      ? { key: worker, until, ...(measured !== undefined ? { classification: 'quota-exhausted' } : {}) }
+      : null,
     nowMs: atMs,
   });
   return v.available && v.fault === undefined;
@@ -151,12 +165,20 @@ async function doRefresh(workerNames: string[]): Promise<CacheEntry> {
     for (const w of workerNames) values.set(w, false);
     return { atMs: nowMs(), values };
   }
+  // Quota reads sit OUTSIDE the fail-closed pair above: an unreadable quota
+  // dir means "no measurement", never "every worker unavailable".
+  let quotaFiles: Record<string, QuotaStateFile> = {};
+  try {
+    quotaFiles = reader.quota ? await reader.quota() : {};
+  } catch {
+    quotaFiles = {};
+  }
   const atMs = nowMs();
   for (const w of workerNames) {
     try {
       const wc = cfg?.workers?.find((x) => x?.name === w);
       const entry = cooldown?.[w];
-      values.set(w, evaluate(wc, entry?.cooldown_until, atMs, w));
+      values.set(w, evaluate(wc, entry?.cooldown_until, quotaFiles[w], atMs, w));
     } catch {
       values.set(w, false);
     }

@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,30 +25,6 @@ ZAI_429 = ("API Error: Request rejected (429) · [1113][Insufficient balance or 
 def entry(ts, worker="zclaude", raw=ZAI_429, reason="no-session-evidence"):
     return json.dumps({"timestamp": ts, "worker": worker, "raw": raw,
                        "session_id": "s", "reason": reason})
-
-
-class TestHypothesis(unittest.TestCase):
-    def test_insufficient_balance_is_credit_exhaustion(self):
-        self.assertIn("credit exhausted", rld.hypothesis_for(ZAI_429))
-
-    def test_credit_wins_over_generic_429(self):
-        # The string contains "429" too; the specific cause must win.
-        self.assertNotIn("429 with wording", rld.hypothesis_for(ZAI_429))
-
-    def test_plain_exit_code_is_not_a_rate_limit(self):
-        self.assertIn("not a real rate limit",
-                      rld.hypothesis_for("Exited with code 4294967295"))
-
-    def test_generic_429_is_parser_gap(self):
-        self.assertIn("rate-limits.ts",
-                      rld.hypothesis_for("HTTP 429 Too Many Requests"))
-
-    def test_5xx_is_upstream_error(self):
-        self.assertIn("misclassified", rld.hypothesis_for("503 Service Unavailable"))
-
-    def test_unknown_text_is_novel(self):
-        self.assertEqual(rld.hypothesis_for("something entirely new"),
-                         rld.NOVEL_HYPOTHESIS)
 
 
 class TestSelectNewLines(unittest.TestCase):
@@ -70,29 +47,16 @@ class TestSelectNewLines(unittest.TestCase):
         self.assertTrue(rotated)
 
 
-class TestParseAndGroup(unittest.TestCase):
+class TestParseAndReplayInput(unittest.TestCase):
     def test_malformed_lines_are_counted_not_fatal(self):
         entries, malformed = rld.parse_entries(["{bad", entry(NOW.isoformat()), "[]"])
         self.assertEqual(len(entries), 1)
         self.assertEqual(malformed, 2)
 
-    def test_grouping_by_worker_and_reason(self):
-        entries, _ = rld.parse_entries([
-            entry("2026-07-21T10:00:00Z"),
-            entry("2026-07-21T10:05:00Z"),
-            entry("2026-07-21T10:06:00Z", worker="claude",
-                  raw="Exited with code 4294967295"),
-        ])
-        groups = rld.group_entries(entries)
-        self.assertEqual(len(groups), 2)
-        self.assertEqual(groups[0]["worker"], "zclaude")
-        self.assertEqual(groups[0]["count"], 2)
-        self.assertEqual(groups[1]["worker"], "claude")
-
     def test_missing_worker_becomes_unknown(self):
-        groups = rld.group_entries([{"raw": "x"}])
-        self.assertEqual(groups[0]["worker"], "unknown")
-        self.assertEqual(groups[0]["reason"], "unknown")
+        self.assertEqual(rld.replay_input({"raw": "x"}),
+                         {"timestamp": "", "worker": "unknown", "raw": "x",
+                          "session_id": None, "reason": ""})
 
 
 class TestWithinWindow(unittest.TestCase):
@@ -109,34 +73,22 @@ class TestWithinWindow(unittest.TestCase):
         self.assertEqual(rld.within_window(e, NOW, 24), [])
 
 
-class TestRenderReport(unittest.TestCase):
-    def test_report_is_bounded_and_actionable(self):
-        entries, _ = rld.parse_entries([entry("2026-07-21T10:00:00Z")])
-        out = rld.render_report(rld.group_entries(entries), 0, False)
-        self.assertIn("1 new entry", out)
-        self.assertIn("zclaude", out)
-        self.assertIn("Action:", out)
-        self.assertLessEqual(len(out), rld.MAX_REPORT_CHARS)
-
-    def test_long_report_is_truncated(self):
-        entries, _ = rld.parse_entries(
-            [entry(f"2026-07-21T10:{i:02d}:00Z", worker=f"w{i}", raw="x" * 300)
-             for i in range(40)])
-        out = rld.render_report(rld.group_entries(entries), 0, False)
-        self.assertLessEqual(len(out), rld.MAX_REPORT_CHARS)
-
-    def test_rotation_is_announced(self):
-        entries, _ = rld.parse_entries([entry("2026-07-21T10:00:00Z")])
-        self.assertIn("rotated", rld.render_report(rld.group_entries(entries), 0, True))
-
-
 class TestEndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = Path(self.tmp.name) / "rate-limit-unparseable.jsonl"
         self.cursor = Path(self.tmp.name) / "cursor.json"
+        self.seen = []
+
+        def stub(entries):
+            self.seen.append(list(entries))
+            return [{"index": i, "verdict": "handled"} for i in range(len(entries))]
+
+        self._patch = mock.patch.object(rld, "replay_entries", stub)
+        self._patch.start()
 
     def tearDown(self):
+        self._patch.stop()
         self.tmp.cleanup()
 
     def _run(self, now=NOW, extra=()):
@@ -164,17 +116,20 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(out, "NO_OUTPUT")
         self.assertEqual(json.loads(self.cursor.read_text())["processedLines"], 2)
 
-    def test_same_event_is_reported_exactly_once(self):
-        """The regression: an hourly skill must not re-report a standing entry."""
+    def test_same_event_is_consumed_exactly_once(self):
+        """The regression: a daily job must not re-process a standing entry."""
         self.log.write_text(entry("2026-05-12T10:49:16Z") + "\n", encoding="utf-8")
-        self._run()  # first run: adopt, report nothing
+        self._run()  # first run: adopt, consume nothing
         with self.log.open("a", encoding="utf-8") as fh:
             fh.write(entry("2026-07-21T11:30:00Z") + "\n")
-        _code, first = self._run()
-        self.assertIn("1 new entry", first)
-        for _ in range(3):  # three more hourly runs, no new input
+        _code, second = self._run()
+        self.assertEqual(second, "NO_OUTPUT")
+        self.assertEqual(len(self.seen[-1]), 1)
+        calls = len(self.seen)
+        for _ in range(3):  # three more runs, no new input
             _code, later = self._run()
             self.assertEqual(later, "NO_OUTPUT")
+        self.assertEqual(len(self.seen), calls)
 
     def test_no_advance_leaves_cursor_untouched(self):
         self.log.write_text(entry("2026-07-21T11:30:00Z") + "\n", encoding="utf-8")
@@ -183,8 +138,9 @@ class TestEndToEnd(unittest.TestCase):
         with self.log.open("a", encoding="utf-8") as fh:
             fh.write(entry("2026-07-21T11:45:00Z") + "\n")
         _code, out = self._run(extra=("--no-advance",))
-        self.assertIn("1 new entry", out)
+        self.assertEqual(out, "NO_OUTPUT")
         self.assertEqual(self.cursor.read_text(), before)
+        self.assertEqual(len(self.seen[-1]), 1)
 
     def test_corrupt_cursor_is_adopted_not_crashed_on(self):
         """A hand-edited / half-written state file must not kill the hourly skill.
@@ -227,8 +183,24 @@ class TestEndToEnd(unittest.TestCase):
         self._run()
         self.log.write_text(entry("2026-07-21T11:50:00Z") + "\n", encoding="utf-8")
         _code, out = self._run()
-        self.assertIn("rotated", out)
-        self.assertIn("1 new entry", out)
+        self.assertEqual(out, "NO_OUTPUT")
+        self.assertEqual(len(self.seen[-1]), 1)
+        self.assertEqual(json.loads(self.cursor.read_text())["processedLines"], 1)
+
+
+class TestSignature(unittest.TestCase):
+    ROW_24_RAW = ("API Error: Request rejected (429) \u00b7 [1310][Weekly/Monthly Limit Exhausted. "
+                  "Your limit will reset at ")
+
+    def test_signature_ignores_ids_and_timestamps(self):
+        base = rld.signature_for("zclaude", "no-session-evidence", self.ROW_24_RAW)
+        self.assertEqual(base, "ef7bf244fc30")
+        other = ("API Error: Request rejected (429) \u00b7 [1310][Weekly/Monthly Limit Exhausted. "
+                 "Your limit will reset at 2026-12-14 02:22:28][202612081937322cf3f0db8d164507]")
+        later = other.replace("2026-12-14 02:22:28", "2027-01-01 10:00:00").replace(
+            "202612081937322cf3f0db8d164507", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        self.assertEqual(rld.signature_for("zclaude", "no-session-evidence", other),
+                         rld.signature_for("zclaude", "no-session-evidence", later))
 
 
 if __name__ == "__main__":

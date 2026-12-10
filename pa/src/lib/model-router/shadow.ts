@@ -42,6 +42,8 @@ export interface ShadowRecord {
   /** Decision 24 (§9.2): the steer/wait answer. `inflight` = an in-flight
    *  run view was offered; `decision` present only when answered validly. */
   steerWait?: { inflight: boolean; decision?: 'steer' | 'wait' };
+  /** D6 (2026-12-09): how many progress lines rode the ask — never their text. */
+  progressLines?: number;
   /** routing-brain-owns-dispatch §0.6 (2026-10-19): the resume/fresh answer.
    *  Present ONLY when the resume ask was supplied AND the resume_mode answer
    *  was valid. `facts` is the mechanical facts block the ask was built from

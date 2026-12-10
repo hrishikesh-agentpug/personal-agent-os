@@ -27,7 +27,8 @@ const PKG_ROOT = join(TEST_DIR, '..', '..'); // projects/voice-inbox
 function appSrc(): string {
   const env = process.env.APP_JS;
   const path = env ? resolve(PKG_ROOT, env) : join(PKG_ROOT, 'public', 'app.js');
-  return readFileSync(path, 'utf8');
+  // app.js is CRLF on Windows checkouts; source assertions match on \n
+  return readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
 }
 
 /** Extract [startNeedle, …endNeedle) — an explicit boundary, not sliceFn's
@@ -528,16 +529,19 @@ describe('formsetAnswersText (the submission body)', () => {
 // ------------------------------------------------------------ submit -----
 
 describe('submitFormset (three modes)', () => {
-  it('create-task mode sends feedback_about + the answers text', async () => {
+  it('create-task mode continues the answer\'s conversation — never feedback_about', async () => {
+    // 2026-12-05 (vi-9f4273f7a5b4): a submitted form is a work order, and a
+    // turn carrying feedback_about is briefed as a problem report with a
+    // diagnose-only order — so both task modes are a follow-up turn now.
     const env = makeEnv();
     const api = formsetFns(env);
     const steps = api.formsetSteps(choiceData()) as unknown[];
     const result = await api.submitFormset('create-task', steps,
       { account: 'Savings', otp: '123456' }, choiceData(), TASK.task_id);
-    assert.equal(result, 'sent');
+    assert.equal(result, 'continued');
     assert.equal(env.calls.length, 1);
-    assert.equal(env.calls[0].feedbackAbout, TASK.task_id);
-    assert.equal(env.calls[0].continuesTaskId, undefined);
+    assert.equal(env.calls[0].continuesTaskId, TASK.task_id);
+    assert.equal(env.calls[0].feedbackAbout, undefined);
     assert.equal(env.calls[0].text,
       'Bank needs three things\nWhich account?: Savings\nOTP from the bank?: 123456');
   });
@@ -609,7 +613,7 @@ describe('submitFormset (three modes)', () => {
     const steps = api.formsetSteps({ type: 'form-set', steps: [{ id: 'f', prompt: 'Attach', type: 'file' }] }) as unknown[];
     const result = await api.submitFormset('create-task', steps, { f: 'po.pdf' },
       { type: 'form-set' }, TASK.task_id);
-    assert.equal(result, 'sent');
+    assert.equal(result, 'continued');
     assert.deepEqual(env.calls[0].files, [file]);
   });
 
@@ -665,12 +669,12 @@ describe('submitFormset (three modes)', () => {
     const steps = api.formsetSteps(choiceData()) as unknown[];
     const answers = { account: 'Savings', otp: '1' };
     const first = await api.submitFormset('create-task', steps, answers, choiceData(), TASK.task_id);
-    assert.equal(first, 'sent');
+    assert.equal(first, 'continued');
     assert.equal(env.calls.length, 1);
     // doSubmit's post-success write — what the detached copy lands.
     api.writeFormsetDraft(TASK.task_id, { answers, at: 1, done: true, updatedAt: Date.now() });
     const again = await api.submitFormset('create-task', steps, answers, choiceData(), TASK.task_id);
-    assert.equal(again, 'sent', 'a done draft is the receipt — report sent, send nothing');
+    assert.equal(again, 'continued', 'a done draft is the receipt — report continued, send nothing');
     assert.equal(env.calls.length, 1, 'no duplicate task');
   });
 
@@ -901,7 +905,11 @@ describe('renderFormSet (the interactive flow)', () => {
     submit.click();
     await tick(); await tick(); await tick();
     assert.equal(env.calls.length, 1);
-    assert.equal(env.calls[0].feedbackAbout, TASK.task_id);
+    assert.equal(env.calls[0].continuesTaskId, TASK.task_id);
+    assert.equal(env.calls[0].feedbackAbout, undefined);
+    // the default create-task mode is a follow-up too: the thread refreshes and scrolls to it
+    assert.equal(env.refreshed, 1);
+    assert.equal(env.scrolled, 1);
     assert.ok(findAll(root, 'formset-done').length === 1);
     assert.ok(env.notices.includes('Sent.'));
     const draft = api.readFormsetDraft(TASK.task_id) as Record<string, unknown>;
@@ -1304,10 +1312,11 @@ describe('P4 structural pins', () => {
     assert.equal(answer.split("case 'form-set'").length - 1, 1);
   });
 
-  it('submit modes are the P3 idioms — feedbackAbout / continuesTaskId, never a steer', () => {
+  it('both task submit modes continue the answer\'s conversation — continuesTaskId, never feedbackAbout, never a steer', () => {
     const submit = sliceFrom(src, 'async function submitFormset(', 'function renderFormSet(', 'submit');
-    assert.ok(submit.includes('args.continuesTaskId = taskId'));
-    assert.ok(submit.includes('args.feedbackAbout = taskId'));
+    assert.ok(submit.includes('const args = { text, files, continuesTaskId: taskId };'));
+    assert.equal(submit.includes('feedbackAbout'), false,
+      'feedback_about is the operator\'s "Give feedback" marker; a submitted form is a work order');
     assert.equal(submit.includes('steer'), false, 'a form-set submit never steers');
   });
 });

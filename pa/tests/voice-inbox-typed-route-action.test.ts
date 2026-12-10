@@ -15,6 +15,7 @@ import type { RunScriptFn } from '../src/lib/voice-inbox-transcribe.js';
 import {
   routeVoiceInboxTaskTyped,
   readConversationTopic,
+  readTypedRouteTask,
   isDeliberateRoutingReason,
   CLOSE_CALL_JOIN_TIMEOUT_MS,
   type RouteClaim,
@@ -764,6 +765,142 @@ describe('voice-inbox placement action (unified routing brain phase E)', () => {
       assert.equal(acted, true, 'fallback arm should place the task (returns true)');
     } finally {
       await cleanup(tempDir);
+    }
+  });
+});
+
+// --- Fork root (voice-inbox schema v30, 2026-12-07) --------------------------
+// A fork is a NEW conversation the operator opened from an existing one; its
+// ROOT task carries `conversation_meta.forked_from`. It is never joined into
+// another conversation, so the routing brain's "join an earlier conversation"
+// answer must never be asked: it starts in its parent's lane, else the default.
+
+describe('fork root (voice-inbox schema v30, 2026-12-07)', () => {
+  const FORK_ROW: TypedRouteTaskRow = { ...ROW, forked_from: 'vi-222222222222' };
+
+  it('FK1: a fork root is placed in its parent lane with the fork reason, no --continues, no brain call', async () => {
+    const run = runRecorder();
+    const topicCalls: unknown[][] = [];
+    const { deps, brainCalls } = floorDeps({
+      runScript: run.fn,
+      readTaskFn: () => FORK_ROW,
+      conversationTopicFn: (...args: unknown[]) => {
+        topicCalls.push(args);
+        return '-100123_5';
+      },
+    });
+    const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+    assert.equal(outcome.kind, 'placed');
+    assert.deepEqual(run.calls, [[
+      '--task', 'vi-111111111111', '--topic', '-100123_5',
+      '--reason', 'Sent to health automatically — it was forked from a conversation there.',
+    ]]);
+    assert.equal(brainCalls(), 0);
+    assert.deepEqual(topicCalls[0], ['L', 't-1', 'vi-222222222222', 'vi-222222222222'],
+      'the lineage lookup asked for the PARENT conversation id, twice');
+  });
+
+  it('FK2: a parent that never routed sends the fork to the default place', async () => {
+    const run = runRecorder();
+    const { deps } = floorDeps({
+      runScript: run.fn,
+      readTaskFn: () => FORK_ROW,
+      conversationTopicFn: () => null,
+    });
+    const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+    assert.equal(outcome.kind, 'placed');
+    assert.deepEqual(run.calls, [[
+      '--task', 'vi-111111111111', '--topic', '-100123_0',
+      '--reason', 'Sent to general-knowledge automatically — it was forked from a conversation there.',
+    ]]);
+  });
+
+  it('FK3: a fork whose parent lane is consolidated away is retargeted to the chat bucket', async () => {
+    const run = runRecorder();
+    const { deps } = floorDeps({
+      runScript: run.fn,
+      readTaskFn: () => FORK_ROW,
+      conversationTopicFn: () => '-100123_77',
+    });
+    const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+    assert.equal(outcome.kind, 'placed');
+    assert.deepEqual(run.calls, [[
+      '--task', 'vi-111111111111', '--topic', '-100123_0',
+      '--reason',
+      "Sent to general-knowledge automatically — it was forked from a conversation there. Its original topic was consolidated away, so the fork was placed in the chat's default topic instead.",
+    ]]);
+  });
+
+  it('FK4: a fork whose text carries a keyword is never keyword-pinned', async () => {
+    const run = runRecorder();
+    const { deps, brainCalls } = floorDeps({
+      runScript: run.fn,
+      readTaskFn: () => ({ ...FORK_ROW, request_text: 'pay the invoice' }),
+      conversationTopicFn: () => '-100123_5',
+    });
+    const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+    assert.equal(outcome.kind, 'placed');
+    assert.deepEqual(run.calls[0].slice(0, 4), ['--task', 'vi-111111111111', '--topic', '-100123_5']);
+    assert.match(run.calls[0][5] as string, /it was forked from a conversation there/);
+    assert.equal(brainCalls(), 0);
+  });
+
+  it('FK5 (control): a NON-root row carrying forked_from still takes the continuation arm', async () => {
+    const run = runRecorder();
+    const { deps } = floorDeps({
+      runScript: run.fn,
+      readTaskFn: () => ({ ...FORK_ROW, conversation_id: 'vi-333333333333' }),
+    });
+    const outcome = await routeVoiceInboxTaskTyped('vi-111111111111', CTX, deps);
+    assert.equal(outcome.kind, 'placed');
+    assert.deepEqual(run.calls[0].slice(-2), ['--continues', 'vi-333333333333']);
+  });
+
+  it('FK6 (unit): readTypedRouteTask reads forked_from from conversation_meta, fail-open', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'route-fork-'));
+    const ledgerPath = join(dir, 'ledger.sqlite');
+    try {
+      let db = new Database(ledgerPath);
+      db.exec(`CREATE TABLE tasks (
+        task_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        source TEXT,
+        request_text TEXT,
+        transcript TEXT,
+        feedback_about TEXT
+      )`);
+      const ins = db.prepare(
+        'INSERT INTO tasks (task_id, tenant_id, conversation_id, state, source, request_text, transcript, feedback_about) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      );
+      ins.run('vi-111111111111', 't-1', 'vi-111111111111', 'received', 'text', 'fork work', null, null);
+      ins.run('vi-555555555555', 't-1', 'vi-111111111111', 'received', 'text', 'a later turn', null, null);
+      // (a) a conversation_meta WITHOUT the forked_from column: the read fails
+      // open — every task reads "not a fork", never undefined.
+      db.exec(`CREATE TABLE conversation_meta (
+        conversation_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL
+      )`);
+      db.close();
+      const noColumn = readTypedRouteTask(ledgerPath, 'vi-111111111111');
+      assert.equal(noColumn?.forked_from, null, 'a pre-v30 ledger reads forked_from null, never undefined');
+
+      // (b) with the column and the value set on the row's own conversation.
+      db = new Database(ledgerPath);
+      db.exec(`ALTER TABLE conversation_meta ADD COLUMN forked_from TEXT`);
+      db.prepare('INSERT INTO conversation_meta (conversation_id, tenant_id, forked_from) VALUES (?, ?, ?)')
+        .run('vi-111111111111', 't-1', 'vi-222222222222');
+      db.close();
+      const withValue = readTypedRouteTask(ledgerPath, 'vi-111111111111');
+      assert.equal(withValue?.forked_from, 'vi-222222222222');
+
+      // (c) a non-ROOT task reads null even when its conversation's meta has a
+      // value — only a ROOT task can head a fork.
+      const nonRoot = readTypedRouteTask(ledgerPath, 'vi-555555555555');
+      assert.equal(nonRoot?.forked_from, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

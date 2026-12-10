@@ -31,6 +31,7 @@ GUARD_PATH = os.path.join(
 )
 spec = importlib.util.spec_from_loader("pii_guard", loader=None)
 guard = importlib.util.module_from_spec(spec)
+guard.__file__ = GUARD_PATH  # brief 01: _piece_list resolves its tools root from __file__
 with open(GUARD_PATH, encoding="utf-8") as f:
     code = f.read()
 exec(compile(code.replace('if __name__ == "__main__":', 'if False:'), GUARD_PATH, "exec"), guard.__dict__)
@@ -2045,9 +2046,9 @@ class TestStrictMode(StrictBase, unittest.TestCase):
         self.commit_tree({"big/data.txt": "\n".join(f"row {i}" for i in range(9500)) + "\n"})
         r = self.strict(self.stub("agy", "echo CLEAN\n"), "--jobs", "4")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("judged=25/25", r.stdout)
+        self.assertIn("judged=29/29", r.stdout)  # 28 pieces of big/data.txt + the root README piece
         self.assertNotIn("sampled", r.stdout + r.stderr)
-        self.assertEqual(self.calls(), 25)
+        self.assertEqual(self.calls(), 29)
 
     def test_chunks_respect_line_and_char_caps_and_split_long_lines(self):
         files = [("a/x.txt", "\n".join("l%d" % i for i in range(1000)) + "\n"),
@@ -2165,6 +2166,34 @@ class TestStrictMode(StrictBase, unittest.TestCase):
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0)
         self.assertIn("sampled", r.stdout)
+
+    def test_strict_start_line_counts(self):
+        # brief 01 (2026-12-08): one reuse line at run start — printed after the
+        # --limit slice, before any judging, on every non-estimate/self-test run.
+        self.commit_tree(FOUR_DIRS)
+        r = self.strict(self.stub("agy", "echo CLEAN\n"), "--limit", "2", "--jobs", "1")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        starts = [ln for ln in r.stdout.splitlines() if ln.startswith("STRICT START ")]
+        self.assertEqual(starts, ["STRICT START chunks=7 reused=0 to_read=2"])
+        self.assertLess(r.stdout.index("STRICT START"), r.stdout.index("STRICT RESULT"))
+        judged_lines = [ln for ln in r.stdout.splitlines()
+                        if ln.startswith(("STRICT CONFIRM", "STRICT VIOLATION"))]
+        self.assertEqual(judged_lines, [], "an all-clean pilot prints no confirm/violation line")
+        r2 = self.strict(self.stub("agy2", "echo CLEAN\n"), "--jobs", "1")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        starts2 = [ln for ln in r2.stdout.splitlines() if ln.startswith("STRICT START ")]
+        self.assertEqual(starts2, ["STRICT START chunks=7 reused=2 to_read=5"])
+
+    def test_row_records_list_shown(self):
+        # brief 01 (2026-12-08): every stored strict row carries list_shown.
+        self.commit_tree(FOUR_DIRS)
+        r = self.strict(self.stub("agy", "echo CLEAN\n"), "--jobs", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        stored = self.rows()
+        self.assertEqual(len(stored), 7)
+        for row in stored:
+            self.assertIsInstance(row.get("list_shown"), int)
+            self.assertGreaterEqual(row["list_shown"], 0)
 
 
 # --- R8 prefilter: shared synthetic fixture (invented words only) -----------
@@ -2348,6 +2377,196 @@ class TestPrefilterSpeed(PrefilterBase):
             self.assertEqual(guard._tripwire_variants_hit(pats, line), [])
         self.assertEqual(guard._tripwire_variants_hit(pats, lines[12345]), [777])
         self.assertLess(time.time() - t0, 10)  # old code: minutes
+# --- brief 01 (2026-12-08): content-cut pieces + the per-piece word list ----
+
+def _brief01_entries(tree: dict) -> list[str]:
+    """The exact entry multiset the cutter must reproduce: per path in sorted
+    order, non-blank lines only, 4000-char splitting, path-prefixed form."""
+    out = []
+    for path in sorted(tree):
+        shown = guard._LINE_BREAKS_RE.sub("?", path)
+        for line in tree[path].splitlines():
+            if not line.strip():
+                continue
+            for i in range(0, len(line), guard.STRICT_MAX_LINE):
+                out.append(f"{shown}: {line[i:i + guard.STRICT_MAX_LINE]}")
+    return out
+
+
+def _brief01_tree() -> dict:
+    """4 folders, 250-700 lines each; deterministic; over-long lines, blank
+    and whitespace-only lines included."""
+    tree = {}
+    for d, n in (("dA", 250), ("dB", 420), ("dC", 560), ("dD", 700)):
+        lines = []
+        for i in range(n):
+            if i % 23 == 7:
+                lines.append("")
+            elif i % 23 == 11:
+                lines.append("   \t ")
+            elif i % 23 == 3:
+                lines.append("x" * 4500)
+            else:
+                lines.append(f"line {i} of {d}")
+        tree[f"{d}/a.txt"] = "\n".join(lines) + "\n"
+        tree[f"{d}/b.txt"] = "\n".join(f"line {i} of {d}/b" for i in range(60)) + "\n"
+    # a nested pair sharing the first path component: grouping by first
+    # component (can-fail proof 5) would merge these two directories
+    tree["dN/deep/x.txt"] = "\n".join(f"line {i} of dN/deep" for i in range(300)) + "\n"
+    tree["dN/y.txt"] = "\n".join(f"line {i} of dN" for i in range(300)) + "\n"
+    return tree
+
+
+def _brief01_window(old_ids, new_ids):
+    """(common-prefix, common-suffix, window sizes) of two id lists."""
+    n = 0
+    while n < min(len(old_ids), len(new_ids)) and old_ids[n] == new_ids[n]:
+        n += 1
+    prefix = n
+    n = 0
+    while (n < min(len(old_ids), len(new_ids)) - prefix
+           and old_ids[-1 - n] == new_ids[-1 - n]):
+        n += 1
+    suffix = n
+    return prefix, suffix, len(old_ids) - prefix - suffix, len(new_ids) - prefix - suffix
+
+
+class TestStrictChunkBoundaries(unittest.TestCase):
+    """The strict cutter: pieces end on content, not on position (brief 01)."""
+
+    T = _brief01_tree()
+
+    def test_piece_lines_equal_tree_entries(self):
+        chunks = guard.strict_build_chunks(list(self.T.items()))
+        got = sorted(ln for c in chunks for ln in c["text"].splitlines())
+        want = sorted(_brief01_entries(self.T))
+        self.assertEqual(got, want)
+        for c in chunks:
+            self.assertLessEqual(len(c["text"].splitlines()), guard.STRICT_MAX_LINES)
+            self.assertLessEqual(len(c["text"]), guard.STRICT_MAX_CHARS + guard.STRICT_MAX_LINE)
+        self.assertEqual(sum(len(c["text"].splitlines()) for c in chunks), len(want))
+
+    def test_no_piece_crosses_a_folder(self):
+        chunks = guard.strict_build_chunks(list(self.T.items()))
+        for c in chunks:
+            dirs = {os.path.dirname(p) for p, _a, _b in c["ranges"]}
+            self.assertEqual(len(dirs), 1, c["ranges"])
+
+    def test_changed_line_recuts_only_its_piece(self):
+        text = "\n".join(f"line {i} of big" for i in range(600)) + "\n"
+        old = guard.strict_build_chunks([("big/one.txt", text)])
+        lines = text.splitlines()
+        changed = 150
+        lines[changed - 1] = "line 150 of BIG"  # same length: no char-cap shift
+        new = guard.strict_build_chunks([("big/one.txt", "\n".join(lines) + "\n")])
+        old_ids = [c["id"] for c in old]
+        new_ids = [c["id"] for c in new]
+        self.assertEqual(len(old), len(new))
+        idx = next(i for i, c in enumerate(old)
+                   if any(p == "big/one.txt" and a <= changed <= b for p, a, b in c["ranges"]))
+        self.assertEqual([i for i in range(len(old)) if old_ids[i] != new_ids[i]], [idx],
+                         "in-place change inside the first m lines re-cuts exactly its piece")
+        self.assertEqual(old[idx]["ranges"], new[idx]["ranges"])
+
+    def test_inserted_line_recuts_at_most_two_pieces(self):
+        # 1,200 lines (not 600): the discriminator needs a folder with 3+
+        # positional pieces, or a positional cutter re-cuts only 2 and passes.
+        text = "\n".join(f"line {i} of big" for i in range(1200)) + "\n"
+        old = guard.strict_build_chunks([("big/one.txt", text)])
+        lines = text.splitlines()
+        lines.insert(149, "inserted zzline here")
+        new = guard.strict_build_chunks([("big/one.txt", "\n".join(lines) + "\n")])
+        old_ids = [c["id"] for c in old]
+        new_ids = [c["id"] for c in new]
+        prefix, suffix, w_old, w_new = _brief01_window(old_ids, new_ids)
+        self.assertLessEqual(max(w_old, w_new), 2, "at most two pieces re-cut")
+        self.assertGreaterEqual(max(w_old, w_new), 1, "an insert must change at least one piece")
+
+    def test_boundary_depends_on_path_prefix(self):
+        t = "\n".join(f"line {i} of x" for i in range(600)) + "\n"
+        a = guard.strict_build_chunks([("a/one.txt", t)])
+        b = guard.strict_build_chunks([("a/two.txt", t)])
+        self.assertNotEqual([len(c["text"].splitlines()) for c in a],
+                            [len(c["text"].splitlines()) for c in b])
+
+    def test_purity_shuffled_input_same_ids(self):
+        import random
+        files = list(self.T.items())
+        base = guard.strict_build_chunks(files)
+        shuffled = list(files)
+        random.Random(7).shuffle(shuffled)
+        self.assertEqual([c["id"] for c in base], [c["id"] for c in guard.strict_build_chunks(shuffled)])
+        self.assertEqual([c["ranges"] for c in base],
+                         [c["ranges"] for c in guard.strict_build_chunks(shuffled)])
+        code = (
+            "import importlib.util, importlib.machinery, sys, json\n"
+            f"loader = importlib.machinery.SourceFileLoader('g', {GUARD_PATH!r})\n"
+            "spec = importlib.util.spec_from_loader('g', loader)\n"
+            "g = importlib.util.module_from_spec(spec); sys.modules['g'] = g\n"
+            "spec.loader.exec_module(g)\n"
+            "files = json.load(sys.stdin)\n"
+            "print(json.dumps([c['id'] for c in g.strict_build_chunks([tuple(f) for f in files])]))\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], input=json.dumps(files),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [c["id"] for c in base])
+
+
+class TestPieceList(PrefilterBase, unittest.TestCase):
+    """_piece_list: candidates ∪ own-word hits ∪ wordless entries (brief 01)."""
+
+    def test_piece_list_shows_candidates_own_words_and_wordless(self):
+        pats = R8_PATTERNS + [r"\bzqpaymen zqhidden\b", r"\bzqabsent zqword\b",
+                              r"\x7a\x7a\x7aquery"]
+        text = "\n".join(R8_LINES + ["zzzquery here"]) + "\n"
+        views = guard._token_variants(text)
+        cand = {n for n, _rx in guard._tripwire_bank(pats).candidates(views)}
+        shown = {n for n, t in enumerate(pats, 1) if t in guard._piece_list(text, pats)}
+        self.assertEqual(cand, set(range(1, 11)) | {13})
+        self.assertEqual(shown, set(range(1, 11)) | {11, 13})
+        self.assertEqual(guard._piece_list(text, pats),
+                         [t for n, t in enumerate(pats, 1) if n != 12])
+
+    def test_piece_list_alternation_word_shown(self):
+        p_a = r"(?:zzalpha|zzbeta)gamma"
+        p_b = r"\bzzdelta words\b here"
+        text = "the zzbeta is nearby\n"
+        self.assertEqual(guard._piece_list(text, [p_a, p_b]), [p_a])
+
+    def test_piece_list_never_raises_on_broken_list(self):
+        pats = ["([bad", r"\bzqpayment\b"]
+        out = guard._piece_list("x zqpayment y\n", pats)
+        self.assertEqual(out, [r"\bzqpayment\b"])
+        self.assertEqual(guard._piece_list("x\n", []), [])
+
+    def test_own_word_minimum_length(self):
+        mod = guard.load_structural()
+        self.assertIsNotNone(mod)
+        self.assertEqual(mod.own_words(r"\bab\d{2}\b"), [])
+        pats = [r"\bab\d{2}\b", r"\bzqabsent zqword\b"]
+        out = guard._piece_list("nothing relevant\n", pats)
+        self.assertIn(r"\bab\d{2}\b", out)
+        self.assertNotIn(r"\bzqabsent zqword\b", out)
+
+
+class TestPerPushPromptScoping(PrefilterBase, unittest.TestCase):
+    """_build_pii_prompt scopes the list first (brief 01 §4)."""
+
+    def test_per_push_prompt_scopes_the_list(self):
+        full_list = [r"\bzzqueryword\b"] \
+            + [r"\bzqabsent%02d zqterm%02d\b" % (i, i) for i in range(28)] \
+            + [r"\d{3}-\d{4}"]
+        text = "x = 1\nzzqueryword here\n"
+        prompt = guard._build_pii_prompt(text, full_list)
+        flag = prompt.split("Also specifically flag:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(flag.splitlines(), ["- " + r"\bzzqueryword\b", "- " + r"\d{3}-\d{4}"])
+        self.assertNotIn("zqabsent00", prompt)
+        self.assertNotIn("zqterm27", prompt)
+        empty = guard._build_pii_prompt(text, [])
+        self.assertNotIn("Also specifically flag", empty)
+        with patch.object(guard, "_piece_list", side_effect=AssertionError("scoped")):
+            self.assertEqual(empty, guard._build_pii_prompt(text, []))
 
 
 if __name__ == "__main__":

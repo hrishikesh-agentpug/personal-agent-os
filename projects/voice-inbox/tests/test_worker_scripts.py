@@ -184,7 +184,9 @@ CREATE TABLE IF NOT EXISTS conversation_meta (
   title_updated_at TEXT,                      -- sticky summary lines: ISO Z time the stored title last actually changed (setConversationMeta's gates); NULL = never rewritten
   recap_updated_at TEXT,                       -- sticky summary lines: ISO Z time the stored recap last actually changed (setConversationMeta's gates); NULL = never rewritten
   manual_select   TEXT,                        -- v24 (operator model select, 2026-11-13): the operator's model pick for the conversation — raw JSON-TEXT as validated by the PUT endpoint; NULL = Auto
-  pinned_at       TEXT                         -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
+  pinned_at       TEXT,                        -- v29 (pinned conversations, 2026-11-30): ISO Z time the operator pinned the conversation; NULL = not pinned. Written only by POST /conversations/:id/pin
+  forked_from     TEXT,                        -- v30 (conversation forks, 2026-12-07): 'vi-<12 hex>' id of the conversation this one was forked from; NULL = not a fork. Written once, at fork creation
+  recap_refresh_at TEXT                        -- v30 (title rename, 2026-12-07): ISO Z time the recap became due for a refresh to match the current title; NULL = none. Set by a rename or a fork; cleared by the summary-refresh job
 );
 CREATE INDEX IF NOT EXISTS conversation_meta_tenant ON conversation_meta(tenant_id);
 CREATE TABLE IF NOT EXISTS conversation_shares (
@@ -7021,6 +7023,219 @@ def test_route_feedback_unrouted_reference_uses_caller_topic(tmp_path, monkeypat
     entries = read_queue(tmp_path)
     assert len(entries) == 1
     assert entries[0]["thread_id"] == THREAD_ID
+
+
+# ---------------------------------------------------------------------------
+# Conversation forks (schema v30, 2026-12-07): a fork's FIRST turn is a normal
+# work order briefed from its PARENT conversation, framed with
+# FORK_TURN_CONTRACT in the {framing} slot only (the standing work order
+# stays). TS twin pins: sync-twins.test.ts + bridge-writer.test.ts.
+# ---------------------------------------------------------------------------
+
+
+def test_fork_framing_vectors():
+    """build_fork_framing's pinned vectors (the bridge-writer.test.ts set,
+    plus the self-reroute lookup form folded INTO the parenthetical)."""
+    assert route_task.build_fork_framing("vi-abcdef123456", "ACS pack") == (
+        '(this conversation was forked by the operator from voice-inbox'
+        ' conversation vi-abcdef123456, "ACS pack")')
+    assert route_task.build_fork_framing("vi-abcdef123456", None) == (
+        "(this conversation was forked by the operator from voice-inbox"
+        " conversation vi-abcdef123456)")
+    assert route_task.build_fork_framing("vi-abcdef123456", 'Say "hi"  <again>') == (
+        '(this conversation was forked by the operator from voice-inbox'
+        ' conversation vi-abcdef123456, "Say \'hi\' <again>")')
+    assert route_task.build_fork_framing(
+        "vi-aaaaaaaaaaaa", "T", "Full record: sqlite3 x\n") == (
+        '(this conversation was forked by the operator from voice-inbox'
+        ' conversation vi-aaaaaaaaaaaa, "T"; that conversation\'s record:'
+        ' Full record: sqlite3 x)')
+
+
+def test_fork_framing_text_max():
+    """The fork contract appears ONCE (framing only), so it earns back its own
+    bytes and the {work_contract} slot keeps the standing order."""
+    framing = (route_task.build_fork_framing("vi-aaaaaaaaaaaa", "T")
+               + " " + route_task.FORK_TURN_CONTRACT)
+    assert (route_task.route_text_max_for_framing(framing)
+            == route_task.ROUTE_TEXT_MAX + len(route_task.FORK_TURN_CONTRACT))
+    assert route_task.work_contract_for_framing(framing) == route_task.ORIGINAL_WORK_CONTRACT
+
+
+def test_forked_from_of(tmp_path):
+    """forked_from_of: the fork lineage reads only on a fork conversation's
+    ROOT task and fail-opens to '' on a ledger without the column."""
+    monkeypatch_free_db = make_ledger(tmp_path)
+    seed_task(monkeypatch_free_db, task_id="vi-aaaaaaaaaaaa",
+              conversation_id="vi-aaaaaaaaaaaa", state="done")
+    seed_task(monkeypatch_free_db, task_id="vi-bbbbbbbbbbbb",
+              conversation_id="vi-aaaaaaaaaaaa", state="done")
+    seed_conversation_meta(monkeypatch_free_db, "vi-aaaaaaaaaaaa", title="parent")
+    db_path = monkeypatch_free_db
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    with conn:
+        conn.execute(
+            "UPDATE conversation_meta SET forked_from = 'vi-999999999999'"
+            " WHERE conversation_id = 'vi-aaaaaaaaaaaa'")
+    root = dict(conn.execute(
+        "SELECT * FROM tasks WHERE task_id = 'vi-aaaaaaaaaaaa'").fetchone())
+    later = dict(conn.execute(
+        "SELECT * FROM tasks WHERE task_id = 'vi-bbbbbbbbbbbb'").fetchone())
+    assert route_task.forked_from_of(conn, root) == "vi-999999999999"
+    assert route_task.forked_from_of(conn, later) == ""
+    conn.close()
+    # A ledger whose conversation_meta lacks the column reads '' (never a
+    # crash): ALTER it off a copy — the fail-open a pre-v30 ledger exercises.
+    legacy_path = tmp_path / "legacy" / "voice-inbox"
+    legacy_path.mkdir(parents=True)
+    legacy_db = legacy_path / "ledger.sqlite"
+    shutil.copyfile(db_path, legacy_db)
+    conn2 = sqlite3.connect(legacy_db)
+    conn2.row_factory = sqlite3.Row
+    conn2.execute("ALTER TABLE conversation_meta DROP COLUMN forked_from")
+    row = conn2.execute(
+        "SELECT * FROM tasks WHERE task_id = 'vi-aaaaaaaaaaaa'").fetchone()
+    assert route_task.forked_from_of(conn2, dict(row)) == ""
+    conn2.close()
+
+
+def _seed_fork_fixture(db_path: Path) -> None:
+    """The shared fork fixture: parent conversation vi-aaaaaaaaaaaa (done root
+    + title) and the routed task as a self-rooted fork conversation whose meta
+    row names the parent via forked_from."""
+    seed_task(db_path, task_id="vi-aaaaaaaaaaaa",
+              conversation_id="vi-aaaaaaaaaaaa", state="done",
+              created_at="2026-09-01T00:00:00.000Z")
+    seed_conversation_meta(db_path, "vi-aaaaaaaaaaaa", title="Strava caption")
+    seed_task(db_path, task_id=TASK_ID, state="received")
+    seed_conversation_meta(db_path, TASK_ID)
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            "UPDATE conversation_meta SET forked_from = 'vi-aaaaaaaaaaaa'"
+            " WHERE conversation_id = ?", (TASK_ID,))
+    conn.close()
+
+
+def test_route_fork_root_framing(tmp_path, monkeypatch):
+    """A fork conversation's root task routes as a NORMAL work order framed
+    from its PARENT conversation (framing + FORK_TURN_CONTRACT in the framing
+    slot, standing work order kept, the parent's briefing, no lean_text)."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    db_path = make_ledger(tmp_path)
+    _seed_fork_fixture(db_path)
+    seed_topics(tmp_path)
+
+    proc = run_script("route_task.py", "--task", TASK_ID, "--topic", TOPIC_KEY,
+                      "--reason", "reports fit here", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+
+    entries = read_queue(tmp_path)
+    assert len(entries) == 1
+    framing = (route_task.build_fork_framing("vi-aaaaaaaaaaaa", "Strava caption")
+               + " " + route_task.FORK_TURN_CONTRACT)
+    attachments = route_task.build_attachments_segment(
+        route_task.attachments_display_paths(
+            os.path.join(route_task.pa_home(), "voice-inbox", "files", TASK_ID)))
+    briefing = _expected_route_briefing(
+        db_path, "vi-aaaaaaaaaaaa", task_id=TASK_ID,
+        reason="reports fit here", request_text=REQUEST_TEXT,
+        framing=framing, attachments=attachments, device_segment="")
+    expected = EXPECTED_TARGET_TEXT.format(
+        task_id=TASK_ID, reason="reports fit here", request_text=REQUEST_TEXT,
+        repo=REPO.resolve().as_posix(), briefing=briefing, framing=framing,
+        attachments=attachments, device_segment="",
+        work_contract=route_task.ORIGINAL_WORK_CONTRACT, **OPERATOR_SLOT_KWARGS)
+    assert entries[0]["text"] == expected
+    assert "Conversation so far (vi-aaaaaaaaaaaa)" in entries[0]["text"]
+    assert route_task.FEEDBACK_TURN_CONTRACT not in entries[0]["text"]
+    assert "lean_text" not in entries[0]
+
+
+def test_route_fork_root_is_not_feedback_shaped(tmp_path, monkeypatch):
+    """A fork root whose request text is feedback-shaped still routes as a
+    fork: the fork framing wins over the unmarked feedback shape and the
+    standing work order stays."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    db_path = make_ledger(tmp_path)
+    _seed_fork_fixture(db_path)
+    shaped = "the feedback on this conversation was wrong"
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("UPDATE tasks SET request_text = ? WHERE task_id = ?",
+                     (shaped, TASK_ID))
+    conn.close()
+    seed_topics(tmp_path)
+
+    proc = run_script("route_task.py", "--task", TASK_ID, "--topic", TOPIC_KEY,
+                      "--reason", "reports fit here", pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+
+    entries = read_queue(tmp_path)
+    assert len(entries) == 1
+    framing = (route_task.build_fork_framing("vi-aaaaaaaaaaaa", "Strava caption")
+               + " " + route_task.FORK_TURN_CONTRACT)
+    attachments = route_task.build_attachments_segment(
+        route_task.attachments_display_paths(
+            os.path.join(route_task.pa_home(), "voice-inbox", "files", TASK_ID)))
+    briefing = _expected_route_briefing(
+        db_path, "vi-aaaaaaaaaaaa", task_id=TASK_ID,
+        reason="reports fit here", request_text=shaped,
+        framing=framing, attachments=attachments, device_segment="")
+    expected = EXPECTED_TARGET_TEXT.format(
+        task_id=TASK_ID, reason="reports fit here", request_text=shaped,
+        repo=REPO.resolve().as_posix(), briefing=briefing, framing=framing,
+        attachments=attachments, device_segment="",
+        work_contract=route_task.ORIGINAL_WORK_CONTRACT, **OPERATOR_SLOT_KWARGS)
+    assert entries[0]["text"] == expected
+    assert route_task.FEEDBACK_TURN_CONTRACT not in entries[0]["text"]
+
+
+def test_route_fork_follow_up_is_an_ordinary_turn(tmp_path, monkeypatch):
+    """A LATER turn of a fork conversation (task_id != conversation_id,
+    --continues the fork root) is an ordinary turn: its OWN conversation's
+    briefing, standing work order, no fork framing."""
+    monkeypatch.setenv("PA_HOME", str(tmp_path))
+    db_path = make_ledger(tmp_path)
+    # The fork root, already dispatched and done.
+    seed_task(db_path, task_id=TASK_ID, conversation_id=TASK_ID, state="done",
+              request_text="parent request",
+              created_at="2026-09-01T00:00:00.000Z", routed_to=TOPIC_KEY)
+    seed_conversation_meta(db_path, TASK_ID)
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute(
+            "UPDATE conversation_meta SET forked_from = 'vi-aaaaaaaaaaaa'"
+            " WHERE conversation_id = ?", (TASK_ID,))
+    conn.close()
+    follow_id = "vi-cccccccccccc"
+    seed_task(db_path, task_id=follow_id, conversation_id=TASK_ID,
+              state="received")
+    seed_topics(tmp_path)
+
+    proc = run_script("route_task.py", "--task", follow_id, "--topic", TOPIC_KEY,
+                      "--reason", "reports fit here", "--continues", TASK_ID,
+                      pa_home=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+
+    entries = read_queue(tmp_path)
+    assert len(entries) == 1
+    attachments = route_task.build_attachments_segment(
+        route_task.attachments_display_paths(
+            os.path.join(route_task.pa_home(), "voice-inbox", "files", follow_id)))
+    briefing = _expected_route_briefing(
+        db_path, TASK_ID, task_id=follow_id,
+        reason="reports fit here", request_text=REQUEST_TEXT,
+        framing="", attachments=attachments, device_segment="")
+    expected = EXPECTED_TARGET_TEXT.format(
+        task_id=follow_id, reason="reports fit here", request_text=REQUEST_TEXT,
+        repo=REPO.resolve().as_posix(), briefing=briefing, framing="",
+        attachments=attachments, device_segment="",
+        work_contract=route_task.ORIGINAL_WORK_CONTRACT, **OPERATOR_SLOT_KWARGS)
+    assert entries[0]["text"] == expected
+    assert route_task.FORK_TURN_CONTRACT not in entries[0]["text"]
+    assert route_task.FEEDBACK_TURN_CONTRACT not in entries[0]["text"]
 
 
 # ---------------------------------------------------------------------------

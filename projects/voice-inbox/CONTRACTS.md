@@ -534,6 +534,7 @@ independently against this text):
 - Field name: `feedback_about` — JSON body key on text creates, multipart part name on voice creates.
 - Value: a `vi-<12 hex>` id. Conversation-level feedback sends the conversation id; turn-level feedback sends that task's id.
 - Optional; ABSENT for every normal task. Client-supplied, never model-writable (no worker script writes it; only POST /tasks accepts it) — EXCEPT for inheritance (t-3, 2026-09-18) described next.
+- Who may send it (2026-12-05, vi-9f4273f7a5b4): only the operator's explicit "Give feedback" capture — the feedback sheet and the composer's Feedback mode; these are its only two senders in `public/app.js`. A work order that starts from an answer card — a structured `task` action button or a form-set Submit (`create-task` and `update-conversation` alike) — is a continuation (`continues`) of the answer's conversation and never carries the marker: since 2026-10-25 every turn that carries it is briefed as a problem report with a diagnose-only work order.
 - Inheritance across continuation turns (t-3, 2026-09-18): `feedback_about` is client-writable only at conversation creation (the 400 above rejects it combined with `continues`), so without this rule a turn 2+ task in a feedback conversation would carry NULL and drop the "this thread is feedback about X" marker the root turn set. `createTaskHandler` (routes.ts) reads the conversation ROOT task's `feedback_about` and passes it to `createTask` whenever `continues` is set and the client supplied no `feedback_about` of its own. Every task in a feedback conversation therefore carries the same value the root did, not just the root.
 
 `ConversationSummaryRow.feedback_about` (ledger.ts `summarizeConversation`) is the conversation ROOT task's `feedback_about` — the same value every task in the conversation now carries per the inheritance rule above, so reading it off the root is equivalent to reading it off any task and cheaper. `GET /conversations` (`publicConversationSummary`) and `GET /conversations/:id` (`conversationDetailHandler`) both add a `feedback` field alongside it: `FeedbackRef | undefined` (bridge-writer.ts), omitted entirely when `feedback_about` is null.
@@ -642,6 +643,8 @@ own, so a feedback task's framing rides only the destination entry.
 `publicTask`/`publicShareTask` expose `feedback_about` deliberately — it is operator-set
 metadata the PWA renders, the same class as `steer_mode` (`worker_resource` /
 `worker_dispatch_id` remain the only dropped internal fields).
+
+Since 2026-12-07 a fork (`POST /tasks` with `fork_of`) is the sanctioned way to open a new conversation from an existing one — see § Conversation forks below; `feedback_about` stays the “Give feedback” capture only.
 
 ## Conversations (schema v5, 2026-09-08 redesign)
 
@@ -2517,3 +2520,31 @@ The write never touches `conversation_meta.updated_at` on an existing row, becau
 **Recent list.** `?view=recent` returns every pinned thread whatever its band — `older`, or a hidden thread with no status — besides the live and history threads. The server order is unchanged (a null rank sorts last). The PWA owns the grouping: pinned rows leave their band and head the list under "Pinned", sorted `pinned_at DESC, conversation_id DESC`, and unpinned rows keep their bands.
 
 **Sync.** A pin is a ledger write, so it rides the existing `changed` push and the list ETag; nothing new is added. The list re-render key `listSignature` carries `pinned_at`.
+
+## Conversation forks (schema v30, 2026-12-07)
+
+Schema: `conversation_meta.forked_from TEXT` — v30, additive and nullable (`migrateAddV30ForkColumns`, the v3/v24/v29 ALTER-guard pattern): the `'vi-<12 hex>'` id of the conversation this one was forked from; NULL = not a fork. Written ONCE, at fork creation — no code path rewrites or clears it. `conversation_meta.recap_refresh_at TEXT` (next section) is set alongside when the fork was named differently. Neither column is on `ConversationSummaryRow`; no list payload carries them.
+
+**Open a fork.** `POST /tasks` gains `fork_of` (JSON body key on text creates, multipart part name on voice creates) and `fork_title`. A fork is a NEW, self-rooted conversation; `fork_of` names a conversation ROOT of this tenant with at least one visible turn; `fork_title` (1–60 chars after trim) is REQUIRED. Every refusal writes nothing:
+
+| Case | Response (exact error text) |
+|---|---|
+| malformed `fork_of` | `400 {"ok":false,"error":"fork_of must be a \"vi-<12 hex>\" conversation id"}` |
+| `fork_of` combined with `continues` or `feedback_about` | `400 {"ok":false,"error":"fork_of cannot be combined with continues or feedback_about"}` |
+| `fork_title` without `fork_of` | `400 {"ok":false,"error":"fork_title requires fork_of"}` |
+| title not text of 1–60 chars after trim | `400 {"ok":false,"error":"fork_title must be text of 1 to 60 characters"}` |
+| parent unknown / not a ROOT / another tenant's / no visible turn | `404 {"ok":false,"error":"not found"}` |
+
+**Seed.** After `createTask` and BEFORE the route entry exists (routes.ts — routing never sees a fork without its seed): `seedForkConversation` (ledger.ts) writes lineage, the operator's title, and a copy of the parent's recap. Stamps: a title equal to the parent's verbatim keeps `title_updated_at` NULL (the fork's first answer may still give it its own name) and sets no `recap_refresh_at`; a different title stamps `title_updated_at` = now (the sticky gates then protect it like any operator rename) and sets `recap_refresh_at` = now. `recap_updated_at` stays NULL either way — the copied recap carries no stamp, so the first answer may rewrite it freely. `seedForkNotes` (thread-notes-store.ts) writes a lineage note FIRST — automatic, pinned, locked, carrying the parent's full-record lookup line (`Forked from: "<parent title>"` + the `lookupLine` text) — then copies the parent's active notes; a member tenant's lineage note carries her tenant-filtered lookup line. No seed writer moves `conversation_meta.updated_at` on an existing row (the needs-you freshness of `next_action`).
+
+**Routing.** pa `voice-inbox-typed-route-action.ts`: a fork ROOT takes its own arm BEFORE the keyword pin and the placement brain — it routes to the parent ROOT's `routed_to` (else the default place; a folded lane retargets to the chat bucket so the fork is placed, never failed), basis `fork` / `brain-fork` (the placement carry), and is NEVER given `--continues` — a join would merge the fork back into its parent. The lineage read is fail-open: only a ROOT consults `conversation_meta`, and a ledger older than v30 has no such column, so every task then reads "not a fork" and the pre-v30 path serves untouched.
+
+**Framing.** `FORK_TURN_CONTRACT` (byte-twin in `scripts/route_task.py` and `src/bridge-writer.ts`, pinned byte-equal by `sync-twins.test.ts`): the fork's FIRST turn is briefed from the PARENT and carries the fork framing; the `{work_contract}` slot keeps the standing work order. `route_text_max_for_framing` earns back `len(FORK_TURN_CONTRACT)` (conversation-briefing.ts, the same `ROUTE_TEXT_MAX` ceiling). The self-reroute hand-off folds the parent's lookup line into the framing. Later turns of a fork are ordinary turns — the lineage reaches them through the notes digest.
+
+**Detail payload.** `GET /conversations/:id` adds `fork: {conversationId, title}` (ledger.ts `forkRefOf`; `title` = the parent's CURRENT stored title, null when it has none) for a fork only, key absent otherwise; the public share never carries it.
+
+## Title rename + summary-line refresh (schema v30, 2026-12-07)
+
+**Rename.** `POST /api/v1/conversations/:id/title`, body `{"title"}` — the ONLY writer of an operator-given title (ledger.ts `renameConversation`). Tenant gate first: an unknown or another tenant's conversation answers `404 {"ok":false,"error":"not found"}` before any body work (the pin endpoint's order). Body: null or unparseable → `400 {"ok":false,"error":"invalid json"}`; title not text of 1–60 chars after trim → `400 {"ok":false,"error":"title must be text of 1 to 60 characters"}`; other methods → `405`. Success: `200 {ok, changed, title, summary_refresh: 'queued' | 'not-needed'}`. The title is written unconditionally and stamped `title_updated_at` = now — an explicit operator act, never worker churn to be damped; an unchanged title writes nothing; `summary_refresh: 'queued'` only when the conversation has a finished, visible turn (nothing finished = nothing to re-summarize), `'not-needed'` otherwise. `conversation_meta.updated_at` never moves on an existing row.
+
+**Summary-line refresh.** The notes engine's THIRD job (src/thread-notes-engine.ts; the model call is pa `notes-refresher.ts` `refreshConversationSummary`): it picks `recap_refresh_at` markers (`listPendingRecapRefreshes`, oldest first), makes ONE cheap tool-less call carrying the title, the current recap, the notes and the finished turns (a fresh fork: the PARENT's turns), and writes the new recap with `writeRefreshedRecap` — which bypasses the sticky gates on purpose (the rename is what made the old recap stale) — or keeps the current recap when the model answers `{"keep": true}`. A failed attempt defers the marker (`deferRecapRefresh`: `SUMMARY_RETRY_BASE_MS` = 60 s × attempt) and the job gives up after `SUMMARY_MAX_ATTEMPTS` = 3, leaving the old recap in place. It shares the notes jobs' in-flight bound and daily cap.

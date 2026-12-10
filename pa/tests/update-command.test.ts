@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'child_process';
 import { join } from 'path';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { exclusiveLockKey } from '../src/commands/run.js';
 import { updateCommand, type GitCallResult, type UpdateDeps } from '../src/commands/update.js';
 
@@ -400,6 +402,39 @@ describe('pa update', () => {
       assert.deepStrictEqual(r.out, ['UPDATE FROM merge LOCK-BUSY']);
       assert.strictEqual(calls.sync.length, 0);
       assert.strictEqual(calls.release.length, 0, 'a lock never taken is never released');
+    });
+
+    it('--from peers records a busy lock and a failed rebuild in the exchange state, and pages the rebuild', async () => {
+      const prevHome = process.env.PA_HOME;
+      const home = mkdtempSync(join(tmpdir(), 'update-peers-'));
+      process.env.PA_HOME = home;
+      try {
+        const gw = async () => ({ enabled: true, refs: REFS, flow: { machines: ['mac', 'windows'] } });
+        const statePath = join(home, 'flow', 'exchange-state.json');
+        const busy = fromDeps({ code: 0, lines: [] }, { gitWorkflowFn: gw, acquireLockFn: async () => false });
+        const r1 = await runUpdate(busy.deps, ['--from', 'peers']);
+        assert.strictEqual(r1.code, 9);
+        const st1 = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.strictEqual(st1.ok, false); assert.strictEqual(st1.word, 'LOCK-BUSY'); assert.match(String(st1.failingSince), /^\d{4}-/);
+        const pages: string[] = [];
+        const broken = fromDeps({ code: 0, lines: [`SYNC-IN DONE tip=${tip} recorded=0 merged=1`] }, {
+          gitWorkflowFn: gw, buildFn: async () => 1, pageFn: (p) => { pages.push(p.dedupKey); return true; },
+          shareFn: () => ({ ok: true, tip, err: '' }),
+        });
+        const r2 = await runUpdate(broken.deps, ['--from', 'peers']);
+        assert.strictEqual(r2.code, 1);
+        assert.ok(broken.calls.sync[0]!.includes('--peer'), 'the peer walk is flagged for sync-in');
+        assert.deepStrictEqual(pages, ['flow-exchange-build:mac']);
+        const st2 = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.strictEqual(st2.word, 'BUILD-FAILED'); assert.strictEqual(st2.failingSince, st1.failingSince, 'the failing stretch keeps its start');
+        const good = fromDeps({ code: 0, lines: [`SYNC-IN DONE tip=${tip} recorded=0 merged=1`] }, { gitWorkflowFn: gw, shareFn: () => ({ ok: true, tip, err: '' }) });
+        assert.strictEqual((await runUpdate(good.deps, ['--from', 'peers'])).code, 0);
+        const st3 = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.strictEqual(st3.ok, true); assert.strictEqual(st3.failingSince, null);
+      } finally {
+        if (prevHome === undefined) delete process.env.PA_HOME; else process.env.PA_HOME = prevHome;
+        rmSync(home, { recursive: true, force: true });
+      }
     });
 
     it('PA_GIT_WORKFLOW_LOCK_HELD=1 bypasses the lock (the lock holder is the caller)', async () => {

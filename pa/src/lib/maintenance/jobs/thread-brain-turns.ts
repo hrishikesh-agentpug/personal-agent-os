@@ -15,8 +15,9 @@
  * thread/selector arm is retired too: its source is the frozen conversation
  * archive (frozen 2026-11-14/15) — post-bot it emits no new turns and would
  * feed frozen telegram threads forever, bounded only by the retry cap. The
- * job still never writes a brain: the update-brain skill under
- * pa/docs/thread-brain-turn-contract.md advances the `covers=` stamp.
+ * job never rewrites a brain — it only SEEDS a minimal one when none exists;
+ * the update-brain skill under pa/docs/thread-brain-turn-contract.md advances
+ * the `covers=` stamp.
  *
  * Provenance: this job originally reused the platform's GLOBAL operator-idle
  * window (runWhen:'idle') as its trigger. That gate was removed by operator
@@ -27,10 +28,10 @@
  *
  * Loop guards (operator directive 2026-11-13, "avoid the infinite loop"),
  * kept through the retarget: (A) a thread whose topic-brains dir has NO
- * BRAIN.md is SKIPPED (reason 'no-brain-file'), not dispatched — brain
- * creation belongs to the nightly consolidation pass, and the hidden-turn
- * contract forbids the turn from creating a brain, so a brainless thread
- * would otherwise be a forever-candidate; (B) an in-process retry cap bounds
+ * BRAIN.md is NOT skipped — it is SEEDED a minimal brain on its first quiet
+ * pass (nothing else creates a lane brain: nightly consolidation ignores
+ * lane turns); a failed seed write spends no attempt; a `mergedInto`
+ * registry entry still skips; (B) an in-process retry cap bounds
  * dispatch attempts to 2 per (thread key, newest-turn timestamp) burst
  * (reason 'retry-cap' beyond that) because a failed brain turn's outcome is
  * invisible to this job. A dispatch-time 'already-running' skip (another
@@ -50,29 +51,32 @@
  * independently (the twin-regex pattern: one guard each side).
  *
  * Ordering invariant (WP-A's lesson carried into the funnel): the BRAIN.md
- * read happens BEFORE the lane read and before any lock interaction, so a
- * brainless thread never churns a lock row.
+ * read happens BEFORE the lane read and before any lock interaction; a
+ * brainless thread's seed is written only after every funnel gate passes.
  *
  * Idempotence with the central skill (INTAKE decision 9): both writers honour
  * the `covers=` stamp, so whichever covers to T first makes the other a no-op.
  *
- * The funnel is read-only; the only effect is the dispatch itself (whose
+ * The funnel itself writes nothing; its effects are the seed write (only
+ * for a brainless lane that passed every gate) and the dispatch (whose
  * executor never writes a lane store — the quiet clock stays honest by
  * construction). A broken read is a WARN, never a crash: this runs inside
  * the catchup maintenance lane, where a throw is a failed job.
  */
 
-import { readFile, readdir } from 'fs/promises';
-import { join } from 'path';
+import { mkdir, readFile, readdir, writeFile } from 'fs/promises';
+import { dirname, join } from 'path';
 import { paHome } from '../../../paths.js';
 import { log } from '../../log.js';
-import { PWA_INBOX_LANE_STORE_KEY_RE, routingKeyOfStoreKey } from '../../lane-engine/lane-key.js';
+import { PWA_INBOX_LANE_STORE_KEY_RE, routingKeyOfStoreKey, isMemberLaneStoreKey } from '../../lane-engine/lane-key.js';
 import {
   dispatchBrainTurn,
   parseBrainStamp,
   type BrainTurnInput,
   type BrainTurnOutcome,
 } from '../../thread-brain-dispatch.js';
+import { readTopicRegistry } from '../../topic-registry.js';
+import type { TopicRegistryEntry } from '../../topic-registry.js';
 import type { MaintenanceJob, MaintenanceJobContext, MaintenanceJobResult } from '../types.js';
 
 const MODULE = 'thread-brain-turns';
@@ -139,11 +143,32 @@ export interface ThreadBrainTurnsDeps {
   quietMsFn?: () => Promise<number>;
   /** Clock seam (ctx.now in production; no Date.now() in the job body). */
   nowFn?: () => Date;
+  /** Seed-write seam: create a minimal BRAIN.md for a brainless lane that
+   *  passed every funnel gate. Default mkdirs `dirname(path)` recursively
+   *  then writes `content` utf8 with flag 'wx' — the `wx` flag is the race
+   *  guard: a brain created by anyone else in the meantime is never
+   *  overwritten. An `EEXIST` rejection is not a failure (dispatch anyway);
+   *  any other rejection skips the pass for this lane without spending an
+   *  attempt. */
+  writeSeedFn?: (path: string, content: string) => Promise<void>;
+  /** Topic-registry seam (sync, fail-open): consulted for a brainless
+   *  OPERATOR lane only — `mergedInto` skips, a registry `name` titles the
+   *  seed. NEVER consulted for a member key. Default `readTopicRegistry`
+   *  (returns [] on a missing/corrupt file). */
+  readRegistryFn?: () => TopicRegistryEntry[];
 }
 
 // ---------------------------------------------------------------------------
 // Defaults — every one of them is the production implementation
 // ---------------------------------------------------------------------------
+
+/** Production seed write: mkdir the brain dir recursively, then exclusive-
+ *  create BRAIN.md (`flag: 'wx'` never overwrites a brain created in the
+ *  meantime). */
+async function writeSeedDefault(path: string, content: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, content, { encoding: 'utf8', flag: 'wx' });
+}
 
 /** Resolves the per-thread quiet window through the same config surface
  *  `loadResolvedIdleConfig` reads — dynamic import of config.js, the
@@ -230,6 +255,41 @@ function laneHasLiveRecord(raw: string): boolean {
   return false;
 }
 
+/** A dispatch candidate: the funnel output plus whether THIS pass must seed
+ *  a minimal brain first (`seed` is true only when BRAIN.md was missing). */
+interface Candidate extends BrainTurnInput {
+  seed: boolean;
+}
+
+/** The seeded `covers=` value: epoch, which the stamp parser reads as
+ *  covers=0 (stale) — the turn re-covers from the start. */
+const SEED_COVERS_ISO = '1970-01-01T00:00:00.000Z';
+
+/** Seed title, in this order: a member key → `Conversation <threadId>`
+ *  (never the registry — the WP-5 fence); an operator key with a registry
+ *  entry whose `name` trims non-empty AND whose `tenant` is undefined → that
+ *  trimmed name; otherwise `Conversation <threadId>`. */
+function seedTitleFor(key: string, readRegistryFn: () => TopicRegistryEntry[]): string {
+  const parts = splitTopicBrainDir(key);
+  const fallback = `Conversation ${parts?.threadId ?? key}`;
+  if (isMemberLaneStoreKey(key)) return fallback;
+  const entry = readRegistryFn().find((e) => e.key === key);
+  const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+  if (name.length > 0 && entry?.tenant === undefined) return name;
+  return fallback;
+}
+
+/** The minimal seeded brain: title line first, stamp second, one trailing
+ *  newline. `consolidated=` is the job's own clock; `covers=` is epoch. */
+function seedContent(title: string, nowMs: number): string {
+  return `# ${title}\n<!-- topic-brain: consolidated=${new Date(nowMs).toISOString()} covers=${SEED_COVERS_ISO} -->\n`;
+}
+
+/** The `threadId` recorded on a skippedThreads entry. */
+function threadIdOf(key: string): string {
+  return splitTopicBrainDir(key)?.threadId ?? key;
+}
+
 // ---------------------------------------------------------------------------
 // The pass
 // ---------------------------------------------------------------------------
@@ -242,15 +302,19 @@ export async function runThreadBrainTurns(
   const readFileFn = deps.readFileFn ?? ((p: string) => readFile(p, 'utf8'));
   const readdirFn = deps.readdirFn ?? ((p: string) => readdir(p));
   const dispatchBrainTurnFn = deps.dispatchBrainTurnFn ?? dispatchBrainTurn;
+  const writeSeedFn = deps.writeSeedFn ?? writeSeedDefault;
+  const readRegistryFn = deps.readRegistryFn ?? readTopicRegistry;
 
   const warnings: string[] = [];
   const warn = (message: string, context?: Record<string, unknown>): void => {
     warnings.push(message);
     log('warn', MODULE, message, context);
   };
+  /** Keys actually seeded this pass (always an array in the detail). */
+  const seeded: string[] = [];
   const result = (items: number, extra: Record<string, unknown> = {}): MaintenanceJobResult => ({
     touched: items,
-    detail: { items, ...(warnings.length > 0 ? { warnings } : {}), ...extra },
+    detail: { items, seeded, ...(warnings.length > 0 ? { warnings } : {}), ...extra },
   });
 
   // --- 1. the topic-brains dirs ------------------------------------------
@@ -269,7 +333,7 @@ export async function runThreadBrainTurns(
 
   // --- 2. the funnel (lane source only): stale covers, not folded, settled,
   //        and quiet for at least the quiet window → a dispatch candidate
-  const candidates: BrainTurnInput[] = [];
+  const candidates: Candidate[] = [];
   const skipped: Array<{ threadId: string; reason: string }> = [];
 
   let quietMs = DEFAULT_THREAD_QUIET_MS;
@@ -290,6 +354,7 @@ export async function runThreadBrainTurns(
     // interaction (WP-A's ordering lesson: a brainless thread must never
     // churn lock rows).
     let content: string;
+    let brainMissing = false;
     try {
       content = await readFileFn(join(brainsRoot, name, 'BRAIN.md'));
     } catch (err: any) {
@@ -298,22 +363,34 @@ export async function runThreadBrainTurns(
         skipped.push({ threadId: parts.threadId, reason: 'brain-unreadable' });
         continue;
       }
-      // Loop guard A (operator directive 2026-11-13): a missing BRAIN.md used
-      // to read as content='' → covers=0 → the thread was a candidate
-      // FOREVER, because the hidden-turn contract
-      // (pa/docs/thread-brain-turn-contract.md, "If BRAIN.md is missing or
-      // unreadable, change nothing") forbids the turn from seeding a brain —
-      // the stamp could never advance, so the thread re-candidated every
-      // pass. Brain creation belongs to the nightly consolidation pass; this
-      // job skips brainless threads the same way it skips unreadable ones.
-      skipped.push({ threadId: parts.threadId, reason: 'no-brain-file' });
-      continue;
+      // Guard A reworked (2026-12-05): a missing BRAIN.md is NOT skipped —
+      // it becomes a SEED candidate. The trigger seeds a minimal brain on
+      // this first quiet pass because no other path creates a lane brain
+      // (nightly consolidation ignores lane turns); a failed seed write
+      // spends no attempt; a `mergedInto` registry entry still skips.
+      brainMissing = true;
+      content = '';
     }
 
-    const stamp = parseBrainStamp(content);
+    const stamp = brainMissing
+      ? { coversMs: 0, covers: '', foldedInto: null }
+      : parseBrainStamp(content);
     if (stamp.foldedInto !== null) {
       skipped.push({ threadId: parts.threadId, reason: `folded-into:${stamp.foldedInto}` });
       continue;
+    }
+
+    // Merged lanes: only a brainless OPERATOR lane consults the registry
+    // (member keys NEVER do — the WP-5 fence: the operator's registry row
+    // must not surface in a member lane). A registry lane merged away is
+    // never seeded.
+    if (brainMissing && !isMemberLaneStoreKey(name)) {
+      const entry = readRegistryFn().find((e) => e.key === name);
+      const mergedInto = typeof entry?.mergedInto === 'string' && entry.mergedInto.length > 0 ? entry.mergedInto : null;
+      if (mergedInto !== null) {
+        skipped.push({ threadId: parts.threadId, reason: `merged-into:${mergedInto}` });
+        continue;
+      }
     }
 
     // The lane read (fail-open): no lane store file = the lane never produced
@@ -368,23 +445,62 @@ export async function runThreadBrainTurns(
       continue;
     }
 
-    candidates.push({ key: name, coversMs: stamp.coversMs, turnTsMs: newest.tsMs });
+    candidates.push({ key: name, coversMs: stamp.coversMs, turnTsMs: newest.tsMs, seed: brainMissing });
   }
 
-  // --- 3. dispatch, oldest brain first, in parallel -----------------------
+  // --- 3. seed brainless lanes, then dispatch, oldest brain first, in parallel
   candidates.sort((a, b) => a.coversMs - b.coversMs);
   const take = candidates.slice(0, MAX_DISPATCHES_PER_PASS);
   const dispatches: BrainTurnOutcome[] = [];
+  /** Dispatches that finished ok but did NOT advance the covers stamp. */
+  const stalled: string[] = [];
   let dispatched = 0;
+  // Phase A — seed every seeded candidate first (parallel); a failed seed
+  // write spends no attempt and removes ONLY that lane from dispatch.
+  const seedFailed = new Set<string>();
   await Promise.all(
     take.map(async (c) => {
+      if (!c.seed) return;
+      // Seed before dispatch: a minimal brain for a brainless lane, written
+      // only after EVERY funnel gate passed. `wx` is the race guard.
+      const brainPath = join(brainsRoot, c.key, 'BRAIN.md');
+      const content = seedContent(seedTitleFor(c.key, readRegistryFn), nowMs);
       try {
-        const out = await dispatchBrainTurnFn(c);
+        await writeSeedFn(brainPath, content);
+        seeded.push(c.key);
+      } catch (err: any) {
+        if (err?.code === 'EEXIST' || String(err?.message ?? err).includes('EEXIST')) {
+          // Someone created the brain in the meantime — dispatch anyway.
+          log('debug', MODULE, 'seed target already exists — dispatching without seeding', { key: c.key });
+        } else {
+          // NOTHING was attempted — no dispatch, no retry-cap spend; the
+          // next pass retries.
+          warn(`seed write failed for ${c.key} (${err?.message ?? String(err)})`);
+          skipped.push({ threadId: threadIdOf(c.key), reason: 'seed-write-failed' });
+          seedFailed.add(c.key);
+        }
+      }
+    }),
+  );
+
+  // Phase B — dispatch, oldest brain first, in parallel (take order).
+  const dispatchable = take.filter((c) => !seedFailed.has(c.key));
+  await Promise.all(
+    dispatchable.map(async (c) => {
+      try {
+        const out = await dispatchBrainTurnFn({ key: c.key, turnTsMs: c.turnTsMs, coversMs: c.coversMs });
         dispatches.push(out);
         if (out.mode !== 'skipped') {
           dispatched += 1;
         } else {
           log('info', MODULE, 'dispatch skipped for this thread', { key: c.key, reason: out.reason ?? 'unknown' });
+        }
+        // Stall visibility (no behaviour change): a finished, ok turn that
+        // did not advance the covers stamp past where it started. The
+        // attempt still counts against the retry cap.
+        if (out.mode !== 'skipped' && out.ok === true && out.coversAfterMs !== undefined && out.coversAfterMs <= c.coversMs) {
+          warn('brain turn finished without advancing the covers stamp', { key: c.key });
+          stalled.push(c.key);
         }
       } catch (err: any) {
         warn(`dispatch failed for ${c.key} (${err?.message ?? String(err)})`);
@@ -414,6 +530,7 @@ export async function runThreadBrainTurns(
   return result(dispatched, {
     dispatches,
     laneConsidered,
+    ...(stalled.length > 0 ? { stalled } : {}),
     ...(skipped.length > 0 ? { skippedThreads: skipped } : {}),
   });
 }
@@ -427,7 +544,10 @@ export const threadBrainTurnsJob: MaintenanceJob = {
     'dispatches (not enqueues) one hidden brain turn per `0_<seq>` lane (or member-suffixed `0_<seq>.t-<id>` ' +
     'store key — WP-10, 2026-11-18: member lanes consolidate into HER brain dir) whose BRAIN.md covers= stamp ' +
     'lags its newest lane turn AND whose newest turn is at least the quiet window old (15 min default; cap 5 ' +
-    'per pass, oldest covers first, in parallel). Since 2026-11-17 the dispatch runs through ' +
+    'per pass, oldest covers first, in parallel). A lane with no brain is seeded on its first quiet pass ' +
+    '(a minimal BRAIN.md — title from the topic registry for operator lanes, `Conversation <n>` for member ' +
+    'lanes, covers at epoch) and dispatched; a failed seed write spends no attempt; merged-into registry lanes ' +
+    'are skipped. Since 2026-11-17 the dispatch runs through ' +
     'lib/thread-brain-dispatch.ts — an in-session continuation of the captured CLI session, ' +
     'fresh-with-briefing fallback, 20-min bound, blackboard-locked per key; the topic-task brain carrier is ' +
     'retired (2026-11-17). ' +

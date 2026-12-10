@@ -37,25 +37,17 @@ python "<repo>/projects/pa-maintenance/scripts/brain_recheck_scan.py"
 Exit code is always 0 (findings are data, not failure). Overrides for tests:
 `--repo-root`, `--memory-dir`, `--skills-dir`, `--today`.
 
-## `scripts/rate_limit_digest.py`
+## `scripts/rate_limit_digest.py` and `scripts/rate_limit_parser_heal.py`
 
-Backs the `rate-limit-retrospective` skill (hourly). Reads
-`~/.pa/rate-limit-unparseable.jsonl`, reports only lines that have never been
-reported before (byte-free line-index cursor in
-`~/.pa/rate-limit-retrospective-cursor.json`), groups them by worker+reason,
-and prints `NO_OUTPUT` when there is nothing new.
+The rate-limit retrospective, run daily by the `rate-limit-interpreter` maintenance job, its only consumer. It reads the lines of `$PA_HOME/rate-limit-unparseable.jsonl` added since its line-index cursor (`$PA_HOME/rate-limit-retrospective-cursor.json`), at most 150 a run. Each new miss is replayed through the current compiled classifier at its own timestamp, with its session evidence, inside a throwaway PA_HOME. A miss the classifier now handles, and noise such as proxy banners, is consumed silently.
 
-Replaces: an LLM filtering "entries within the last 65 minutes", which
-triple-reported the audit window's single real event; and 106 gemini spawns
-(~288 minutes) for that one event. The whole skill is now `cmd:`-based — no LLM
-is invoked at all, on any run.
+A real gap is grouped by signature (worker, reason and normalized text) under the cursor's `retrospective` key. One fix request per signature lands in `$PA_HOME/logs/rate-limit-retrospective/`, and `rate_limit_parser_heal.py fix` runs detached. A templated time-hint shape is healed in place; anything else goes to the code-fixer (`attemptCodeFix`) with a generated brief. The next run replays each pending signature again: a fixed one is dropped and a broken one is retried. The script prints `NO_OUTPUT` unless a signature's fix or the replay itself has failed on two consecutive runs; then it prints one plain line.
 
 ```
 python "<repo>/projects/pa-maintenance/scripts/rate_limit_digest.py"
 ```
 
-Overrides for tests: `--file`, `--cursor`, `--now`, `--no-advance`,
-`--first-run-window-hours`.
+Overrides for tests: `--file`, `--cursor`, `--now`, `--no-advance` (a dry run: verdict counts on stderr, nothing written), `--first-run-window-hours`.
 
 ## `scripts/worker_capability_scan.py`
 

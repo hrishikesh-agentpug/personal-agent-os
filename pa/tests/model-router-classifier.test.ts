@@ -573,6 +573,21 @@ describe('classifyNeeds — resume ask + operator steer pick (WP-A, §0.1)', () 
     );
   });
 
+  it('P1: an empty or absent progress log leaves the request byte-identical', async () => {
+    const seenWith: TypeSafeRequest[] = [];
+    const seenWithout: TypeSafeRequest[] = [];
+    await classifyNeeds({
+      ...base, currentInflight: INFLIGHT, progressLog: [],
+      ask: (req, o) => { seenWith.push(req); return extAsk({})(req, o); },
+    });
+    await classifyNeeds({
+      ...base, currentInflight: INFLIGHT,
+      ask: (req, o) => { seenWithout.push(req); return extAsk({})(req, o); },
+    });
+    assert.equal(seenWith.length, 1);
+    assert.equal(JSON.stringify(seenWith[0]), JSON.stringify(seenWithout[0]));
+  });
+
   it('classifyNeeds (the plain variant) accepts resumeAsk + operatorSteerPick through the passthrough type', async () => {
     const got = await classifyNeeds({
       ...base,

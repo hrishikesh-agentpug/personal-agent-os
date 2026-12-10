@@ -11,8 +11,18 @@
  *   - the pinned `--model` decides the pool (gemini-* → gemini, else 3p);
  *   - a pool that just answered RESOURCE_EXHAUSTED is marked dead for 15
  *     minutes in `<PA_HOME>/agy-model-health.json`;
+ *   - a pool's fallback default comes from the LIVE roster in
+ *     `<PA_HOME>/model-catalog.json`, never a hardcoded name — a family the
+ *     CLI no longer offers is UNUSABLE, not a fallback target (2026-12-04
+ *     incident: the hardcoded `claude-sonnet-4-6` had been retired, so every
+ *     spent-gemini dispatch swapped to it and died on "invalid model
+ *     selection" — a plain crash pa never classified as a quota wall, so no
+ *     cooldown was ever recorded and the same dead dispatch replayed forever);
  *   - if the pinned pool is dead and the other one is alive, the model is
  *     swapped BEFORE the attempt (never waste a dispatch on a known-dead pool);
+ *   - when NO pool can answer, the router reports the provider quota wall
+ *     (`RESOURCE_EXHAUSTED` + `QUOTA_EXHAUSTED` retry delay) instead of
+ *     spawning a doomed attempt, so pa benches the worker until its reset;
  *   - an instant quota failure falls back ONCE to the other pool's default,
  *     so pa sees a normal successful turn instead of a dead worker.
  *
@@ -33,9 +43,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const GEMINI_POOL_DEFAULT = 'gemini-3.8-flash-high';
-const THREEP_POOL_DEFAULT = 'claude-sonnet-4-6';
 const COOLDOWN_DEFAULT_MS = 15 * 60 * 1000;
+// Retry delay pa caps at 1440 min (rate-limits-gemini Rule 4): a longer reset
+// is re-proven by the next dispatch, which is the point — never a guessed
+// window, always the provider's own reset.
+const MAX_BENCH_MS = 1440 * 60 * 1000;
 // The shim's location is deployment-specific: AGY_SHIM_PATH (env or config)
 // names the operator-owned shim; PATH lookup is the fallback and runs ONLY
 // when the configured location has no file.
@@ -52,6 +64,10 @@ const HEALTH = path.join(PA_HOME, 'agy-model-health.json');
 // three-minute rejection before the health mark exists.
 const QUOTA = path.join(PA_HOME, 'quota-state', 'agy.json');
 const QUOTA_FRESH_MS = 60 * 60 * 1000;
+// The same catalog the router and the Models page read. It is the ONLY source
+// of a pool's fallback model: a hardcoded name outlives its roster and turns
+// every pool swap into "invalid model selection" (2026-12-04).
+const CATALOG = path.join(PA_HOME, 'model-catalog.json');
 
 // pa kills a silent worker at 120 s (first output) and 300 s (idle); a real
 // agent turn can run for an hour, so the buffer must never look silent.
@@ -87,8 +103,30 @@ function otherPool(pool) {
   return pool === 'gemini' ? '3p' : 'gemini';
 }
 
-function poolDefault(pool) {
-  return pool === 'gemini' ? GEMINI_POOL_DEFAULT : THREEP_POOL_DEFAULT;
+/** Live models per pool from the catalog, or undefined when the roster is
+ *  unknown (missing/unreadable/stale catalog). Undefined means "do not gate":
+ *  an unreadable catalog must never take a pool out on its own. */
+function livePools() {
+  let live;
+  try {
+    live = JSON.parse(fs.readFileSync(CATALOG, 'utf8')).workers.agy.live;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(live) || live.length === 0) return undefined;
+  const out = { gemini: [], '3p': [] };
+  for (const id of live) {
+    const pool = poolOf(id);
+    if (pool !== undefined) out[pool].push(id);
+  }
+  return out;
+}
+
+/** The pool's fallback model: the first LIVE model of that family. Undefined
+ *  when the CLI no longer offers the family — there is nothing to swap to. */
+function poolDefault(live, pool) {
+  const ids = live && live[pool];
+  return Array.isArray(ids) && ids.length > 0 ? ids[0] : undefined;
 }
 
 // ── health ──────────────────────────────────────────────────────────────────
@@ -184,18 +222,52 @@ function quotaPools(nowMs) {
   );
   if (live.length === 0) return undefined;
   if (live.some((w) => w.pool !== 'gemini' && w.pool !== '3p')) return undefined;
-  const out = { gemini: 0, '3p': 0 };
+  // Only pools the provider actually reports a window for. A family with no
+  // window is UNKNOWN, never "0% used": the old zero default is what let a
+  // retired family read as a healthy fallback target.
+  const out = {};
   for (const w of live) {
-    if (typeof w.usedPct === 'number') out[w.pool] = Math.max(out[w.pool], w.usedPct);
+    if (typeof w.usedPct !== 'number') continue;
+    const prev = out[w.pool];
+    if (!prev || w.usedPct > prev.usedPct) {
+      out[w.pool] = { usedPct: w.usedPct, resetsAt: typeof w.resetsAt === 'string' ? w.resetsAt : null };
+    }
   }
-  return out;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** A pool is usable when its own health mark has expired AND the measured
- *  quota does not already show it spent. */
-function poolUsable(health, pool, quota) {
+function quotaUsed(quota, pool) {
+  const entry = quota && quota[pool];
+  return entry && typeof entry.usedPct === 'number' ? entry.usedPct : undefined;
+}
+
+/** A pool is usable when it still HAS a live model, its own health mark has
+ *  expired, AND the measured quota does not already show it spent. */
+function poolUsable(health, pool, quota, live) {
+  if (live !== undefined && (live[pool] === undefined || live[pool].length === 0)) return false;
   if (!isAlive(health, pool)) return false;
-  return !(quota && typeof quota[pool] === 'number' && quota[pool] >= 100);
+  const used = quotaUsed(quota, pool);
+  return !(typeof used === 'number' && used >= 100);
+}
+
+/** Provider-stated ms until a pool's window resets, capped at pa's 1440-min
+ *  bench ceiling. Undefined when no live window names a reset. */
+function poolResetMs(quota, pool, nowMs) {
+  const entry = quota && quota[pool];
+  if (!entry || typeof entry.resetsAt !== 'string') return undefined;
+  const at = Date.parse(entry.resetsAt);
+  if (!Number.isFinite(at) || at <= nowMs) return undefined;
+  return Math.min(at - nowMs, MAX_BENCH_MS);
+}
+
+/** The quota wall pa must see when no pool can answer: the gemini-stderr JSON
+ *  shape Rule 4 of rate-limits-gemini classifies as `quota-exhausted` with the
+ *  provider's own retry delay (no terminal account alert). */
+function quotaWallText(quota, pool, nowMs) {
+  const resetsMs = poolResetMs(quota, pool, nowMs) ?? poolResetMs(quota, otherPool(pool), nowMs) ?? MAX_BENCH_MS;
+  const resetIso = new Date(nowMs + resetsMs).toISOString();
+  return `RESOURCE_EXHAUSTED: no Antigravity pool can answer — ${pool} spent until ${resetIso}, ${otherPool(pool)} unavailable\n`
+    + `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"QUOTA_EXHAUSTED","retryDelayMs":"${resetsMs}"}]}}\n`;
 }
 
 // ── argv ────────────────────────────────────────────────────────────────────
@@ -360,18 +432,30 @@ function looksLikeQuota(result) {
 // ── main ────────────────────────────────────────────────────────────────────
 
 (async () => {
+  const nowMs = Date.now();
   const { args, pin } = stripModel(process.argv.slice(2));
   const health = readHealth();
-  const quota = quotaPools(Date.now());
+  const quota = quotaPools(nowMs);
+  const live = livePools();
 
   let model = pin;
   if (model !== undefined) {
     const pool = poolOf(model);
-    const other = otherPool(pool);
-    if (pool !== undefined && !poolUsable(health, pool, quota) && poolUsable(health, other, quota)) {
-      // Pre-empt: the pinned family is spent or known-dead, the other one is
-      // not. Cheaper than discovering it with a rejected dispatch.
-      model = poolDefault(other);
+    if (pool !== undefined) {
+      const other = otherPool(pool);
+      const poolOk = poolUsable(health, pool, quota, live);
+      const otherOk = poolUsable(health, other, quota, live);
+      if (!poolOk && otherOk) {
+        // Pre-empt: the pinned family is spent or known-dead, the other one is
+        // not. Cheaper than discovering it with a rejected dispatch.
+        model = poolDefault(live, other) ?? model;
+      } else if (!poolOk && !otherOk) {
+        // No family can answer. Report the provider's quota wall instead of
+        // spawning a doomed attempt: pa then benches this worker until the
+        // reset, rather than replaying the same dead dispatch on every turn.
+        process.stderr.write(quotaWallText(quota, pool, nowMs));
+        process.exit(1);
+      }
     }
   }
 
@@ -405,7 +489,13 @@ function looksLikeQuota(result) {
     }
     truncateTee();
     const targetPool = otherPool(failedPool);
-    const fallbackCode = await runThrough(withModel(args, poolDefault(targetPool)));
+    const targetModel = poolDefault(live, targetPool);
+    if (targetModel === undefined) {
+      // The other family has no live model: nothing to fall through to.
+      replay(first);
+      process.exit(1);
+    }
+    const fallbackCode = await runThrough(withModel(args, targetModel));
     if (fallbackCode === 0) {
       markAlive(health, targetPool);
       writeHealth(health);
@@ -431,9 +521,14 @@ function looksLikeQuota(result) {
   if (failedPool === undefined) {
     // No pinned model, so nothing tells us which family ran: fall back to the
     // healthier family's default without marking either pool dead.
-    const targetPool = poolUsable(health, 'gemini', quota) || !poolUsable(health, '3p', quota) ? 'gemini' : '3p';
+    const targetPool = poolUsable(health, 'gemini', quota, live) || !poolUsable(health, '3p', quota, live) ? 'gemini' : '3p';
+    const targetModel = poolDefault(live, targetPool);
     truncateTee();
-    process.exit(await runThrough(withModel(args, poolDefault(targetPool))));
+    if (targetModel === undefined) {
+      replay(first);
+      process.exit(1);
+    }
+    process.exit(await runThrough(withModel(args, targetModel)));
   }
 
   markDead(health, failedPool, `${first.out}\n${first.err}`);
@@ -441,7 +536,12 @@ function looksLikeQuota(result) {
 
   const targetPool = otherPool(failedPool);
   truncateTee();
-  const fallbackCode = await runThrough(withModel(args, poolDefault(targetPool)));
+  const targetModel = poolDefault(live, targetPool);
+  if (targetModel === undefined) {
+    replay(first);
+    process.exit(1);
+  }
+  const fallbackCode = await runThrough(withModel(args, targetModel));
   if (fallbackCode === 0) {
     markAlive(health, targetPool);
     writeHealth(health);

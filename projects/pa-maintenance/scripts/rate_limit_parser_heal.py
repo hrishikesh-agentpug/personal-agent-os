@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Automatic parser self-heal for rate-limit phrasings (operator directive
-2026-09-13: "make the fix automatic").
+"""Automatic fixer for rate-limit classifier gaps (operator directive
+2026-09-13: "make the fix automatic"; extended 2026-12-09).
 
-Invoked by rate_limit_digest.py when the hourly retrospective sees a cluster
-of >= 2 'time-hint-unparsed' entries of the same shape. For each cluster:
+Launched detached by rate_limit_digest.py (`launch_fixer`) with one request
+file per gap signature; `main_cli` (`fix <request.json> ...`) routes each:
 
-  1. Pre-parse probe: the specimen is run through the repo's OWN compiled
-     parser (pa/dist via `node -e require(...)` — deterministic, no LLM). If
-     it already classifies as a stated window, the shape is consumed and no
-     heal is attempted (this is what keeps already-implemented shapes from
-     regenerating duplicates).
-  2. Template match against SHAPE_LIBRARY below. No fit -> report for manual
-     fix (the digest prints it; the existing behavior).
-  3. Generative shapes: insert the template's parser case into
-     rate-limits-claude.ts's extractMinutesFromText (anchored string surgery,
-     refused when the target file carries an uncommitted diff) and append a
-     fixture test with the verbatim specimen to
-     pa/tests/rate-limits-auto-healed.test.ts (append-only, never surgery
-     into hand-written tests).
-  4. Build + scoped test through the repo's own gates (npm run build, then
-     the machine testlock + `npm test --`). Green -> pathspec commit and the
-     cluster is recorded as consumed in the retrospective cursor
-     (`healedClusters`). Red -> both edits reverted, reported for manual fix.
+  * Template route - a `time-hint-unparsed` specimen that fits a generative
+    SHAPE_LIBRARY shape goes to `heal_cluster`:
+      1. Pre-parse probe: the specimen is run through the repo's OWN compiled
+         parser (pa/dist via `node -e require(...)`). If it already
+         classifies as a stated window, nothing is generated.
+      2. Generative shapes: insert the template's parser case into
+         rate-limits-claude.ts's extractMinutesFromText (anchored string
+         surgery, refused when the target file carries an uncommitted diff)
+         and append a fixture test with the verbatim specimen to
+         pa/tests/rate-limits-auto-healed.test.ts (append-only).
+      3. Build + scoped test through the repo's own gates. Green -> pathspec
+         commit. Red -> both edits reverted.
+  * Code-fixer route - anything else goes through
+    pa/dist/src/lib/rate-limit-autofix.js to the existing autonomous code-fixer
+    (`attemptCodeFix`) with a generated brief.
+
+Either route writes `<request>.outcome.json` beside the request; the digest's
+next run replays the specimen to decide whether the fix worked.
 
 All string surgery targets are files this script owns at heal time; it
 refuses to run when either target file is dirty with someone else's work.
@@ -32,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -120,19 +122,6 @@ def classify_shape(raw: str) -> str | None:
         if shape["candidate"].search(raw or ""):
             return shape["name"]
     return None
-
-
-def cluster_time_hint_entries(entries: list[dict]) -> dict[str, list[dict]]:
-    """time-hint-unparsed entries grouped by template shape; clusters only."""
-    clusters: dict[str, list[dict]] = {}
-    for e in entries:
-        if str(e.get("reason") or "") != "time-hint-unparsed":
-            continue
-        shape = classify_shape(str(e.get("raw") or ""))
-        if shape is None:
-            continue
-        clusters.setdefault(shape, []).append(e)
-    return {s: es for s, es in clusters.items() if len(es) >= 2}
 
 
 def _read_preserved(path: Path) -> str:
@@ -339,62 +328,94 @@ def _dirty_files() -> list[str]:
     return [ln for ln in proc.stdout.splitlines() if ln.strip()]
 
 
-def load_healed(cursor_path: Path) -> list[dict]:
-    if not cursor_path.exists():
-        return []
+AUTOFIX_DIST = REPO_ROOT / "pa" / "dist" / "src" / "lib" / "rate-limit-autofix.js"
+AUTOFIX_TIMEOUT_S = 3 * 3600 + 300
+AUTOFIX_JS = ("require(process.argv[1]).runRateLimitAutofixCli(process.argv[2]).then("
+              "()=>process.exit(0),e=>{console.error(String(e&&e.stack||e));process.exit(1)})")
+
+
+def outcome_path_for(request_path: Path) -> Path:
+    name = request_path.name[:-5] if request_path.name.endswith(".json") else request_path.name
+    return request_path.with_name(name + ".outcome.json")
+
+
+def write_outcome(request_path: Path, outcome: str, reason: str = "", commit: str | None = None) -> None:
+    path = outcome_path_for(request_path)
+    body = {"outcome": outcome, "reason": (reason or "")[-2000:], "commitHash": commit,
+            "at": datetime.now(timezone.utc).isoformat()}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(body), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def template_shape_for(req: dict) -> str | None:
+    """A generative SHAPE_LIBRARY shape for a time-hint-unparsed specimen, else None."""
+    if req.get("missReason") != "time-hint-unparsed":
+        return None
+    name = classify_shape(str(req.get("specimen") or ""))
+    shape = next((s for s in SHAPE_LIBRARY if s["name"] == name), None)
+    return name if shape and not shape["covered"] and shape["ts_case"] else None
+
+
+def run_fix_request(request_path: Path) -> dict:
     try:
-        data = json.loads(cursor_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return []
-    healed = data.get("healedClusters") if isinstance(data, dict) else None
-    return healed if isinstance(healed, list) else []
+        req = json.loads(request_path.read_text(encoding="utf-8"))
+        if not isinstance(req, dict):
+            raise ValueError("request is not an object")
+    except (OSError, ValueError) as exc:
+        write_outcome(request_path, "error", f"unreadable request: {exc}")
+        return {"outcome": "error"}
+    shape = template_shape_for(req)
+    if shape:
+        result = heal_cluster(shape, str(req.get("specimen") or ""), datetime.now(timezone.utc))
+        write_outcome(request_path, result["status"], result.get("detail", ""), result.get("commit"))
+        return {"outcome": result["status"]}
+    try:
+        proc = subprocess.run(
+            [shutil.which("node") or "node", "-e", AUTOFIX_JS, str(AUTOFIX_DIST), str(request_path)],
+            capture_output=True, text=True, timeout=AUTOFIX_TIMEOUT_S, cwd=str(REPO_ROOT))
+        tail = ((proc.stderr or "") or (proc.stdout or "")).strip()[-400:]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc, tail = None, type(exc).__name__
+    out_path = outcome_path_for(request_path)
+    if not out_path.exists():
+        write_outcome(request_path, "error", tail or "autofix exited without an outcome")
+    try:
+        return json.loads(out_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"outcome": "error"}
 
 
-def record_healed(cursor_path: Path, outcome: dict, now: datetime) -> None:
-    data: dict = {}
-    if cursor_path.exists():
-        try:
-            data = json.loads(cursor_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {}
-        except (json.JSONDecodeError, OSError):
-            data = {}
-    healed = data.get("healedClusters")
-    if not isinstance(healed, list):
-        healed = []
-    healed.append({
-        "shape": outcome["shape"],
-        "specimen": outcome["specimen"],
-        "status": outcome["status"],
-        "commit": outcome.get("commit"),
-        "at": now.isoformat(),
-    })
-    data["healedClusters"] = healed
-    data["updatedAt"] = now.isoformat()
-    tmp = cursor_path.with_suffix(cursor_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, cursor_path)
+def launch_fixer(request_paths: list) -> int:
+    """Start a detached `fix` run for these requests and return its pid; never waits."""
+    request_paths = [Path(p) for p in request_paths]
+    log_fh = open(request_paths[0].parent / "autofix.log", "a", encoding="utf-8")
+    if sys.platform == "win32":
+        detach = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        detach = {"start_new_session": True}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "fix", *map(str, request_paths)],
+            stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+            cwd=str(REPO_ROOT), close_fds=True, **detach)
+    finally:
+        log_fh.close()
+    return proc.pid
 
 
-def heal_clusters(entries: list[dict], cursor_path: Path, now: datetime, runner=None) -> list[str]:
-    """Entry point the digest calls with its newly selected entries. Returns
-    human-readable outcome lines for the report."""
-    lines: list[str] = []
-    healed = {(h.get("specimen"), h.get("shape")) for h in load_healed(cursor_path)}
-    for shape_name, cluster in cluster_time_hint_entries(entries).items():
-        specimen = str(cluster[0].get("raw") or "")
-        if (specimen_ref(specimen), shape_name) in healed:
-            continue
-        outcome = heal_cluster(shape_name, specimen, now, runner=runner)
-        record_healed(cursor_path, outcome, now)
-        if outcome["status"] == "healed":
-            lines.append(f"🔧 self-healed `{outcome['shape']}` → commit `{outcome.get('commit')}` (specimen {outcome['specimen']})")
-        else:
-            detail = f" — {outcome['detail']}" if outcome.get("detail") else ""
-            lines.append(f"⚠️ self-heal `{outcome['status']}` for `{outcome['shape']}` (specimen {outcome['specimen']}){detail} — manual fix needed")
-    return lines
+def main_cli(argv: list) -> int:
+    if len(argv) >= 2 and argv[0] == "fix":
+        for raw in argv[1:]:
+            path = Path(raw)
+            try:
+                run_fix_request(path)
+            except Exception as exc:  # noqa: BLE001 - one bad request never stops the rest
+                write_outcome(path, "error", repr(exc)[:400])
+        return 0
+    print("usage: rate_limit_parser_heal.py fix <request.json> [...]", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
-    print("Invoked via rate_limit_digest.py; no standalone CLI.", file=sys.stderr)
-    sys.exit(2)
+    sys.exit(main_cli(sys.argv[1:]))

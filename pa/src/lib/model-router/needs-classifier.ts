@@ -30,6 +30,12 @@ const VALID_TIERS = new Set<string>(TIER_VALUES);
 const DEFAULT_TOPIC_MAX_CHARS = 300;
 
 // §1.2 prompt-assembly caps (model_router.placement.*).
+/** D5 (operator, 2026-12-09): joins the steer_wait instructions ONLY when a
+ *  non-empty progress log rides the ask — the C1c literal stays exact otherwise. */
+export const STEER_WAIT_PROGRESS_RULE =
+  'progress_log lists what the running turn has done so far, oldest first. When this turn asks for more or ' +
+  'harder work than progress_log shows the running turn doing, or contradicts it, answer steer so the turn is ' +
+  're-routed; otherwise answer wait.';
 export const DEFAULT_GOAL_CHARS = 80;
 export const DEFAULT_SECTION_CHARS = 2400;
 const INFLIGHT_VIEW_MAX = 3;
@@ -217,6 +223,8 @@ export async function classifyNeedsDetailed(input: {
   union?: UnionPlacementInput;
   /** When non-empty, adds the steer_wait question (§1.1). */
   currentInflight?: InflightRunView[];
+  /** D4 (2026-12-09): the running turn's newest work-step progress lines, oldest first. */
+  progressLog?: readonly string[];
   /** Distinct table workers (config order); when present and non-empty,
    *  adds the chain question (§1.1). */
   chainWorkers?: string[];
@@ -270,6 +278,7 @@ export async function classifyNeedsDetailed(input: {
       section = section.slice(0, -1);
       truncated = true;
     }
+    const progressLog = (input.progressLog ?? []).filter((l) => typeof l === 'string' && l.trim() !== '');
     const inflight = (input.currentInflight ?? []).slice(0, INFLIGHT_VIEW_MAX).map((r) => ({
       id: String(r.id),
       title: capStr(r.title, INFLIGHT_TITLE_CHARS),
@@ -315,6 +324,7 @@ export async function classifyNeedsDetailed(input: {
         topic_description: capStr(input.topic.description, topicMax),
         ...(hasCandidates ? { candidates: section } : {}),
         ...(inflight.length > 0 ? { current_inflight: inflight } : {}),
+        ...(progressLog.length > 0 ? { progress_log: [...progressLog] } : {}),
         ...(hasUnion ? { conversations: unionConvs, areas: unionAreas } : {}),
         // §0.1: each ask block adds its questions/state ONLY when supplied
         // (the candidates/currentInflight/chainWorkers pattern).
@@ -471,7 +481,8 @@ export async function classifyNeedsDetailed(input: {
                 type: 'choice' as const,
                 instructions:
                   'A run is IN FLIGHT in this conversation. steer = interrupt it and apply this turn as the ' +
-                  'correction now; wait = queue this turn behind the in-flight run. Both errors are bounded.',
+                  'correction now; wait = queue this turn behind the in-flight run. Both errors are bounded.' +
+                  (progressLog.length > 0 ? ` ${STEER_WAIT_PROGRESS_RULE}` : ''),
                 criteria: {
                   steer: {
                     what: 'the new turn corrects or supersedes the in-flight work',
@@ -756,6 +767,7 @@ export async function classifyNeeds(input: {
   candidates?: PlacementCandidateView[];
   union?: UnionPlacementInput;
   currentInflight?: InflightRunView[];
+  progressLog?: readonly string[];
   chainWorkers?: string[];
   resumeAsk?: ResumeAsk;
   operatorSteerPick?: OperatorSteerPick;

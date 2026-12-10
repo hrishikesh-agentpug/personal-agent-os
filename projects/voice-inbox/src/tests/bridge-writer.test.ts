@@ -16,9 +16,12 @@ import {
   buildAnswerPointerText,
   buildDeviceSegment,
   buildFeedbackFraming,
+  buildForkFraming,
   buildTargetInjectionText,
   FEEDBACK_TURN_CONTRACT,
+  FORK_TURN_CONTRACT,
   isFeedbackShapedText,
+  WORK_CONTRACT,
   registerRouteQueueKick,
 } from '../bridge-writer.js';
 import { readTopics } from '../routes.js';
@@ -541,6 +544,77 @@ describe('feedback framing (2026-09-13)', () => {
       /Renew my passport appointment\. \[Voice[^\]\n]*vi-[0-9a-f]{12}[^\]\n]*operator feedback/i.test(bracketed),
       true,
       bracketed
+    );
+  });
+});
+
+describe('fork framing (schema v30, 2026-12-07)', () => {
+  const REPO = '<repo>';
+  const BASE = {
+    taskId: 'vi-0123456789ab',
+    requestText: 'Renew my passport appointment',
+    reason: 'operator reroute',
+    repoRoot: REPO,
+  };
+
+  it('buildForkFraming renders the pinned title/no-title/sanitize vectors', () => {
+    assert.equal(
+      buildForkFraming({ from: 'vi-abcdef123456', title: 'ACS pack' }),
+      '(this conversation was forked by the operator from voice-inbox conversation vi-abcdef123456, "ACS pack")'
+    );
+    assert.equal(
+      buildForkFraming({ from: 'vi-abcdef123456', title: null }),
+      '(this conversation was forked by the operator from voice-inbox conversation vi-abcdef123456)'
+    );
+    assert.equal(
+      buildForkFraming({ from: 'vi-abcdef123456', title: 'Say "hi"  <again>' }),
+      '(this conversation was forked by the operator from voice-inbox conversation vi-abcdef123456, "Say \'hi\' <again>")'
+    );
+  });
+
+  it('a fork turn renders the fork framing + contract in the framing slot and KEEPS the standing work order', () => {
+    const framing = buildForkFraming({ from: 'vi-abcdef123456', title: 'ACS pack' }) + ' ' + FORK_TURN_CONTRACT;
+    const text = buildTargetInjectionText({ ...BASE, fork: { from: 'vi-abcdef123456', title: 'ACS pack' } });
+    assert.ok(text.includes(framing), text);
+    assert.ok(text.includes(WORK_CONTRACT), text);
+    assert.ok(!text.includes(FEEDBACK_TURN_CONTRACT), text);
+  });
+
+  it('a fork whose request text is feedback-shaped still renders the fork framing + standing order (fork wins over the unmarked shape)', () => {
+    const text = buildTargetInjectionText({
+      ...BASE,
+      requestText: 'the feedback on this conversation was wrong',
+      fork: { from: 'vi-abcdef123456', title: null },
+    });
+    assert.ok(
+      text.includes(buildForkFraming({ from: 'vi-abcdef123456', title: null }) + ' ' + FORK_TURN_CONTRACT),
+      text
+    );
+    assert.ok(text.includes(WORK_CONTRACT), text);
+    assert.ok(!text.includes(FEEDBACK_TURN_CONTRACT), text);
+  });
+
+  it('fork + feedback both set: the fork framing wins and the feedback contract is absent', () => {
+    const text = buildTargetInjectionText({
+      ...BASE,
+      fork: { from: 'vi-abcdef123456', title: null },
+      feedback: { about: 'vi-abcdef123456', title: 'T', level: 'conversation', conversationId: 'vi-abcdef123456' },
+    });
+    assert.ok(
+      text.includes(buildForkFraming({ from: 'vi-abcdef123456', title: null }) + ' ' + FORK_TURN_CONTRACT),
+      text
+    );
+    assert.ok(!text.includes(FEEDBACK_TURN_CONTRACT), text);
+  });
+
+  it('superset invariant: fork absent renders byte-identical to the render without the key', () => {
+    assert.equal(
+      buildTargetInjectionText({ ...BASE, fork: undefined }),
+      buildTargetInjectionText(BASE)
+    );
+    assert.equal(
+      buildTargetInjectionText({ ...BASE, fork: undefined, feedbackShaped: true }),
+      buildTargetInjectionText({ ...BASE, feedbackShaped: true })
     );
   });
 });

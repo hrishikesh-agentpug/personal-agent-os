@@ -10,7 +10,7 @@ import { createWorld, World, PUBLIC_NAME, PUBLIC_EMAIL, FLOW_PY } from './helper
 const T = { timeout: 300_000 };
 let w: World;
 // Shared state of the sequence (each later scenario needs the earlier ones).
-const s: { msg1?: string; tag1?: string; p1?: string; c1?: string; q?: string; p2?: string; conflictWt?: string; bTip?: string; tips: string[]; aTree?: string } = { tips: [] };
+const s: { a?: string; msg1?: string; tag1?: string; p1?: string; c1?: string; q?: string; p2?: string; conflictWt?: string; bTip?: string; tips: string[]; aTree?: string } = { tips: [] };
 
 before(async () => { w = await createWorld(); s.tips.push(w.S0); });
 after(async () => { await w.destroy(); });
@@ -36,14 +36,14 @@ test('mac publication is one commit', T, async () => {
     'lib/sum.mjs': w.withLine(w.mac, 'lib/sum.mjs', 1, "export const tag = 'mac';"),
     'shared.txt': w.withLine(w.mac, 'shared.txt', 3, 'mac'),
   }, 'mac change A');
+  s.a = a;
   s.aTree = w.git(w.mac.trunk, ['rev-parse', `${a}^{tree}`]);
   s.msg1 = 'Mac change to the sum tag\n\nSets the tag constant and one shared line.\n';
   const msgFile = w.writeMessage(w.mac, s.msg1);
   const h = await w.handover(w.mac, msgFile);
   assert.match(h.run.last, /^FLOW HANDOVER OK approval=approval\/mac\/\S+ candidate=[0-9a-f]{40} base=[0-9a-f]{40} uncommitted=\d+$/, h.run.stdout + h.run.stderr);
   s.tag1 = h.tag;
-  const verdict = w.verdictRef('windows', h.tag);
-  assert.ok(await w.peerUntil(() => w.hasTag(verdict), 60_000), `Windows verdict tag ${verdict} did not appear within 60 s`);
+  // No privacy read before merge (operator decision 2026-12-10): the publication needs no verdict.
   const pub = await w.publish(h.tag, 2);
   assert.match(pub.last, /^FLOW PUBLISH PUBLISHED/, pub.stdout + pub.stderr);
   const p1 = w.publicTip();
@@ -78,8 +78,9 @@ test('windows sync-in conflicts only on the line both edited', T, async () => {
   s.conflictWt = m![1];
   const rec = JSON.parse(readFileSync(join(s.conflictWt, '.sync-in-conflict.json'), 'utf8'));
   // O13: {"v":1,"files":[<repo-relative paths, sorted>],"stretch":{"first":<sha40>,"last":<sha40>},"tip":<sha40>}
-  // The stretch is the two non-own public commits P1 and Q; tip is the trunk tip the walk started from (B).
-  assert.deepEqual(rec, { v: 1, files: ['shared.txt'], stretch: { first: s.p1, last: s.q }, tip: s.bTip }, JSON.stringify(rec));
+  // P1 is the Mac's publication of A, which Windows does not hold yet: sync-in merges A itself (the real
+  // history, not the rewritten publication), so the conflict sits in that merge; tip is the walk's start (B).
+  assert.deepEqual(rec, { v: 1, files: ['shared.txt'], stretch: { first: s.a, last: s.a }, tip: s.bTip }, JSON.stringify(rec));
 });
 
 test('continue after resolution, windows publishes', T, async () => {
@@ -88,11 +89,13 @@ test('continue after resolution, windows publishes', T, async () => {
   const c = await w.pa(w.win, ['update', '--from', 'merge', '--continue', s.conflictWt]);
   assert.ok(c.lines.some((l) => /^SYNC-IN DONE .* merged=1$/.test(l)), c.stdout + c.stderr);
   assert.ok(!c.lines.some((l) => l.includes('CONFLICT')), c.stdout);
+  // The next sync-in records P1 (its candidate A is now in the trunk) and merges the outsider's Q.
+  const again = await w.pa(w.win, ['update', '--from', 'merge']);
+  assert.ok(again.lines.some((l) => l.startsWith(`SYNC-IN RECORDED ${sha12(s.p1!)}`)), again.stdout + again.stderr);
+  assert.ok(again.lines.includes(`SYNC-IN MERGED ${sha12(s.q!)}..${sha12(s.q!)} commits=1`), again.stdout + again.stderr);
   const msg = 'Windows change merged with the mac change\n\nCombines both edits of the shared line.\n';
   const h = await w.handover(w.win, w.writeMessage(w.win, msg));
   assert.match(h.run.last, /^FLOW HANDOVER OK /, h.run.stdout + h.run.stderr);
-  const verdict = w.verdictRef('windows', h.tag);
-  assert.ok(await w.peerUntil(() => w.hasTag(verdict), 60_000), `Windows verdict tag ${verdict} did not appear`);
   const pub = await w.publish(h.tag, 2);
   assert.match(pub.last, /^FLOW PUBLISH PUBLISHED/, pub.stdout + pub.stderr);
   s.p2 = w.publicTip(); s.tips.push(s.p2);
@@ -104,7 +107,11 @@ test('mac records its own publication and merges the rest', T, async () => {
   const a2 = w.commit(w.mac, { 'lib/sum.mjs': w.withLine(w.mac, 'lib/sum.mjs', 1, "export const tag = 'mac-b';") }, 'mac change A2');
   const r = await w.pa(w.mac, ['update', '--from', 'merge']);
   const recorded = r.lines.findIndex((l) => l.startsWith(`SYNC-IN RECORDED ${sha12(s.p1!)}`));
-  const merged = r.lines.findIndex((l) => l === `SYNC-IN MERGED ${sha12(s.q!)}..${sha12(s.p2!)} commits=2`);
+  // Q is the outsider's commit; P2 is Windows' publication, whose candidate the Mac lacks, so the candidate is
+  // merged for real and P2 is then recorded.
+  const merged = r.lines.findIndex((l) => l === `SYNC-IN MERGED ${sha12(s.q!)}..${sha12(s.q!)} commits=1`);
+  assert.ok(r.lines.some((l) => / candidate-of=/.test(l) && l.endsWith(`candidate-of=${sha12(s.p2!)}`)), r.stdout + r.stderr);
+  assert.ok(r.lines.some((l) => l.startsWith(`SYNC-IN RECORDED ${sha12(s.p2!)}`)), r.stdout + r.stderr);
   assert.ok(recorded >= 0, r.stdout + r.stderr);
   assert.ok(merged >= 0, r.stdout + r.stderr);
   assert.ok(recorded < merged, `RECORDED must come before MERGED: ${r.stdout}`);

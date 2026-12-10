@@ -1,13 +1,14 @@
-/** `pa flow privacy-check` (build-spec 2.5.2): every first-parent commit of the public lineage R..M must be
- *  explained (a ledger `done` row plus CLEAN verdicts, or a merged pull request), then a regex-only scan of M. */
+/** `pa flow privacy-check` (build-spec 2.5.2; operator decision 2026-12-10): the ONE privacy read of the flow. It runs
+ *  on the publisher, before the merge branch moves to the release branch. Every first-parent commit of R..M must be
+ *  explained (a ledger `done` row written by this flow, or a merged pull request); then the full read (the regex
+ *  tools plus the strict read, carrying over unchanged pieces) judges M's tree together with the messages of
+ *  every commit in R..M. Publication into the merge branch runs no read of its own, and no other machine reads. */
 import { spawnSync } from 'child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { contentId } from './content-id.js';
 import { readLedger } from './ledger.js';
 import { fetchPrivate, fetchPublic, publisherGitDir } from './publish.js';
-import { parseVerdict, readTagBody } from './records.js';
 import { isSha40, runGit, scriptsDir, sha12, type FlowContext } from './run-git.js';
 
 export interface PrivacyResult { line: string; code: number }
@@ -39,29 +40,25 @@ export function privacyCheck(ctx: FlowContext, o: { commit: string; since: strin
   if (walk.code !== 0) return { line: 'FLOW PRIVACY FAILED reason=cannot-walk', code: 1 }; // never "zero commits"
   const xs = walk.stdout.split('\n').filter(Boolean);
   const rows = readLedger(ctx.paHome).filter((r) => r.status === 'done' && (r.kind === 'publish' || r.kind === 'fix'));
-  const machines = ctx.flow.machines ?? [];
   for (const x of xs) {
-    let explained = false;
-    const row = rows.find((r) => r.new === x);
-    if (row) {
-      const cid = contentId(repo, x);
-      explained = machines.length > 0 && machines.every((m) => row.verdicts.some((t) => {
-        const body = readTagBody(repo, t);
-        if (body === null) return false;
-        try { const v = parseVerdict(body); return v.scanner === m && v.result === 'CLEAN' && v.contentId === cid; } catch { return false; }
-      }));
-    }
+    let explained = rows.some((r) => r.new === x);
     if (!explained) explained = mergedPullRequest(ctx, x);
     if (!explained) return { line: `FLOW PRIVACY UNEXPLAINED commit=${sha12(x)}`, code: 7 };
   }
-  // Regex-only scan of M. The message file is empty: only the tree is judged here.
+  // The full read of M. The message file holds every public commit message of R..M, so a private string in a
+  // publication message is judged as well as one in the tree.
   const dir = mkdtempSync(join(tmpdir(), 'flow-privacy-'));
   try {
     const mf = join(dir, 'message.txt');
-    writeFileSync(mf, '');
+    const msgs = runGit(['log', '--first-parent', '--format=%B', `${R}..${M}`], repo);
+    if (msgs.code !== 0) return { line: 'FLOW PRIVACY FAILED reason=cannot-walk', code: 1 };
+    writeFileSync(mf, msgs.stdout);
     const gitRepoArg = gd ?? ctx.trunk;
-    const r = spawnSync(ctx.flow.python_bin, [join(scriptsDir(), 'scan_verdict.py'), '--repo', gitRepoArg, '--commit', M, '--message-file', mf, '--scanner', ctx.refs.machine, '--regex-only'],
-      { encoding: 'utf8', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome }, timeout: 3_600_000, maxBuffer: 64 * 1024 * 1024 });
+    const args = [join(scriptsDir(), 'scan_verdict.py'), '--repo', gitRepoArg, '--commit', M, '--message-file', mf, '--scanner', ctx.refs.machine,
+      '--engine', ctx.flow.scan.engine, '--jobs', String(ctx.flow.scan.jobs)];
+    if (ctx.flow.scan.engine_cmd) args.push('--engine-cmd', ctx.flow.scan.engine_cmd);
+    const r = spawnSync(ctx.flow.python_bin, args,
+      { encoding: 'utf8', windowsHide: true, env: { ...process.env, PA_HOME: ctx.paHome }, timeout: 3 * 3_600_000, maxBuffer: 64 * 1024 * 1024 });
     const dirty = /^SCAN RESULT DIRTY locations=(\d+)$/m.exec(r.stdout ?? '');
     if (r.status === 1 && dirty) return { line: `FLOW PRIVACY HIT locations=${dirty[1]}`, code: 6 };
     if (r.status === 0 && /^SCAN RESULT CLEAN /m.test(r.stdout ?? '')) return { line: `FLOW PRIVACY CLEAN commits=${xs.length}`, code: 0 };

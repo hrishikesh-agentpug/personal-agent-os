@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'path';
 import { runFlowPullback } from '../src/lib/maintenance/jobs/flow-pullback.js';
+import { runFlowExchange } from '../src/lib/maintenance/jobs/flow-exchange.js';
 import { runFlowWatch } from '../src/lib/maintenance/jobs/flow-watch.js';
 import { runReleaseNightly } from '../src/lib/maintenance/jobs/release-nightly.js';
 import { runEndOfDayCommit } from '../src/lib/maintenance/jobs/end-of-day-commit.js';
@@ -359,6 +360,96 @@ describe('flow-pullback (2.9)', () => {
     const diskPages = pages.read().filter((p) => p.dedupKey === 'flow:disk:mac');
     assert.equal(diskPages.length, 1, JSON.stringify(pages.read()));
     assert.equal(diskPages[0].subject, 'Release flow alarm: disk below 8 GiB on mac');
+  });
+});
+
+describe('flow-exchange (machines share framework changes)', () => {
+  const OWN = 'a'.repeat(40);
+  const PEER = 'b'.repeat(40);
+  const withPeers = (): FlowContext => { const f = flowCtx(); return { ...f, flow: { ...f.flow, machines: ['mac', 'windows'] } }; };
+  function run(flow: FlowContext, git: (args: string[]) => { code: number; stdout: string; stderr: string }) {
+    const gitCalls: string[][] = [];
+    const spawns: Array<{ args: string[]; cwd: string; detached?: boolean; unref?: boolean }> = [];
+    const deps = {
+      flowContextFn: () => flow,
+      gitFn: (args: string[]) => { gitCalls.push(args); return git(args); },
+      spawnFn: ((_c: string, args: string[], o: { cwd: string; detached?: boolean }) => {
+        spawns.push({ args, cwd: o.cwd, detached: o.detached, unref: false });
+        return { unref() { spawns[spawns.length - 1]!.unref = true; } };
+      }) as never,
+    };
+    return { gitCalls, spawns, deps };
+  }
+  const remote = (own: string, peer: string | null, ancestor: boolean) => (args: string[]) =>
+    args[0] === 'rev-parse' ? { code: 0, stdout: `${OWN}\n`, stderr: '' }
+      : args[0] === 'ls-remote'
+        ? { code: 0, stdout: `${own}\trefs/heads/main\n${peer ? `${peer}\trefs/heads/windows\n` : ''}`, stderr: '' }
+        : { code: ancestor ? 0 : 1, stdout: '', stderr: '' };
+
+  it('does nothing when this branch is shared and the other machine has nothing new', async () => {
+    const h = run(withPeers(), remote(OWN, PEER, true));
+    const r = await runFlowExchange(ctxAt(IN_WINDOW), h.deps);
+    assert.equal((r.detail as { skipped?: string }).skipped, 'up-to-date');
+    assert.equal(h.spawns.length, 0);
+  });
+
+  it('spawns `pa update --from peers` detached when the other machine has commits the trunk lacks', async () => {
+    const flow = withPeers();
+    const h = run(flow, remote(OWN, PEER, false));
+    const r = await runFlowExchange(ctxAt(IN_WINDOW), h.deps);
+    assert.equal(r.touched, 1, JSON.stringify(r.detail));
+    assert.deepEqual((r.detail as { reasons?: string[] }).reasons, ['from:windows']);
+    assert.equal(h.spawns.length, 1);
+    assert.deepEqual(h.spawns[0]!.args.slice(1), ['update', '--from', 'peers']);
+    assert.equal(h.spawns[0]!.cwd, flow.trunk);
+    assert.equal(h.spawns[0]!.detached, true);
+    assert.equal(h.spawns[0]!.unref, true);
+  });
+
+  it('spawns when this machine branch is not yet in the private repo', async () => {
+    const h = run(withPeers(), remote(PEER, null, true));
+    const r = await runFlowExchange(ctxAt(IN_WINDOW), h.deps);
+    assert.deepEqual((r.detail as { reasons?: string[] }).reasons, ['share:main']);
+    assert.equal(h.spawns.length, 1);
+  });
+
+  it('pages once the exchange has failed for over two hours, only while there is something to exchange', async () => {
+    const state = (failingSince: string | null) =>
+      writeFileSync(join(home, 'flow', 'exchange-state.json'), JSON.stringify({ v: 1, at: '2026-12-09T10:00:00Z', ok: failingSince === null, word: 'REFUSED-OVERLAP', failingSince }));
+    const now = Date.parse('2026-12-09T12:00:00Z');
+    const pagesOf = () => pages.read().filter((p) => p.dedupKey === 'flow-exchange-stalled:mac');
+    state('2026-12-09T09:30:00Z'); // 2.5 h of failures, and Windows has new commits
+    const stuck = run(withPeers(), remote(OWN, PEER, false));
+    const r1 = await runFlowExchange(ctxAt(IN_WINDOW), { ...stuck.deps, nowMs: now });
+    assert.equal((r1.detail as { stalled?: boolean }).stalled, true);
+    assert.equal(pagesOf().length, 1, JSON.stringify(pages.read()));
+    assert.match(pagesOf()[0].body, /failing since 2026-12-09T09:30:00Z/);
+    assert.equal(stuck.spawns.length, 1, 'it still tries again');
+    state('2026-12-09T11:00:00Z'); // one hour of failures: not yet
+    const young = run(withPeers(), remote(OWN, PEER, false));
+    await runFlowExchange(ctxAt(IN_WINDOW), { ...young.deps, nowMs: now });
+    assert.equal(pagesOf().length, 1);
+    state('2026-12-09T09:30:00Z'); // nothing to exchange: a quiet machine is never stuck
+    const quiet = run(withPeers(), remote(OWN, PEER, true));
+    await runFlowExchange(ctxAt(IN_WINDOW), { ...quiet.deps, nowMs: now });
+    assert.equal(pagesOf().length, 1);
+    // ...and the quiet round forgets the old failure, so new work days later is not called stuck at once.
+    const after = JSON.parse(readFileSync(join(home, 'flow', 'exchange-state.json'), 'utf8'));
+    assert.equal(after.failingSince, null);
+    const later = run(withPeers(), remote(OWN, PEER, false));
+    await runFlowExchange(ctxAt(IN_WINDOW), { ...later.deps, nowMs: now + 3 * 86_400_000 });
+    assert.equal(pagesOf().length, 1, 'no stale stuck page');
+  });
+
+  it('an unreachable private remote is a cannot-check skip, and one machine alone has no peers', async () => {
+    const down = run(withPeers(), (args) => args[0] === 'rev-parse' ? { code: 0, stdout: `${OWN}\n`, stderr: '' } : { code: 128, stdout: '', stderr: 'fatal' });
+    const r1 = await runFlowExchange(ctxAt(IN_WINDOW), down.deps);
+    assert.equal((r1.detail as { skipped?: string }).skipped, 'cannot-check');
+    assert.equal(down.spawns.length, 0);
+    const alone = run(flowCtx(), remote(OWN, PEER, false));
+    const r2 = await runFlowExchange(ctxAt(IN_WINDOW), alone.deps);
+    assert.equal((r2.detail as { skipped?: string }).skipped, 'no-peers');
+    assert.deepEqual(alone.gitCalls, []);
   });
 });
 

@@ -21,6 +21,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { paHome } from '../src/paths.js';
+import { MEMBER_SECRET_ALLOWLIST } from '../src/lib/member-env.js';
 import { rmRetry } from './rm-retry.js';
 import type { PaConfig } from '../src/types.js';
 
@@ -140,7 +141,10 @@ describe('glance-writer', () => {
   it('W1 skip reasons', async () => {
     const W = loadW();
     assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_DEVIN), claudeDeps()), { skip: 'no-tool-less-mode' });
-    assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_ZCLAUDE), claudeDeps()), { skip: 'no-tool-less-mode' });
+    // zclaude speaks the same tool-less claude-CLI dialect (2026-12-04 rung-2
+    // wave), so it is IN-family: with a claude-only worker config it passes the
+    // family gate and fails later at the worker lookup.
+    assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_ZCLAUDE), claudeDeps()), { skip: 'no-worker-config' });
     assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_CLAUDE, { liveTaskIds: [] }), claudeDeps()), { skip: 'no-live-work' });
     assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_NONE), claudeDeps()), { skip: 'no-family' });
     assert.deepEqual(
@@ -177,13 +181,13 @@ describe('glance-writer', () => {
     ]);
   });
 
-  it('W4 env keeps OS variables only', () => {
+  it('W4 env keeps OS variables plus the launch secrets an AI CLI reads (MEMBER_SECRET_ALLOWLIST), nothing else', () => {
     const W = loadW();
     const env = W.glanceWriterEnv({
       PATH: 'p', SystemRoot: 's', USERPROFILE: 'u', TYPESAFE_API_KEY: 't', GROQ_API_KEY: 'g',
       ZHIPU_API_KEY: 'z', ANTHROPIC_BASE_URL: 'a', SOME_FLAG: 'x',
     });
-    assert.deepEqual(Object.keys(env).sort(), ['PATH', 'SystemRoot', 'USERPROFILE']);
+    assert.deepEqual(Object.keys(env).sort(), ['PATH', 'SystemRoot', 'USERPROFILE', 'ZHIPU_API_KEY']);
   });
 
   it('W5 the family one-shot answers, tool-less, redacted', async () => {
@@ -203,7 +207,8 @@ describe('glance-writer', () => {
     assert.equal(calls.length, 1);
     const c = calls[0]!;
     assert.deepEqual(c.args, W.glanceWriterArgs('haiku'));
-    assert.deepEqual(Object.keys(c.env).filter((k) => /KEY|TOKEN|SECRET/i.test(k)), []);
+    // The CLI launch keys (MEMBER_SECRET_ALLOWLIST) ride on purpose when the host env has them; nothing else secret-shaped.
+    assert.deepEqual(Object.keys(c.env).filter((k) => /KEY|TOKEN|SECRET/i.test(k) && !MEMBER_SECRET_ALLOWLIST.includes(k)), []);
     assert.match(String(c.cwd).replace(/\\/g, '/'), /glance-writer$/);
     assert.ok(!String(c.prompt).includes(token));
     assert.ok(String(c.prompt).includes('<redacted:token>'), String(c.prompt));
@@ -323,7 +328,7 @@ describe('glance-writer', () => {
       const got = JSON.parse(res.stdout);
       assert.deepEqual(got.argv, W.glanceWriterArgs('haiku'));
       assert.equal(got.stdin, 'hello prompt');
-      assert.ok(!got.env.some((k: string) => /KEY|TOKEN|SECRET/i.test(k)), got.env.join(','));
+      assert.ok(!got.env.some((k: string) => /KEY|TOKEN|SECRET/i.test(k) && !MEMBER_SECRET_ALLOWLIST.includes(k)), got.env.join(','));
     } finally {
       delete process.env.W11_SECRET_KEY;
     }
@@ -380,6 +385,33 @@ describe('glance-writer', () => {
       else process.env.GROQ_BASE_URL = prev;
       await rm(join(paHome(), 'secrets.env'), { force: true });
     }
+  });
+
+  it('W15 zclaude is a tool-less family: the sticky zclaude incumbent resolves', async () => {
+    const W = loadW();
+    const zdeps: Record<string, any> = {
+      loadConfigFn: async () =>
+        ({ workers: [{ name: 'zclaude', command: 'C:/fake/zclaude.cmd' }] }) as unknown as PaConfig,
+      prefs: NO_PREFS,
+      resolutionDeps: {
+        catalog: {
+          ...CATALOG,
+          workers: { zclaude: { live: ['glm-5.3-flash'], source: 'test', probed: false, default: 'glm-5.3-flash' } },
+        },
+        prefs: NO_PREFS,
+        runtime: {
+          version: 1,
+          models: {
+            'glm-5.3-flash': { aliases: [], strengths: { speed: 0.9 }, latency: 'fast', quotaBurn: 'light', cost: 'flat', asOf: '2026-11-10' },
+          },
+        },
+      },
+    };
+    assert.deepEqual(await W.resolveGlanceWriter(baseInput(CONV_ZCLAUDE), zdeps), {
+      cli: 'zclaude',
+      command: 'C:/fake/zclaude.cmd',
+      model: 'glm-5.3-flash',
+    });
   });
 
   it('W14 family runner and Groq both failing gives null', async () => {

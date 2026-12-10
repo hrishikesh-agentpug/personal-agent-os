@@ -1,5 +1,5 @@
 import './test-env-guard.js';
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'fs/promises';
 import { join } from 'path';
@@ -16,6 +16,8 @@ import {
   findStaleLedgerJobs,
   ledgerFreshnessDedupKey,
   drainStallRecords,
+  catalogFreshness,
+  __resetCatalogAlertBodyLogForTests,
 } from '../src/lib/maintenance/jobs/staleness-check.js';
 import type { MaintenanceLedger } from '../src/lib/maintenance/state.js';
 import type { MaintenanceJob } from '../src/lib/maintenance/types.js';
@@ -454,5 +456,288 @@ describe('registry import-order regression (W5 WP-5.1)', () => {
     assert.equal(res.status, 0,
       `child must exit 0 — the import-order hole makes it throw (stdout: ${res.stdout.slice(-200)} stderr: ${res.stderr.slice(-400)})`);
     assert.match(res.stdout, /ORDER_OK jobs=\d+/);
+  });
+});
+
+describe('model catalogue freshness (2026-12-04)', () => {
+  const NOW = Date.UTC(2026, 11, 4, 12, 0, 0); // 2026-12-04T12:00:00.000Z
+  const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
+
+  beforeEach(() => {
+    __resetCatalogAlertBodyLogForTests();
+  });
+
+  // ---- pure helper ----
+  it('pure helper: exists=false => missing', () => {
+    assert.deepEqual(catalogFreshness(null, false, NOW), { status: 'missing', ageMs: null });
+    assert.deepEqual(catalogFreshness({ generatedAt: iso(0) }, false, NOW), { status: 'missing', ageMs: null });
+  });
+
+  it('pure helper: catalog=null with exists=true => unreadable', () => {
+    assert.deepEqual(catalogFreshness(null, true, NOW), { status: 'unreadable', ageMs: null });
+  });
+
+  it('pure helper: generatedAt not a date => unreadable', () => {
+    assert.deepEqual(catalogFreshness({ generatedAt: 'not a date' }, true, NOW), { status: 'unreadable', ageMs: null });
+    assert.deepEqual(catalogFreshness({ generatedAt: '' }, true, NOW), { status: 'unreadable', ageMs: null });
+  });
+
+  it('pure helper: generatedAt 1h ago => fresh, ageMs ~= 3600000', () => {
+    const r = catalogFreshness({ generatedAt: iso(3600_000) }, true, NOW);
+    assert.equal(r.status, 'fresh');
+    assert.ok(r.ageMs !== null && Math.abs(r.ageMs - 3600_000) < 1000, `ageMs ~= 3600000, got ${r.ageMs}`);
+  });
+
+  it('pure helper: generatedAt 72h ago => stale, ageMs ~= 72h', () => {
+    const r = catalogFreshness({ generatedAt: iso(72 * 3600_000) }, true, NOW);
+    assert.equal(r.status, 'stale');
+    assert.ok(r.ageMs !== null && Math.abs(r.ageMs - 72 * 3600_000) < 1000, `ageMs ~= 72h, got ${r.ageMs}`);
+  });
+
+  // ---- F2 helpers (content health, 2026-12-04) ----
+  const FRESH_SOURCE = 'live probe: fake models';
+  const carried = (name: string) => ({ live: [`fake-${name}-1`], source: 'stale cached lineup from the previous catalog (probe failed)', probed: false, note: 'live probe failed; showing the last known lineup rather than an empty set' });
+  const freshWorker = (name: string) => ({ live: [`fake-${name}-1`], source: FRESH_SOURCE, probed: true });
+  const freshNow = () => new Date(NOW).toISOString();
+
+  /** The notify/emitter log rows of one run, decoded (F2: bodies live in the
+   *  emitter's maintenance rows; subject/dedupKey live in the notify rows).
+   *  A quiet run writes no rows, and app.log.jsonl is created lazily — absent
+   *  means "no rows", which is exactly what the no-page cases assert. */
+  async function decodedLogRows(tmpHome: string): Promise<Array<Record<string, any>>> {
+    await flushLog();
+    const logPath = join(tmpHome, 'app.log.jsonl');
+    if (!existsSync(logPath)) return [];
+    const appLog = await readFile(logPath, 'utf8');
+    return appLog.trim().split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  }
+
+  // ---- run() wiring ----
+  function catalogCtx(overrides: Record<string, unknown>) {
+    const now = NOW;
+    return {
+      now,
+      everyMs: 60_000,
+      // one NON-STALE skill: last success now, no failures
+      async listSkills() {
+        return [{ name: 'ok-skill', frontmatter: { cron: '0 * * * *' } } as any];
+      },
+      async getLastSuccessfulRun() {
+        return { timestamp: new Date(now).toISOString() };
+      },
+      async getFailureState() {
+        return { consecutiveFailures: 0, lastAttemptAt: null };
+      },
+      // empty ledger
+      async readLedger() {
+        return { version: 1, jobs: {} } as any;
+      },
+      declaredJobs: [],
+      maintenanceOverrides: {},
+      ...overrides,
+    };
+  }
+
+  it('run(): 72h-old catalogue => detail.catalog.status stale, touched NOT inflated', async () => {
+    const generatedAt = new Date(NOW - 72 * 3600_000).toISOString();
+
+    const staleResult = await stalenessCheckJob.run(
+      catalogCtx({ catalogFile: { generatedAt }, catalogExists: true }) as any,
+    );
+    // equivalent existing-case baseline: identical ctx, only the catalogue differs
+    const baseline = await stalenessCheckJob.run(
+      catalogCtx({ catalogFile: { generatedAt: freshNow(), workers: { fakeone: freshWorker('one') } }, catalogExists: true }) as any,
+    );
+
+    const detail = staleResult.detail as { catalog?: { status?: string } };
+    assert.equal(detail.catalog?.status, 'stale');
+    assert.equal(staleResult.touched, baseline.touched, 'catalogue freshness must NOT inflate touched');
+    assert.equal(staleResult.touched, 0);
+  });
+
+  it('run(): catalogExists=false, catalogFile=null => detail.catalog.status missing', async () => {
+    const result = await stalenessCheckJob.run(
+      catalogCtx({ catalogFile: null, catalogExists: false }) as any,
+    );
+    const detail = result.detail as { catalog?: { status?: string } };
+    assert.equal(detail.catalog?.status, 'missing');
+    assert.equal(result.touched, 0, 'catalogue freshness must NOT inflate touched');
+  });
+
+  const carriedWorkers = { fakeagy: carried('agy'), fakedevin: carried('devin') };
+  const NO_LIVE_SOURCE_BODY = "Today's model list was rewritten but no assistant's lineup came from a live source: 2 (fakeagy, fakedevin) still show the last known lineup. "
+    + 'Every model list is out of date until the daily job succeeds. '
+    + 'Check `pa maintenance status` for the job `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.';
+
+  it('F2.1: fresh file, every worker carried => pages the JOB with the exact body; health in detail; touched unmoved', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const baseline = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: freshNow(), workers: { fakeone: freshWorker('one') } }, catalogExists: true }) as any,
+      );
+      const result = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: freshNow(), workers: carriedWorkers }, catalogExists: true }) as any,
+      );
+      const detail = result.detail as { catalog?: { status?: string; health?: any; ageHours?: number | null } };
+      assert.equal(detail.catalog?.status, 'fresh');
+      assert.deepEqual(detail.catalog?.health, { status: 'unusable', fresh: [], stale: ['fakeagy', 'fakedevin'], unverified: [], broken: [] });
+      assert.equal(result.touched, baseline.touched, 'content health must NOT inflate touched');
+      const rows = await decodedLogRows(tmp);
+      const page = rows.find((r) => r.subject === 'Model catalogue has no usable lineup');
+      assert.ok(page, 'content-health page must appear in app.log.jsonl');
+      assert.equal(page.dedupKey, 'model-catalog-unusable');
+      const emitterRow = rows.find((r) => r.message === 'model catalogue unusable');
+      assert.ok(emitterRow, 'emitter row must carry the body');
+      assert.equal(emitterRow.body, NO_LIVE_SOURCE_BODY);
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('F2.2: fresh file, workers {} => pages with the exact empty-roster body', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const result = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: freshNow(), workers: {} }, catalogExists: true }) as any,
+      );
+      assert.equal((result.detail as any).catalog.health.status, 'unusable');
+      const rows = await decodedLogRows(tmp);
+      const emitterRow = rows.find((r) => r.message === 'model catalogue unusable');
+      assert.ok(emitterRow, 'content-health page must fire for an empty roster');
+      assert.equal(emitterRow.body, "Today's model list was rewritten but it lists no assistant at all. "
+        + 'Check `pa maintenance status` for the job `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.');
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('F2.3: fresh file with a live-source worker among carried/unverified ones => NO page, health ok', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const result = await stalenessCheckJob.run(
+        catalogCtx({
+          catalogFile: {
+            generatedAt: freshNow(),
+            workers: {
+              ...carriedWorkers,
+              fakeone: freshWorker('one'),
+              fakekg: { live: ['fake-kg-1'], source: 'config values (unverified lineup)', probed: false },
+            },
+          },
+          catalogExists: true,
+        }) as any,
+      );
+      assert.equal((result.detail as any).catalog.health.status, 'ok');
+      const rows = await decodedLogRows(tmp);
+      assert.equal(rows.find((r) => r.subject === 'Model catalogue has no usable lineup'), undefined, 'one live-source worker means the roster is usable');
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('F2.4: fresh file, declared-only roster => no page (a legitimate setup), health ok', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const result = await stalenessCheckJob.run(
+        catalogCtx({
+          catalogFile: { generatedAt: freshNow(), workers: { fakekg: { live: ['fake-kg-1'], source: 'config values (unverified lineup)', probed: false } } },
+          catalogExists: true,
+        }) as any,
+      );
+      assert.equal((result.detail as any).catalog.health.status, 'ok');
+      const rows = await decodedLogRows(tmp);
+      assert.equal(rows.find((r) => r.subject === 'Model catalogue has no usable lineup'), undefined);
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('F2.5: 72h-old file whose only worker is carried => the stale page fires, no content-health page', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const result = await stalenessCheckJob.run(
+        catalogCtx({
+          catalogFile: { generatedAt: new Date(NOW - 72 * 3600_000).toISOString(), workers: { fakeagy: carried('agy') } },
+          catalogExists: true,
+        }) as any,
+      );
+      assert.equal((result.detail as any).catalog.status, 'stale');
+      assert.equal((result.detail as any).catalog.health, null, 'no content health for a non-fresh file');
+      const rows = await decodedLogRows(tmp);
+      assert.ok(rows.find((r) => r.subject === 'Model catalogue is stale'), 'the age-based stale page still fires');
+      assert.equal(rows.find((r) => r.subject === 'Model catalogue has no usable lineup'), undefined);
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('F2.6: alert text — stale names the job; missing names per-reader behaviour and never "shipped defaults"', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const staleResult = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: new Date(NOW - 72 * 3600_000).toISOString() }, catalogExists: true }) as any,
+      );
+      assert.equal((staleResult.detail as any).catalog.status, 'stale');
+      const missingResult = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: null, catalogExists: false }) as any,
+      );
+      assert.equal((missingResult.detail as any).catalog.status, 'missing');
+      const rows = await decodedLogRows(tmp);
+      const staleRow = rows.find((r) => r.message === 'model catalogue stale' && typeof r.body === 'string');
+      assert.ok(staleRow, 'stale page row present');
+      assert.ok(staleRow.body.includes('The daily job `cli-model-catalog` rewrites it; until it runs, every model list that reads it is out of date. '
+        + 'Check `pa maintenance status` for `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.'), `stale body text: ${staleRow.body}`);
+      const missingRow = rows.find((r) => r.message === 'model catalogue missing' && typeof r.body === 'string');
+      assert.ok(missingRow, 'missing page row present');
+      assert.ok(missingRow.body.includes('the model router its shipped profiles'), `missing body text: ${missingRow.body}`);
+      assert.ok(!missingRow.body.includes('fall back to shipped defaults'), 'the false "shipped defaults" sentence is gone');
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('the full alert body reaches the log once per alert, not every minute', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      const staleCtx = (overrides: Record<string, unknown> = {}) => catalogCtx({
+        catalogFile: { generatedAt: new Date(NOW - 72 * 3600_000).toISOString() },
+        catalogExists: true,
+        ...overrides,
+      });
+      await stalenessCheckJob.run(staleCtx() as any);
+      await stalenessCheckJob.run(staleCtx({ now: NOW + 60_000 }) as any);
+      const rows = await decodedLogRows(tmp);
+      const staleRows = rows.filter((r) => r.message === 'model catalogue stale');
+      assert.equal(staleRows.length, 2, `two stale warn rows, got ${staleRows.length}`);
+      assert.equal(typeof staleRows[0].body, 'string', 'the first run carries the full body');
+      assert.ok(!('body' in staleRows[1]), 'the second run drops the body field');
+      assert.equal(staleRows[1].status, 'stale', 'the slim row keeps status');
+      assert.equal(staleRows[1].ageHours, 72, 'the slim row keeps ageHours');
+    } finally {
+      await cleanup(tmp);
+    }
+  });
+
+  it('a different alert key gets its own first full row', async () => {
+    const tmp = await createTempPaHome();
+    try {
+      await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: new Date(NOW - 72 * 3600_000).toISOString() }, catalogExists: true }) as any,
+      );
+      const result = await stalenessCheckJob.run(
+        catalogCtx({ catalogFile: { generatedAt: freshNow(), workers: {} }, catalogExists: true }) as any,
+      );
+      assert.equal((result.detail as any).catalog.health.status, 'unusable');
+      const rows = await decodedLogRows(tmp);
+      const staleRows = rows.filter((r) => r.message === 'model catalogue stale');
+      assert.equal(typeof staleRows[0].body, 'string', 'the stale alert carried its body on its first row');
+      const unusableRow = rows.find((r) => r.message === 'model catalogue unusable');
+      assert.ok(unusableRow, 'the unusable alert fires');
+      assert.equal(unusableRow.body, "Today's model list was rewritten but it lists no assistant at all. "
+        + 'Check `pa maintenance status` for the job `cli-model-catalog`, or run `pa maintenance run cli-model-catalog`.',
+        'the unusable key gets its own first FULL row');
+    } finally {
+      await cleanup(tmp);
+    }
   });
 });

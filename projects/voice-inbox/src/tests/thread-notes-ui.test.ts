@@ -312,6 +312,7 @@ describe('renderConversationBody notes slot', () => {
       attachCoveredFollowups: (c: any) => c,
       viewRoot: () => ({ classList: { add() {} } }),
       feedbackOriginBanner: () => null,
+      forkOriginBanner: () => null,
       CANFAIL_S3_SCHEDULED_CARD_NEUTER: false,
       scheduledCard: () => null,
       annotationReviewPill: () => null,

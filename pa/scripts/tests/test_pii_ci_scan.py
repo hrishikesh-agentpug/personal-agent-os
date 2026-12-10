@@ -698,5 +698,32 @@ class TestPrefilterSpeed(unittest.TestCase):
         self.assertLess(time.time() - t0, 8)  # old code: ~17 s on this Mac
 
 
+class TestOwnWords(unittest.TestCase):
+    """own_words: the textual word list of a pattern (brief 01, 2026-12-08).
+    Pure and textual — never compiles, never raises; words are the maximal
+    runs of >= 3 word-characters (not underscore) after regex syntax removal."""
+
+    def test_five_spec_examples(self):
+        self.assertEqual(scan.own_words(r"\bzzquery word\b"), ["zzquery", "word"])
+        self.assertEqual(scan.own_words(r"(?:zzalpha|zzbeta)gamma"),
+                         ["zzalpha", "zzbeta", "gamma"])
+        self.assertEqual(scan.own_words(r"\d{3}-\d{4}"), [])
+        self.assertEqual(scan.own_words(r"\ab\B"), [])
+        self.assertEqual(scan.own_words(r"ZzQuery"), ["zzquery"])
+
+    def test_words_inside_alternations_count(self):
+        self.assertEqual(scan.own_words(r"(?:zzone|zztwo)(?:zzthree|zzfour)"),
+                         ["zzone", "zztwo", "zzthree", "zzfour"])
+
+    def test_folded_and_deduped_in_first_occurrence_order(self):
+        self.assertEqual(scan.own_words(r"ZzBeta zzbeta ZzBETA"), ["zzbeta"])
+        self.assertEqual(scan.own_words(r"zzqsecond zzafirst"), ["zzqsecond", "zzafirst"])
+
+    def test_escapes_and_quantifier_digits_are_not_words(self):
+        self.assertEqual(scan.own_words(r"\bzz\d{3}\b"), [])
+        self.assertEqual(scan.own_words(r"zzq\d{3}"), ["zzq"])
+        self.assertEqual(scan.own_words(r"\d\d\d"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

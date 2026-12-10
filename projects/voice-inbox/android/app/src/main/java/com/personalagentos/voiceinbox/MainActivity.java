@@ -35,6 +35,8 @@ import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebBackForwardList;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -1953,8 +1955,26 @@ public class MainActivity extends Activity {
 
   @Override
   public void onBackPressed() {
-    // The app pushes a history entry per view; pop a view before leaving.
-    if (web != null && web.canGoBack()) web.goBack();
-    else super.onBackPressed();
+    // The app pushes a history entry per view; pop a view before leaving, but
+    // never back into another profile's pages (the one WebView serves them all).
+    if (web != null) {
+      WebBackForwardList hist = web.copyBackForwardList();
+      int idx = hist.getCurrentIndex();
+      String prevHost = null;
+      if (idx > 0) {
+        WebHistoryItem prev = hist.getItemAtIndex(idx - 1);
+        prevHost = prev == null ? null : ProfileHistoryPolicy.hostOf(prev.getUrl());
+      }
+      if (ProfileHistoryPolicy.backStaysInProfile(web.canGoBack(), idx, prevHost,
+          new ProfileHistoryPolicy.HostCheck() {
+            @Override public boolean isCurrentProfileHost(String host) {
+              return MainActivity.this.isCurrentProfileHost(host);
+            }
+          })) {
+        web.goBack();
+        return;
+      }
+    }
+    super.onBackPressed();
   }
 }

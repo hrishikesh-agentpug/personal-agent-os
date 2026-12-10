@@ -62,6 +62,15 @@ export interface LaneDispatch {
   /** Phase B (WP-B9): the brain carry that rode the route line, re-validated
    *  here at dispatch — a carried turn is applied, not asked about. */
   decision?: Record<string, unknown>;
+  /** Set on a turn that applies a redirect: the routing brain is asked afresh
+   *  and `decision` is only the fallback. `drained` = the queued words this
+   *  turn delivers, when they are not already in `text`. */
+  redirect?: { drained?: string };
+  /** Answer turn (operator, 2026-12-09): the turn resumes a task with the
+   *  operator's answer, so the routing brain is asked afresh with the answer
+   *  and its question leading the text. Set per dispatch by the adapter
+   *  (`readAnswerTurn`); never stored. */
+  answer?: { leadText: string };
   /** Phase B (serial claims): the conversation this dispatch serves. */
   conversation_id?: string;
   /** Phase B: set when 2+ queued rows were folded into this dispatch. */
@@ -144,6 +153,10 @@ export interface LaneExecutorPa {
   parseBrainCarry?: typeof import('../../../pa/dist/src/lib/model-router/brain.js').parseBrainCarry;
   /** Phase B (optional: the unit tests' pa-free surfaces omit it). */
   voiceInboxTaskConversationIds?: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxTaskConversationIds;
+  /** Answer/redirect fresh asks (2026-12-09): the running turn's newest
+   *  work-step progress lines (pa's ONE reader). Dead until `loadEnginePa`
+   *  whitelists it. */
+  voiceInboxProgressLog?: typeof import('../../../pa/dist/src/lib/voice-inbox-ledger.js').voiceInboxProgressLog;
   recordConversationOps?: typeof import('../../../pa/dist/src/lib/conversation-events.js').recordConversationOps;
   /** Annotation-comments WP-B4 (D7): the ONE-turn worker contract, appended to a resumed multi-id turn. OPTIONAL: absent, no contract. */
   oneTurnContract?: (ids: readonly string[]) => string;
@@ -849,6 +862,7 @@ export async function prepareLaneDispatch(
   // be decided must still be SERVED (never-throw doctrine). A throwing decider
   // degrades to no decision — today's floor — never to a dead lane.
   let decision: PaLaneDecision | undefined;
+  let dispatchConfig: Awaited<ReturnType<NonNullable<LaneExecutorPa['loadDispatchConfig']>>> | undefined;
   const carry = job.decision !== undefined && deps.pa.parseBrainCarry ? deps.pa.parseBrainCarry(job.decision) : undefined;
   // Operator model select (SPEC §1.10): the raw per-task pick map, read ONCE
   // through the seam BEFORE the ask and forwarded into it (WP-C's
@@ -876,35 +890,70 @@ export async function prepareLaneDispatch(
       taskCreatedAt = undefined;
     }
   }
+  // A redirect or an answer routes like a regular prompt (operator,
+  // 2026-12-09): the stored carry answered the OLD words, so it is only the
+  // fallback. A redirect's new words lead the ask text when they ride
+  // pendingInput and not the goal; an answer turn's answer and question lead
+  // through `leadText`.
+  const redirected = job.redirect !== undefined;
+  const answered = job.answer !== undefined;
+  const freshAsk = redirected || answered;
+  const drained = job.redirect?.drained?.trim() ?? '';
+  const laneText = drained !== '' && !job.text.includes(drained) ? `${drained}\n\n${job.text}` : job.text;
   if (deps.pa.decideLaneDispatch !== undefined && deps.pa.loadDispatchConfig !== undefined) {
-    try {
-      decision = await deps.pa.decideLaneDispatch({
-        laneKey: job.key,
-        taskIds: job.task_ids,
-        laneText: job.text,
-        config: await deps.pa.loadDispatchConfig(),
-        // Operator model select (SPEC §1.9): the raw JSON-TEXT map — WP-C's
-        // first-seen carrier rule decides which pick governs the folded group.
-        ...(manualSelects !== undefined ? { manualSelects } : {}),
-        // prompt-model-steering WP2 (2026-12-06): the ledger created_at clock
-        // for the same ids — the newest-task clock when present, else the
-        // position fallback. THE LIVE-WIRING LINE for WP1's fold governance.
-        ...(taskCreatedAt !== undefined && Object.keys(taskCreatedAt).length > 0
-          ? { taskCreatedAt }
-          : {}),
-        // Phase B: a validated carry REPLACES the ask — one work item, one
-        // classification. An unusable carry (validator returned undefined)
-        // simply leaves it off, and the lane asks exactly as before.
-        ...(carry ? { carry } : {}),
-        // A `topic_defaults[key]` worker is a DEPRECATED pin: it reaches the
-        // brain as `lanePin`, and whether it still steers dispatch is the
-        // brain's call, not this file's.
-        ...(tunables.worker !== undefined ? { lanePin: tunables.worker } : {}),
-        topic: { name: laneName, description: laneDescription },
-      });
-    } catch (err) {
-      log('warn', `lane dispatch decision failed for ${resource}: ${(err as Error).message}`, { resource, key: job.key });
-      decision = undefined;
+    const decide = deps.pa.decideLaneDispatch;
+    // D4: a fresh ask also reads what the running turn has done so far.
+    let progressLog: string[] = [];
+    if (freshAsk && deps.pa.voiceInboxProgressLog !== undefined) {
+      try {
+        progressLog = deps.pa.voiceInboxProgressLog(
+          { anchorTaskId: job.task_ids[0] ?? '', taskIds: job.task_ids },
+          join(deps.voiceInboxDir ?? voiceInboxDir(), 'ledger.sqlite'),
+        );
+      } catch {
+        progressLog = [];
+      }
+    }
+    const ask = async (stored: typeof carry, fresh: boolean): Promise<PaLaneDecision | undefined> => {
+      try {
+        dispatchConfig = await deps.pa.loadDispatchConfig!();
+        return await decide({
+          laneKey: job.key,
+          taskIds: job.task_ids,
+          laneText,
+          config: dispatchConfig,
+          // Operator model select (SPEC §1.9): the raw JSON-TEXT map — WP-C's
+          // first-seen carrier rule decides which pick governs the folded group.
+          ...(manualSelects !== undefined ? { manualSelects } : {}),
+          // prompt-model-steering WP2 (2026-12-06): the ledger created_at clock
+          // for the same ids — the newest-task clock when present, else the
+          // position fallback. THE LIVE-WIRING LINE for WP1's fold governance.
+          ...(taskCreatedAt !== undefined && Object.keys(taskCreatedAt).length > 0
+            ? { taskCreatedAt }
+            : {}),
+          // Phase B: a validated carry REPLACES the ask — one work item, one
+          // classification. An unusable carry (validator returned undefined)
+          // simply leaves it off, and the lane asks exactly as before.
+          ...(stored ? { carry: stored } : {}),
+          // A `topic_defaults[key]` worker is a DEPRECATED pin: it reaches the
+          // brain as `lanePin`, and whether it still steers dispatch is the
+          // brain's call, not this file's.
+          ...(tunables.worker !== undefined ? { lanePin: tunables.worker } : {}),
+          topic: { name: laneName, description: laneDescription },
+          ...(fresh && job.answer !== undefined ? { leadText: job.answer.leadText } : {}),
+          ...(fresh && progressLog.length > 0 ? { progressLog } : {}),
+        });
+      } catch (err) {
+        log('warn', `lane dispatch decision failed for ${resource}: ${(err as Error).message}`, { resource, key: job.key });
+        return undefined;
+      }
+    };
+    decision = await ask(freshAsk ? undefined : carry, freshAsk);
+    // The decider fails open (a floor answer, not a throw), so "no answer" is
+    // read off its reason. 'no-block' = there is no brain to ask at all.
+    if (freshAsk && carry && decision?.reason !== 'dispatch-live' && decision?.reason !== 'no-block') {
+      log('warn', `${redirected ? 'redirect' : 'answer'} routing ask gave no answer for ${resource} (${decision?.reason ?? 'failed'}); using the stored decision`, { resource, key: job.key });
+      decision = (await ask(carry, false)) ?? decision;
     }
   }
 
@@ -943,7 +992,19 @@ export async function prepareLaneDispatch(
   // rides preferredWorker too — runWithFailover's manual_only eligibility
   // names only preferredWorker/workerPin (rate-limits.ts), so an explicit pick
   // is what releases a manual_only worker.
-  const preferredWorker = decision !== undefined ? (decision.preferredWorker ?? pickApplied?.cli) : tunables.worker;
+  // An operator pick is an exact instruction, not a reorderable preference.
+  // Use the governing RAW cli as well as the resolved pick: a cooling worker
+  // can fail resolution before the bag is built, but that must still not turn
+  // the turn into a silent answer from another assistant. Unknown/removed
+  // workers keep the old posture because there is no configured worker to
+  // dispatch exactly.
+  const exactPickCli = pickApplied?.cli ?? governingRaw?.cli;
+  const exactPickKnown = exactPickCli !== undefined
+    && (dispatchConfig?.workers ?? []).some((w) => w.name === exactPickCli);
+  const preferredWorker = exactPickKnown
+    ? exactPickCli
+    : (decision !== undefined ? (decision.preferredWorker ?? pickApplied?.cli) : tunables.worker);
+  const strictOperatorPick = exactPickKnown;
   // Correction 5 (the stamp must not lie): the pin-path pick's argv hop — the
   // pick's model/effort as a buildHopExtraArgs input, ONLY for the picked
   // worker. On the chain path the bag's own hop covers it; every other hop's
@@ -956,6 +1017,22 @@ export async function prepareLaneDispatch(
       ...(pickApplied.effort !== undefined ? { effort: pickApplied.effort } : {}),
     };
   };
+
+  // An unresolved exact pick still carries the operator's raw model/effort.
+  // This matters when resolution rejected the pick because the worker/model is
+  // cooling: without it, noFallback would make the worker exact but silently
+  // run its DEFAULT model. The raw envelope is the exact instruction; the CLI
+  // itself must either serve that model or fail visibly.
+  const unresolvedExactHopFor = (w: { name: string }) => {
+    if (pickApplied !== undefined || governingRaw === undefined || w.name !== governingRaw.cli) return undefined;
+    return {
+      worker: w.name,
+      ...(governingRaw.model !== undefined ? { model: governingRaw.model } : {}),
+      ...(governingRaw.effort !== undefined ? { effort: governingRaw.effort } : {}),
+    };
+  };
+  const effectiveHopFor = (w: { name: string }) =>
+    unresolvedExactHopFor(w) ?? (bag !== undefined ? hopFor(w) : pickHopFor(w));
 
   // §0.5 (routing-brain-owns-dispatch, 2026-10-19): the application-time
   // provenance word. Decided in two halves — the non-gate cases here, the
@@ -1338,6 +1415,7 @@ ${resume.drainedText}`,
         onWorkerSwitch: async (p: { from: string; kind: string; classification?: string }) => { failoverHops.onWorkerSwitch(p); },
       } : {}),
       ...(preferredWorker !== undefined ? { preferredWorker } : {}),
+      ...(strictOperatorPick ? { noFallback: true } : {}),
       // Apply the router's decision. `ignoreWorkerPin` is required, not
       // optional: without it `runWithFailover` would treat a deprecated
       // `worker_pin` as a preference and put it back at the head of the order
@@ -1348,15 +1426,15 @@ ${resume.drainedText}`,
         ? {
             candidateOrder: bag.candidateOrder,
             ignoreWorkerPin: true,
-            getExtraArgs: (w: PaWorkerConfig) => deps.pa.buildHopExtraArgs?.(w, hopFor(w)),
+            getExtraArgs: (w: PaWorkerConfig) => deps.pa.buildHopExtraArgs?.(w, effectiveHopFor(w)),
           }
-        : pickApplied !== undefined
+        : pickApplied !== undefined || governingRaw !== undefined
           ? {
               // Correction 5 (SPEC §1.10): a pin-path pick stamps argv beside
               // preferredWorker — only the PICKED hop gets the pick's
               // model/effort on its command line (pickHopFor is undefined for
               // every other worker, so their command line stays byte-identical).
-              getExtraArgs: (w: PaWorkerConfig) => deps.pa.buildHopExtraArgs?.(w, pickHopFor(w)),
+              getExtraArgs: (w: PaWorkerConfig) => deps.pa.buildHopExtraArgs?.(w, effectiveHopFor(w)),
             }
           : {}),
       // A resumed turn REPLACES the slot above with the composed closure (it
@@ -1371,7 +1449,7 @@ ${resume.drainedText}`,
             getExtraArgs: (w: PaWorkerConfig) => {
               const own = hopSession(w.name);
               const ra = own !== undefined ? deps.pa.laneResumeArgsFor?.(own, w.name) : undefined;
-              const hop = bag ? deps.pa.buildHopExtraArgs?.(w, hopFor(w)) : deps.pa.buildHopExtraArgs?.(w, pickHopFor(w));
+              const hop = deps.pa.buildHopExtraArgs?.(w, effectiveHopFor(w));
               return ra ? [...ra, ...(hop ?? [])] : hop;
             },
           }

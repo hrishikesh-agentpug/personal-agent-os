@@ -389,3 +389,65 @@ describe('CLI catalog metadata in the tolerant reader', () => {
     assert.equal('priceTiers' in detail, false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 2026-12-04 F2: catalogContentHealth — the pure content-health classifier.
+// ---------------------------------------------------------------------------
+
+describe('catalogContentHealth (F2, 2026-12-04)', () => {
+  const EMPTY = { status: 'unusable', fresh: [], stale: [], unverified: [], broken: [] };
+
+  it('1. null/undefined catalog => unusable with empty lists', async () => {
+    const mod = await loadCatalogMod();
+    assert.deepEqual(mod.catalogContentHealth(null), EMPTY);
+    assert.deepEqual(mod.catalogContentHealth(undefined), EMPTY);
+  });
+
+  it('2. workers {} => unusable (an empty roster is not a legitimate lineup)', async () => {
+    const mod = await loadCatalogMod();
+    assert.deepEqual(mod.catalogContentHealth({ workers: {} } as any), EMPTY);
+  });
+
+  it('3. fresh + carried + unverified => ok with the three lists', async () => {
+    const mod = await loadCatalogMod();
+    const catalog = makeCatalog({
+      fakea: { live: ['ma'], source: 'live probe: fake models', probed: true },
+      fakeb: { live: ['mb'], source: `${mod.STALE_LINEUP_SOURCE_PREFIX} from the previous catalog (probe failed)` },
+      fakec: { live: ['mc'], source: mod.UNVERIFIED_LINEUP_SOURCE },
+    });
+    assert.deepEqual(mod.catalogContentHealth(catalog), { status: 'ok', fresh: ['fakea'], stale: ['fakeb'], unverified: ['fakec'], broken: [] });
+  });
+
+  it('4. carried + unverified only => unusable with the same lists', async () => {
+    const mod = await loadCatalogMod();
+    const catalog = makeCatalog({
+      fakeb: { live: ['mb'], source: `${mod.STALE_LINEUP_SOURCE_PREFIX} from the previous catalog (probe failed)` },
+      fakec: { live: ['mc'], source: mod.UNVERIFIED_LINEUP_SOURCE },
+    });
+    const health = mod.catalogContentHealth(catalog);
+    assert.equal(health.status, 'unusable');
+    assert.deepEqual(
+      { fresh: health.fresh, stale: health.stale, unverified: health.unverified, broken: health.broken },
+      { fresh: [], stale: ['fakeb'], unverified: ['fakec'], broken: [] },
+    );
+  });
+
+  it('5. a string entry and an empty-live entry are broken; no fresh worker => unusable', async () => {
+    const mod = await loadCatalogMod();
+    const catalog: any = {
+      version: 1,
+      generatedAt: ISO_NOW,
+      workers: { fakebad: 'oops', fakeempty: { live: [], source: 'whatever', probed: false } },
+      deprecated: {},
+    };
+    const health = mod.catalogContentHealth(catalog);
+    assert.deepEqual(health.broken, ['fakebad', 'fakeempty']);
+    assert.equal(health.status, 'unusable');
+  });
+
+  it('6. the two source constants', async () => {
+    const mod = await loadCatalogMod();
+    assert.equal(mod.STALE_LINEUP_SOURCE_PREFIX, 'stale cached lineup');
+    assert.equal(mod.UNVERIFIED_LINEUP_SOURCE, 'config values (unverified lineup)');
+  });
+});

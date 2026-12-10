@@ -45,6 +45,7 @@ import {
   recordBusyAsk,
   renderDigest,
   retryAsk,
+  seedForkNotes,
   type AutoOp,
   type PublicNote,
 } from '../thread-notes-store.js';
@@ -1147,6 +1148,120 @@ describe('thread-notes-store: locked notes (the assistant may edit unlocked note
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('seedForkNotes (schema v30)', () => {
+  it('(a) copies every active note with text/source/edited/pinned/locked kept and new ids, lineage note first', () => {
+    const f = fixture();
+    try {
+      const mine = addNote(f.db, f.tenantA, f.convA, { text: 'operator note', locked: true });
+      applyAutoOps(f.db, f.tenantA, f.convA, {
+        ...noAliases,
+        ops: [
+          { op: 'add', text: 'auto fact' },
+          { op: 'add', text: 'plain auto' },
+        ],
+        newCursorEventId: 1,
+      });
+      const autoFact = listNotes(f.db, f.tenantA, f.convA).find((n) => n.text === 'auto fact') as PublicNote;
+      editNote(f.db, f.tenantA, f.convA, autoFact.id, { version: autoFact.version, text: 'auto fact, edited' });
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target' }).conversation_id;
+      const res = seedForkNotes(f.db, f.tenantA, f.convA, target, 'Continued from the parent conversation', new Date('2026-12-07T09:00:00Z'));
+      assert.equal(res.copied, 3);
+      const notes = listNotes(f.db, f.tenantA, target);
+      assert.equal(notes.length, 4);
+      // the lineage note leads: automatic, pinned, locked, text as given
+      const lineage = notes[0]!;
+      assert.equal(lineage.text, 'Continued from the parent conversation');
+      assert.equal(lineage.source, 'auto');
+      assert.equal(lineage.pinned, true);
+      assert.equal(lineage.locked, true);
+      assert.equal(lineage.source_task_id, null);
+      assert.equal(lineage.source_ask_id, null);
+      const byText = new Map(notes.map((n) => [n.text, n]));
+      const op = byText.get('operator note')!;
+      assert.equal(op.source, 'you');
+      assert.equal(op.locked, true);
+      assert.notEqual(op.id, mine.id, 'the copies carry fresh ids');
+      const edited = byText.get('auto fact, edited')!;
+      assert.equal(edited.edited, true);
+      assert.equal(edited.source, 'auto');
+      const plain = byText.get('plain auto')!;
+      assert.equal(plain.edited, false);
+      assert.equal(plain.locked, false);
+      assert.ok(notes.every((n) => n.source_task_id === null && n.source_ask_id === null), 'the parent turn/ask ids are not copied');
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('(b) a dismissed parent note is not copied', () => {
+    const f = fixture();
+    try {
+      applyAutoOps(f.db, f.tenantA, f.convA, { ...noAliases, ops: [{ op: 'add', text: 'doomed note' }], newCursorEventId: 1 });
+      const doomed = listNotes(f.db, f.tenantA, f.convA).find((n) => n.text === 'doomed note') as PublicNote;
+      assert.equal(deleteNote(f.db, f.tenantA, f.convA, doomed.id).dismissed, true);
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target 2' }).conversation_id;
+      const res = seedForkNotes(f.db, f.tenantA, f.convA, target, 'lineage', undefined);
+      assert.equal(res.copied, 0);
+      const notes = listNotes(f.db, f.tenantA, target);
+      assert.equal(notes.length, 1);
+      assert.ok(!notes.some((n) => n.text === 'doomed note'), 'the dismissed note never crossed');
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('(c) a target that already holds a note copies nothing and inserts nothing', () => {
+    const f = fixture();
+    try {
+      addNote(f.db, f.tenantA, f.convA, { text: 'parent note' });
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target 3' }).conversation_id;
+      addNote(f.db, f.tenantA, target, { text: 'already here' });
+      const res = seedForkNotes(f.db, f.tenantA, f.convA, target, 'lineage', undefined);
+      assert.deepEqual(res, { copied: 0 });
+      assert.deepEqual(listNotes(f.db, f.tenantA, target).map((n) => n.text), ['already here']);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('(c2) a blank lineage text throws the store 400 error and writes nothing', () => {
+    const f = fixture();
+    try {
+      addNote(f.db, f.tenantA, f.convA, { text: 'parent note' });
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target 4' }).conversation_id;
+      expectNotesError(() => seedForkNotes(f.db, f.tenantA, f.convA, target, '   '), 400, 'Write something first.');
+      assert.equal(listNotes(f.db, f.tenantA, target).length, 0);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('(d) the copy stops at NOTES_ACTIVE_MAX active notes in the target', () => {
+    const f = fixture();
+    try {
+      for (let i = 0; i < NOTES_ACTIVE_MAX; i += 1) addNote(f.db, f.tenantA, f.convA, { text: `note ${i}` });
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target 5' }).conversation_id;
+      const res = seedForkNotes(f.db, f.tenantA, f.convA, target, 'lineage', undefined);
+      assert.equal(res.copied, NOTES_ACTIVE_MAX - 1, 'the lineage note takes one slot of the cap');
+      assert.equal(listNotes(f.db, f.tenantA, target).length, NOTES_ACTIVE_MAX);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it('(e) the target stored digest contains the lineage text', () => {
+    const f = fixture();
+    try {
+      const target = createTask(f.db, f.tenantA, { source: 'text', requestText: 'fork target 6' }).conversation_id;
+      seedForkNotes(f.db, f.tenantA, f.convA, target, 'The lineage note text', undefined);
+      const digest = getNotesState(f.db, f.tenantA, target)?.digest_text ?? '';
+      assert.ok(digest.includes('The lineage note text'), 'the digest leads with the lineage note');
+    } finally {
+      f.cleanup();
     }
   });
 });

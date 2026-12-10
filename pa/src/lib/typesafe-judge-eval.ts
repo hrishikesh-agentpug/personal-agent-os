@@ -25,7 +25,6 @@ import { askSystemOne, isTypeSafeConfigured, renderTypeSafeCriterion } from './t
 import {
   classifyRequestText,
   classifyWithAgy,
-  DEFAULT_AGY_JUDGE_MODEL,
   DEFAULT_AGY_JUDGE_TIMEOUT_MS,
   judgeWithTypeSafe,
   REQUEST_CLASS_QUESTION,
@@ -33,6 +32,7 @@ import {
   type RequestClass,
   type RequestClassJudgePolicy,
 } from './request-class-judge.js';
+import { readModelCatalogFile } from './model-catalog.js';
 import { classifiableRequestText, voiceInboxLedgerPath } from './voice-inbox-ledger.js';
 import { openReadonly } from './voice-inbox-transcribe.js';
 import { printSummary, summarizeQuestion } from './eval-bands.js';
@@ -52,7 +52,6 @@ export const JUDGE_PRECISION_TARGET = 0.9;
 export const JUDGE_EVAL_MAX_CONSECUTIVE_UNAVAILABLE = 5;
 export const JUDGE_EVAL_LABELS_FILE = 'judge-labels.jsonl';
 export const LABELER_BATCH_SIZE = 20;
-export const LABELER_MODEL = 'opus';
 export const LABELER_EFFORT = 'high';
 export const LABELER_TIMEOUT_MS = 300_000;
 export const LABELER_MAX_STDOUT_BYTES = 2_000_000;
@@ -308,9 +307,30 @@ export function buildLabelerPreamble(): string {
   ].join('\n');
 }
 
+/**
+ * The labeler's model from the catalogue ONLY: the claude worker's Opus-tier
+ * id. The concrete id the `opus` alias dispatches today (`aliasTargets.opus`,
+ * when it is live) wins; the bare alias is accepted only when the catalogue
+ * lists it as live and names no target. No catalogue, no claude entry, or
+ * neither form => undefined, and the eval refuses to label (exit 1) — it
+ * never falls back to a name written here. `opus` here is a TIER word.
+ */
+export function resolveLabelerModel(): string | undefined {
+  const catalog = readModelCatalogFile();
+  const entry = catalog?.workers['claude'];
+  if (!entry || !Array.isArray(entry.live)) return undefined;
+  const live = entry.live.filter((id): id is string => typeof id === 'string');
+  const targets = entry.aliasTargets?.['opus'];
+  const target = Array.isArray(targets)
+    ? targets.find((id): id is string => typeof id === 'string' && live.includes(id))
+    : undefined;
+  if (target !== undefined) return target;
+  return live.includes('opus') ? 'opus' : undefined;
+}
+
 /** Changes whenever the rubric or the labeler model changes, so stale cached labels stop counting. */
 export function labelerRubricVersion(): string {
-  return createHash('sha256').update(`${LABELER_MODEL}\n${buildLabelerPreamble()}`).digest('hex').slice(0, 12);
+  return createHash('sha256').update(`${resolveLabelerModel()}\n${buildLabelerPreamble()}`).digest('hex').slice(0, 12);
 }
 
 export function buildLabelerPrompt(records: ReadonlyArray<{ id: string; text: string }>): string {
@@ -421,11 +441,11 @@ export function readLabelCache(path: string, rubric: string): Map<string, Cached
 export type LabelerCallResult = { ok: true; stdout: string } | { ok: false; error: string; stdout?: string };
 export type LabelerRunner = (prompt: string) => Promise<LabelerCallResult>;
 
-export function labelerArgs(): string[] {
+export function labelerArgs(model: string): string[] {
   return [
     '-p',
     '--model',
-    LABELER_MODEL,
+    model,
     '--effort',
     LABELER_EFFORT,
     '--output-format',
@@ -456,8 +476,10 @@ export function createClaudeLabelerRunner(
   command: string,
   cwd: string,
   timeoutMs: number = LABELER_TIMEOUT_MS,
-  args: string[] = labelerArgs(),
-  env?: NodeJS.ProcessEnv
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  // shell:true is for a Windows .bat/.cmd wrapper; the caller passes the command and args already shell-quoted.
+  opts?: { shell?: boolean }
 ): LabelerRunner {
   return (prompt: string) =>
     new Promise<LabelerCallResult>((resolve) => {
@@ -487,7 +509,7 @@ export function createClaudeLabelerRunner(
         child = spawn(command, args, {
           cwd,
           env: resolvedEnv,
-          shell: false,
+          shell: opts?.shell === true,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -554,6 +576,8 @@ export async function labelRows(
     cache: ReadonlyMap<string, CachedLabel>;
     cachePath: string;
     rubric: string;
+    /** The catalogue-resolved labeler model, written into every cached record. */
+    model: string;
     nowIso: () => string;
   }
 ): Promise<LabelOutcome> {
@@ -597,7 +621,7 @@ export async function labelRows(
           label: got.label,
           reason: String(redactSecrets(got.reason)),
           rubric: deps.rubric,
-          model: LABELER_MODEL,
+          model: deps.model,
           labeledAt: deps.nowIso(),
           source: r.source,
           text: r.text,
@@ -682,11 +706,53 @@ export interface JudgeEvalDeps {
   agyFn?: typeof classifyWithAgy;
 }
 
+/** Effort-tier words Antigravity appends to a family id, cheapest first. This
+ *  is a TIER VOCABULARY, not a model name — the catalogue supplies every id. */
+export const AGY_EFFORT_LADDER: readonly string[] = ['low', 'medium', 'high', 'xhigh'];
+
+/**
+ * The agy judge model from the catalogue ONLY: the cheapest effort tier of a
+ * live family (a code/general classification does not need the flagship).
+ *  - every live id is read as `<family>-<tier>`; an id whose suffix is not a
+ *    ladder tier takes no part
+ *  - ONE family with tiered ids  => its cheapest tier
+ *  - SEVERAL families            => the cheapest tier of the family the
+ *    catalogue's own `default` names; no such default => undefined
+ *  - no tiered id, no catalogue entry, empty live => undefined
+ * undefined makes classifyWithAgy omit `--model` and lets the CLI pick its own
+ * default. A model name is NEVER written here, and the flagship is NEVER
+ * picked by position. A wrong-shaped entry (missing or non-array `live`)
+ * reads the same as no entry.
+ */
+export function resolveAgyJudgeModel(): string | undefined {
+  const catalog = readModelCatalogFile();
+  const entry = catalog?.workers['agy'];
+  const live = entry && Array.isArray(entry.live)
+    ? entry.live.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  if (live.length === 0) return undefined;
+  const cheapestByFamily = new Map<string, { tier: number; id: string }>();
+  for (const id of live) {
+    const cut = id.lastIndexOf('-');
+    if (cut <= 0) continue;
+    const tier = AGY_EFFORT_LADDER.indexOf(id.slice(cut + 1));
+    if (tier === -1) continue;
+    const family = id.slice(0, cut);
+    const best = cheapestByFamily.get(family);
+    if (best === undefined || tier < best.tier) cheapestByFamily.set(family, { tier, id });
+  }
+  if (cheapestByFamily.size === 0) return undefined;
+  if (cheapestByFamily.size === 1) return [...cheapestByFamily.values()][0]!.id;
+  const preferred = typeof entry?.default === 'string' ? entry.default : '';
+  const cut = preferred.lastIndexOf('-');
+  return cut > 0 ? cheapestByFamily.get(preferred.slice(0, cut))?.id : undefined;
+}
+
 /** The judge settings (built-in defaults — the routing_policy block that once
  *  tuned them is retired) and the claude worker's command. */
 export async function loadJudgeEvalConfig(): Promise<JudgeEvalConfig> {
   const config = await loadConfig();
-  const policy: RequestClassJudgePolicy = { judge_model: DEFAULT_AGY_JUDGE_MODEL, judge_timeout_ms: DEFAULT_AGY_JUDGE_TIMEOUT_MS };
+  const policy: RequestClassJudgePolicy = { judge_model: resolveAgyJudgeModel(), judge_timeout_ms: DEFAULT_AGY_JUDGE_TIMEOUT_MS };
   const claude = config.workers.find((w) => w.name === 'claude');
   return { policy, claudeCommand: claude?.command ?? 'claude' };
 }
@@ -728,10 +794,17 @@ export async function runJudgeEval(opts: JudgeEvalOptions, deps: JudgeEvalDeps):
   }
   const labelsPath = join(evalDir, JUDGE_EVAL_LABELS_FILE);
   const rubric = labelerRubricVersion();
+  const labelerModel = resolveLabelerModel();
   const cache = readLabelCache(labelsPath, rubric);
   const cachedRows = rows.filter((r) => cache.has(r.id));
   const cachedUnclear = cachedRows.filter((r) => cache.get(r.id)?.label === 'unclear').length;
   const toLabel = rows.length - cachedRows.length;
+  // Brief F1 (2026-12-04): no catalogue-listed labeler model, no labelling —
+  // never a name written here. A fully cached run (toLabel === 0) proceeds.
+  if (toLabel > 0 && labelerModel === undefined) {
+    print('typesafe judge-eval: the model catalogue lists no Opus model for the claude worker, so the labeler has no model; nothing was sent');
+    return 1;
+  }
   if (opts.dryRun) {
     const judgeRows = opts.labelsOnly ? [] : rows.filter((r) => cache.get(r.id)?.label !== 'unclear');
     const estTokens = judgeRows.reduce((sum, r) => sum + estimateTypeSafeInputTokens(r.text), 0);
@@ -761,13 +834,14 @@ export async function runJudgeEval(opts: JudgeEvalOptions, deps: JudgeEvalDeps):
     }
     const cwd = join(evalDir, 'labeler-cwd');
     mkdirSync(cwd, { recursive: true });
-    runner = createClaudeLabelerRunner(config.claudeCommand, cwd);
+    runner = createClaudeLabelerRunner(config.claudeCommand, cwd, LABELER_TIMEOUT_MS, labelerArgs(labelerModel!));
   }
   const outcome = await labelRows(rows, {
     runner: runner ?? (async () => ({ ok: false, error: 'no labeler' })),
     cache,
     cachePath: labelsPath,
     rubric,
+    model: labelerModel!,
     nowIso: () => new Date(nowFn()).toISOString(),
   });
   let code = 0;
@@ -826,7 +900,7 @@ export async function runJudgeEval(opts: JudgeEvalOptions, deps: JudgeEvalDeps):
     let agy: string = 'not-sampled';
     if (agySet.has(r.id)) {
       const agyClass = await agyFn(r.text, {
-        model: config.policy.judge_model ?? DEFAULT_AGY_JUDGE_MODEL,
+        model: config.policy.judge_model,
         timeoutMs: config.policy.judge_timeout_ms ?? DEFAULT_AGY_JUDGE_TIMEOUT_MS,
         command: config.policy.judge_command,
       });

@@ -1059,5 +1059,48 @@ class TestShimIntegrity(unittest.TestCase):
             self.assertIsNone(finding)
 
 
+class CatalogModelValuesTest(unittest.TestCase):
+    """catalog_model_values — catalogue-first live lineup, fail-open to []
+    (operator directive 2026-12-04). Hermetic temp dirs only."""
+
+    def test_live_lineup_from_temp_catalog(self):
+        """A temp model-catalog.json yields the worker's live list verbatim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / "model-catalog.json"
+            tmp_path.write_text(json.dumps({
+                "version": 1,
+                "generatedAt": "...",
+                "workers": {"zclaude": {"live": ["glm-9.9"]}},
+                "deprecated": {},
+            }), encoding="utf-8")
+            self.assertEqual(wcs.catalog_model_values("zclaude", path=tmp_path), ["glm-9.9"])
+
+    def test_missing_catalog_returns_empty(self):
+        """A missing catalogue file returns [], never raises."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                wcs.catalog_model_values("zclaude", path=Path(tmp) / "definitely-not-there.json"),
+                [])
+
+    def test_corrupt_catalog_returns_empty(self):
+        """An unparseable catalogue file returns [], never raises."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "model-catalog.json"
+            bad.write_text("{not json", encoding="utf-8")
+            self.assertEqual(wcs.catalog_model_values("zclaude", path=bad), [])
+
+    def test_unknown_worker_returns_empty(self):
+        """A worker the catalogue does not cover returns []."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp) / "model-catalog.json"
+            tmp_path.write_text(json.dumps({
+                "version": 1,
+                "generatedAt": "...",
+                "workers": {"zclaude": {"live": ["glm-9.9"]}},
+                "deprecated": {},
+            }), encoding="utf-8")
+            self.assertEqual(wcs.catalog_model_values("unknown-worker", path=tmp_path), [])
+
+
 if __name__ == "__main__":
     unittest.main()

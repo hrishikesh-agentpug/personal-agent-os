@@ -29,8 +29,9 @@ describe('MAINTENANCE_JOBS registry', () => {
   // 2026-11-30 (bus-unify P7): +bus-ingest (cross-machine link: inbound gate, receipts, outbox) → 66.
   // 2026-12-05 (branch-merge-flow WP-17): +release-nightly, +flow-watch, +flow-pullback → 69.
   // 2026-12-06 (model-slot-reap): +model-slot-reap (leaked model-concurrency slot claims) → 70.
-  it('registry declares 70 jobs (70 pa + 0 bot) with the expected names', () => {
-    assert.equal(MAINTENANCE_JOBS.length, 70);
+  // 2026-12-09 (machine exchange): +flow-exchange (machines share framework changes every 15 min) → 71.
+  it('registry declares 71 jobs (71 pa + 0 bot) with the expected names', () => {
+    assert.equal(MAINTENANCE_JOBS.length, 71);
     const names = MAINTENANCE_JOBS.map((j) => j.name).sort();
     assert.deepEqual(names, [
       'alert-census',
@@ -55,6 +56,7 @@ describe('MAINTENANCE_JOBS registry', () => {
       'dictation-app-profile-review',
       'dictation-prune',
       'end-of-day-commit',
+      'flow-exchange',
       'flow-pullback',
       'flow-watch',
       'inbox-idle-restart',
@@ -118,8 +120,8 @@ describe('MAINTENANCE_JOBS registry', () => {
     assert.equal(names.indexOf('bus-ingest'), names.indexOf('bus-prune') + 1, 'registered right after bus-prune');
   });
 
-  it('splits jobs correctly by host (70 pa, 0 bot)', () => {
-    assert.equal(jobsForHost('pa').length, 70);
+  it('splits jobs correctly by host (71 pa, 0 bot)', () => {
+    assert.equal(jobsForHost('pa').length, 71);
     assert.equal(jobsForHost('bot').length, 0);
     assert.deepEqual(jobsForHost('bot').map((j) => j.name), []);
   });

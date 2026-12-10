@@ -695,6 +695,8 @@ def _build_pii_prompt(content: str, tripwires: list[str],
                       intro: str = "added lines (git diff)",
                       header: str = "Added lines to analyze") -> str:
     """Shared prompt for the LLM semantic scan (agy + zclaude fallback)."""
+    if tripwires:
+        tripwires = _piece_list(content, tripwires)
     tripwire_ctx = ""
     if tripwires:
         tripwire_ctx = "\nAlso specifically flag:\n" + "\n".join(f"- {t}" for t in tripwires)
@@ -1071,6 +1073,47 @@ def _tripwire_bank(tripwires: list[str], load: bool = True):
             _TRIPWIRE_BANKS.clear()
         _TRIPWIRE_BANKS[key] = bank
     return bank
+
+
+def _piece_list(text: str, tripwires: list[str]) -> list[str]:
+    """The word-list entries the judge must see for ONE piece: the literal
+    prefilter's candidates, plus every entry one of whose own words occurs in
+    any view folded with fold_lower, plus every entry with no own words (the
+    always-shown floor). Fail-safe toward showing MORE: a scanner module
+    without fold_lower/own_words, or any error in the body, returns the whole
+    list. Never raises, mutates no input, same output every call and process."""
+    if not tripwires:
+        return []
+    try:
+        # The module is reused when this process already loaded one, else it is
+        # loaded from the guard's OWN tools root — never from <git toplevel>:
+        # the strict judge runs with cwd = the scanned snapshot, and resolving
+        # by git toplevel would execute the scanned tree's pii_ci_scan.py (the
+        # scan_verdict hardening test pins exactly this).
+        mod = next((m for m in _STRUCTURAL_CACHE.values()
+                    if m is not None and hasattr(m, "fold_lower")
+                    and hasattr(m, "own_words")), None)
+        if mod is None:
+            here = globals().get("__file__")
+            if here:
+                mod = load_structural(os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(here))),
+                    "pii_ci_scan.py"))
+        fold = getattr(mod, "fold_lower", None)
+        words_of = getattr(mod, "own_words", None)
+        if fold is None or words_of is None:
+            return list(tripwires)
+        views = _token_variants(text)
+        bank = _tripwire_bank(tripwires, load=False)
+        shown = {n for n, _rx in bank.candidates(views)}
+        folded = [fold(v) for v in views]
+        for n, pattern in enumerate(tripwires, start=1):
+            words = words_of(pattern)
+            if not words or any(w in v for v in folded for w in words):
+                shown.add(n)
+        return [t for n, t in enumerate(tripwires, start=1) if n in shown]
+    except Exception:
+        return list(tripwires)
 
 
 def scan_path(path: str, tripwires: list[str]) -> list[str]:
@@ -1803,8 +1846,9 @@ def commit_mode(msg_file: str | None) -> int:
 # state file, and treats "no verdict" as INCOMPLETE rather than as clean.
 # Stdout carries locations and counts only; reasons stay in the state file.
 
-STRICT_PROMPT_VERSION = "strict-v1"
+STRICT_PROMPT_VERSION = "strict-v2"
 STRICT_MAX_LINES = 400        # the prompt's own cap — a chunk must never exceed it
+STRICT_MIN_PIECE_LINES = 200  # content-cut floor: a piece holds at least this many lines
 STRICT_MAX_CHARS = 48000
 STRICT_MAX_LINE = 4000
 STRICT_BACKOFF_DEFAULT = (30, 60, 120)
@@ -1942,6 +1986,11 @@ def strict_build_chunks(files: list[tuple[str, str]]) -> list[dict]:
                         rng[-1][2] = lineno
                     else:
                         rng.append([path, lineno, lineno])
+                    if (len(cur["lines"]) >= STRICT_MIN_PIECE_LINES
+                            and int.from_bytes(hashlib.sha256(
+                                entry.encode("utf-8", "surrogateescape")).digest()[:8], "big")
+                                % STRICT_MIN_PIECE_LINES == 0):
+                        flush()
         flush()
     chunks: list[dict] = []
     seen: dict[str, dict] = {}
@@ -2178,6 +2227,8 @@ def _strict_run(args) -> int:
     pending = [c for c in chunks if c["id"] not in judged_rows]
     if args.limit is not None:
         pending = pending[:args.limit]
+    print(f"STRICT START chunks={total} reused={len(judged_rows)} to_read={len(pending)}",
+          flush=True)
 
     started = _utc_now()
 
@@ -2220,6 +2271,7 @@ def _strict_run(args) -> int:
         return res
 
     def judge(chunk: dict) -> dict:
+        shown = _piece_list(chunk["text"], tripwires)
         prompt = _build_strict_prompt(chunk["text"], tripwires)
         first = one_vote(prompt)
         if first["verdict"] == "VIOLATION":
@@ -2245,13 +2297,14 @@ def _strict_run(args) -> int:
             print(f"STRICT CONFIRM chunk={chunk['id'][:8]} votes={joined} "
                   f"verdict={verdict}", flush=True)
             out = {"verdict": verdict, "votes": joined, "latency_s": first["latency_s"],
-                   "reason": first["reason"] if verdict == "VIOLATION" else ""}
+                   "reason": first["reason"] if verdict == "VIOLATION" else "",
+                   "list_shown": len(shown)}
             if verdict == "CLEAN":
                 out["flagged_reason"] = first["reason"]
             return out
         if first["verdict"] is None:
             return first  # failed first vote: returned as today, no row is written
-        return dict(first, votes="C")
+        return dict(first, votes="C", list_shown=len(shown))
 
     processed = 0
     failed = 0
@@ -2280,7 +2333,7 @@ def _strict_run(args) -> int:
                     row = {"chunk": c["id"], "ranges": c["ranges"], "verdict": res["verdict"],
                            "engine": args.engine, "ts": _utc_now(),
                            "reason": res["reason"], "latency_s": res["latency_s"],
-                           "votes": res["votes"]}
+                           "votes": res["votes"], "list_shown": res["list_shown"]}
                     if "flagged_reason" in res:
                         row["flagged_reason"] = res["flagged_reason"]
                     _state_append(state, row)

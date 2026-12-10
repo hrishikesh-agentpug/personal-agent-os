@@ -2,7 +2,7 @@
  *  Status refs keep only the latest phase, so the watch records every `backup-done` it sees in
  *  detector-state.json; the morning detector then asks whether each machine's backup landed since 22:00. */
 import { type DetectorState } from './detector-state.js';
-import { evalMorning, FLOW_SUBJECTS, localDate, applyLadder, clearAlarms, type LadderOutcome } from './detectors.js';
+import { backupMachines, evalMorning, FLOW_SUBJECTS, localDate, applyLadder, clearAlarms, type LadderOutcome } from './detectors.js';
 import { page } from './page.js';
 import { getStatus, StatusError } from './status.js';
 import { type FlowContext } from './run-git.js';
@@ -11,7 +11,7 @@ import { type FlowContext } from './run-git.js';
 export function observeBackups(ctx: FlowContext, st: DetectorState, now: Date): void {
   const h = now.getHours();
   if (h < 22 && h >= 7) return;
-  for (const m of ctx.flow.machines ?? []) {
+  for (const m of backupMachines(ctx)) {
     try {
       const s = getStatus(ctx, m, now);
       if (s && s.phase === 'backup-done') st.backupSeen[m] = s.at;

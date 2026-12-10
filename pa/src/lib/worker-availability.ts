@@ -52,8 +52,8 @@ import {
   withRateLimitStoreLock,
 } from './availability-store.js';
 import type { RateLimitClassification, RateLimitState, WorkerCooldown } from './availability-store.js';
-import { computeHeadroom, readQuotaStates } from './model-router/quota-headroom.js';
-import type { QuotaStateFile } from './model-router/quota-headroom.js';
+import { computeHeadroom, quotaFileFresh, readQuotaStates } from './model-router/quota-headroom.js';
+import type { QuotaStateFile, QuotaWindow } from './model-router/quota-headroom.js';
 
 // ── (c) the class taxonomy ──────────────────────────────────────────────────
 
@@ -204,6 +204,70 @@ export async function consecutiveFailuresFor(worker: string): Promise<number> {
   return rec.streak;
 }
 
+// ── (a2) measured exhaustion — a spent provider window IS a bench ───────────
+
+/** A spent window with NO stated reset (a rolling window) benches the worker
+ *  for this long; the next measurement then re-decides. Never a guessed
+ *  multi-day window. */
+const NO_RESET_BENCH_MS = 60 * 60 * 1000;
+
+/**
+ * The provider's own "this allowance is spent" fact, as an until-stamp.
+ *
+ * Trusting rule (operator directive 2026-12-04, voice task vi-5de933ec161e): a
+ * FRESH measurement is the authority — a live window at usedPct >= 100 benches
+ * the worker until that window resets, instead of only demoting it in scoring
+ * (the demote-only rule let a 100%-spent worker stay in every failover chain).
+ * Freshness (`quotaFileFresh`) is the guard against a stale read; no other
+ * paranoia is layered on top.
+ *
+ * POOLED files (agy: gemini + claude/gpt) bench only when EVERY pool with a
+ * live window is spent — one exhausted pool must not bench a worker whose
+ * other pool has room. `scope: 'paid'` windows are ignored: a spent plan quota
+ * does not mean the worker's free models cannot answer (devin's ruling).
+ */
+export function measuredExhaustion(file: QuotaStateFile | undefined, nowMs: number): string | undefined {
+  if (!file || !quotaFileFresh(file, nowMs)) return undefined;
+  const live = (Array.isArray(file.windows) ? file.windows : []).filter(
+    (w) => w && typeof w.usedPct === 'number' && w.scope !== 'paid'
+      && (w.resetsAt == null || Date.parse(w.resetsAt) > nowMs),
+  );
+  if (live.length === 0) return undefined;
+  const untilOf = (w: QuotaWindow): number => {
+    const at = w.resetsAt == null ? Number.NaN : Date.parse(w.resetsAt);
+    return Number.isFinite(at) ? at : nowMs + NO_RESET_BENCH_MS;
+  };
+  const pooled = live.every((w) => w.pool === 'gemini' || w.pool === '3p');
+  if (pooled) {
+    const perPool = new Map<string, { spent: boolean; until: number }>();
+    for (const w of live) {
+      const pool = w.pool as string;
+      const prev = perPool.get(pool);
+      perPool.set(pool, {
+        spent: (prev?.spent ?? false) || w.usedPct >= 100,
+        until: Math.max(prev?.until ?? 0, w.usedPct >= 100 ? untilOf(w) : 0),
+      });
+    }
+    if ([...perPool.values()].some((p) => !p.spent)) return undefined;
+    return new Date(Math.max(...[...perPool.values()].map((p) => p.until))).toISOString();
+  }
+  const spent = live.filter((w) => w.usedPct >= 100);
+  if (spent.length === 0) return undefined;
+  return new Date(Math.max(...spent.map(untilOf))).toISOString();
+}
+
+/** One worker's measured bench as a live-record shape, or undefined. Faults
+ *  read as no bench (an unreadable quota dir never invents one). */
+async function measuredBench(worker: string, nowMs: number): Promise<LiveRecord | undefined> {
+  try {
+    const files = await readQuotaStates();
+    const until = measuredExhaustion(files[worker], nowMs);
+    return until === undefined ? undefined : { key: worker, until, classification: 'quota-exhausted' };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface WorkerVerdictOpts {
   preferredWorker?: string;
   workerPin?: string;
@@ -236,13 +300,17 @@ export async function workerVerdict(worker: string, opts: WorkerVerdictOpts = {}
     && opts.preferredWorker !== worker
     && opts.workerPin !== worker;
   const entry: WorkerCooldown | undefined = state[worker];
+  const nowMs = Date.now();
+  // A live cooldown outranks a measured bench; with no cooldown, the provider's
+  // own spent window is the bench (2026-12-04 trusting rule).
+  const record = entry
+    ? { key: worker, until: entry.cooldown_until, ...(entry.classification !== undefined ? { classification: entry.classification } : {}) }
+    : await measuredBench(worker, nowMs);
   return evaluateAvailability({
     manualOnly: manualOnlyBan,
-    ...(entry
-      ? { cooldown: { key: worker, until: entry.cooldown_until, ...(entry.classification !== undefined ? { classification: entry.classification } : {}) } }
-      : {}),
+    ...(record ? { cooldown: record } : {}),
     consecutiveFailures: await consecutiveFailuresFor(worker),
-    nowMs: Date.now(),
+    nowMs,
   });
 }
 
@@ -264,9 +332,13 @@ export async function availabilityHealthSnapshot(
     state = {};
   }
   const nowMs = Date.now();
+  // One quota read for the whole snapshot: a measured spent window is cooling
+  // in every consumer that demotes on this map (the rung-3 floor, the router's
+  // health view), so a 100%-spent worker cannot head a chain.
+  const quotaFiles = await readQuotaStates().catch(() => ({} as Record<string, QuotaStateFile>));
   for (const name of workerNames) {
     result.set(name, {
-      isCoolingDown: isLive(state[name], nowMs),
+      isCoolingDown: isLive(state[name], nowMs) || measuredExhaustion(quotaFiles[name], nowMs) !== undefined,
       consecutiveFailures: await consecutiveFailuresFor(name),
     });
   }
@@ -596,6 +668,17 @@ export async function readAvailabilityDisplaySnapshot(
         ...(entry.classification !== undefined ? { classification: entry.classification } : {}),
       });
     }
+  }
+  // A measured spent window shows as a bench row even though nothing was
+  // written to the store — the page must not say "Ready" about a worker every
+  // dispatch already skips (2026-12-04).
+  const seen = new Set(rows.map((r) => r.worker));
+  const quotaFiles = await readQuotaStates().catch(() => ({} as Record<string, QuotaStateFile>));
+  for (const [worker, file] of Object.entries(quotaFiles)) {
+    if (seen.has(worker)) continue;
+    const until = measuredExhaustion(file, nowMs);
+    if (until === undefined) continue;
+    rows.push({ key: worker, worker, kind: 'worker', available: false, reason: 'cooldown', until, classification: 'quota-exhausted' });
   }
   return { rows, opencodeHealth: readOpencodeHealth(home, nowMs) };
 }

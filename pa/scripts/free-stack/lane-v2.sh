@@ -128,10 +128,9 @@ LOCK="$REPO_ROOT/scratch/lane-dclaude.lock"
 . "$REPO_ROOT/pa/scripts/free-stack/model-verdicts.sh"
 lane_register_start "$1" || true   # self-register in lane-launches.json (fail-open; see lane-register.sh)
 lane_resume_init "$1" || true   # resume list: a LANE_RESUME=1 relaunch skips the briefs the dead run completed
-KILO="kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free kilo:kilo/stepfun/step-3.7-flash:free kilo:kilo/poolside/laguna-s-2.1:free kilo:kilo/thinkingmachines/inkling-small:free kilo:kilo/dots-studio/dots-3-note-preview:free kilo:kilo/poolside/laguna-xs-2.1:free"  # ranked 2026-09-30: benchmarks + local runs (laguna-s quits early here); qwen3.8 excluded (kilo tool-schema error)
-KILOZ="kilo:zai-coding-plan/glm-5.3-flash"
-VERIFIERS="${URB_VERIFIERS:-$KILO opencode:opencode/space-bunny-free $KILOZ}"
-BUILDERS="${URB_BUILDERS:-opencode:opencode/space-bunny-free $KILO $KILOZ}"
+# No bootstrap model roster lives here (operator 2026-12-04): the inline
+# chain load derives the chain fresh from gen-chains.mjs + ~/.pa/model-catalog.json,
+# with chains.sh only as the emergency floor, before every brief.
 cd "$REPO_ROOT" || exit 2
 prompt() { echo "Read $BRIEFS/$1.md and execute it exactly. Report per its FINAL REPORT / FINAL section."; }
 declared_report() { # $1 = brief name; prints the brief's declared REPORT path (backticked in the md), '' if none
@@ -289,7 +288,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   elif _gen="$(node "$REPO_ROOT/pa/scripts/free-stack/gen-chains.mjs" 2>/dev/null)" && [ -n "$_gen" ]; then eval "$_gen"
   else . "$REPO_ROOT/pa/scripts/free-stack/chains.sh"
   fi
-  case "$brief" in *verify*|*-r[0-9]*) chain=$VERIFIERS;; *) chain=$BUILDERS;; esac
+  case "$brief" in *verify*|*-r[0-9]*) chain=${VERIFIERS:-};; *) chain=${BUILDERS:-};; esac
   name=$(echo "$brief" | sed -E 's/^[0-9]+[-_]//; s/[-_]/ /g')  # display name for progress events
   ok=0; bestreset=""; fileskip=0; blockedlogged=0; admitwait_logged=0
   # One reset-aware decision per brief (operator 2026-10-26; replaces the 4x900s loop): pass over

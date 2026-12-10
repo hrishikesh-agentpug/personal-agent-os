@@ -30,9 +30,11 @@
 
 import { exec, spawn } from 'child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { mkdir, rename, writeFile } from 'fs/promises';
 import { createConnection, type Socket } from 'net';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
+import { BUS_MACHINE_RE } from './bus-addresses.js';
 import { paHome } from '../paths.js';
 import {
   BUS_CARD_READER,
@@ -1107,4 +1109,50 @@ export async function deliverToMachineSpool(
     };
   }
   return { ok: true, msgId, host: target.host };
+}
+
+// -- local transport (profile peers, D2 2026-12-06) ----------------------------
+//
+// A machine-list entry with `transport: "local"` + `paHome` is a PROFILE PEER
+// on this machine: the route is a plain directory, so no ssh is involved. The
+// writer lands ONE file at `<peerPaHome>/bus/spool/<selfMachine>/<msgId>`
+// through a hidden `.<msgId>.tmp` sibling and a rename, so the peer's ingest
+// never sees a partial file under its real id. BOTH cross-machine writers
+// share this one helper: the send path (`pa bus send`, commands/bus.ts) and
+// the receipt flush (bus-ingest.ts, "Flush the outbox").
+
+/** One local-drop attempt — the local mirror of `BusSshDelivery`. */
+export type BusLocalDelivery =
+  | { ok: true; msgId: string; dir: string }
+  | { ok: false; msgId: string; dir: string; reason: string };
+
+/** Write one spool file into a local profile peer's install. `peerPaHome` and
+ *  `selfMachine` come from the caller's validated machine list (bus-machines.ts
+ *  already `~`-expanded `paHome`); they are re-checked here so a bad value can
+ *  never write outside a spool. The write is one hidden temp sibling plus a
+ *  rename — the peer's `spoolFiles` gate skips dotfiles and `.tmp` siblings, so
+ *  it can never read a half-written file under the real id. */
+export async function deliverToLocalSpool(
+  peerPaHome: string,
+  selfMachine: string,
+  msgId: string,
+  message: string,
+): Promise<BusLocalDelivery> {
+  assertMsgId(msgId);
+  if (typeof peerPaHome !== 'string' || peerPaHome.trim() === '') {
+    return { ok: false, msgId, dir: '', reason: 'bus local transport: the peer paHome is missing' };
+  }
+  if (typeof selfMachine !== 'string' || !BUS_MACHINE_RE.test(selfMachine)) {
+    return { ok: false, msgId, dir: '', reason: 'bus local transport: the self machine name is not a machine name' };
+  }
+  const dir = join(peerPaHome, 'bus', 'spool', selfMachine);
+  const tmpPath = join(dir, `.${msgId}.tmp`);
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(tmpPath, message, 'utf8');
+    await rename(tmpPath, join(dir, msgId));
+  } catch (err: unknown) {
+    return { ok: false, msgId, dir, reason: err instanceof Error ? err.message : String(err) };
+  }
+  return { ok: true, msgId, dir };
 }

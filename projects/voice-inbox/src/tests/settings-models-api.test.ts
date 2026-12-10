@@ -649,7 +649,7 @@ describe('GET /api/v1/settings/models — the cli-model-catalog (2026-10-26)', (
     deprecated: {},
   };
 
-  it('a catalogued worker gains the fifth source, retired rows and live-only counts', async () => {
+  it('a catalogued worker\'s rows are the catalog live list plus the pin — nothing else', async () => {
     const home = makeHome({ catalog: CATALOG });
     const fx = makeFixture(home);
     try {
@@ -659,34 +659,37 @@ describe('GET /api/v1/settings/models — the cli-model-catalog (2026-10-26)', (
 
         assert.deepEqual(
           agy.models.map((m) => m.id),
-          ['gemini-3.8-flash-high', 'gemini-3.8-flash-medium'],
-          'catalog ids merge into the existing union without reordering it'
+          ['gemini-3.8-flash-high'],
+          'the catalog live list IS the model set'
         );
         const live = agy.models[0] as Row;
         assert.deepEqual(
           live.sources,
-          ['declared', 'pinned', 'cli-catalog'],
-          'the catalog merges as the fifth source behind the config sources'
+          ['cli-catalog', 'pinned'],
+          'the catalog lineup plus the model the config pins, nothing else'
         );
-        assert.notEqual(live.deprecated, true, 'a model the catalog still lists is current');
-        const retired = agy.models[1] as Row;
-        assert.equal(retired.deprecated, true, 'declared-but-not-current → deprecated');
-        assert.equal((retired.sources as string[]).includes('cli-catalog'), false);
+        assert.equal(
+          agy.models.some((m) => m.id === 'gemini-3.8-flash-medium'),
+          false,
+          'a declared id the catalog dropped is not a row at all — not even a retired one'
+        );
+        assert.equal(live.deprecated, undefined, 'no row is ever flagged retired');
 
-        // Counts are live-only; the retired row rides alongside.
+        // Everything shown is current; the retired accounting stays in the
+        // payload at zero.
         assert.equal(agy.models_total, 1);
-        assert.equal(agy.models_enabled, 1, 'a retired row never counts toward on/off');
-        assert.equal(agy.models_deprecated, 1);
-        assert.equal(agy.models_note, '1 current · 1 retired (kept for history)');
+        assert.equal(agy.models_enabled, 1);
+        assert.equal(agy.models_deprecated, 0);
+        assert.equal(agy.models_note, '1 current');
 
         const summary = snap.summary as Summary;
-        assert.equal(summary.models_deprecated, 1);
+        assert.equal(summary.models_deprecated, 0);
         assert.equal(
           summary.models_total,
           snap.workers.reduce((n, w) => n + w.models_total, 0),
           'summary model counts are live-only'
         );
-        assert.equal(summary.all_on, true, 'a retired row never breaks all-on');
+        assert.equal(summary.all_on, true);
       });
     } finally {
       fx.cleanup();
@@ -956,7 +959,6 @@ const ALIAS_CONFIG = `workers:
       - models
 `;
 
-type AliasRow = SettingsModelRow;
 type AliasWorker = ReturnType<typeof workerOf>;
 
 function aliasCatalogFixture(): Record<string, unknown> {
@@ -1001,12 +1003,11 @@ describe('GET /api/v1/settings/models — aliases, folded variants, details (202
         const snap = snapshotOf(await fx.handle(req('GET', '/api/v1/settings/models', { auth: authToken(fx) })));
         const zc = workerOf(snap, 'zclaude') as AliasWorker;
 
-        // Exactly two visible live rows: glm-5.3 and glm-5.3-flash. The
-        // declared-but-alias ids (glm-5.3[1m], fable, opus, sonnet, haiku)
-        // and the catalog-only aliases (glm-5.3-flash[1m]) are NOT rows.
-        const live = zc.models.filter((m) => (m as AliasRow).deprecated !== true);
+        // Exactly two rows: glm-5.3 and glm-5.3-flash. The declared-but-alias
+        // ids (glm-5.3[1m], fable, opus, sonnet, haiku) and the catalog-only
+        // aliases (glm-5.3-flash[1m]) are NOT rows.
         assert.deepEqual(
-          live.map((m) => m.id),
+          zc.models.map((m) => m.id),
           ['glm-5.3', 'glm-5.3-flash'],
           'aliases are dropped from the row list, catalog order kept'
         );
@@ -1018,23 +1019,24 @@ describe('GET /api/v1/settings/models — aliases, folded variants, details (202
           );
         }
 
-        // The declared-but-retired ids stay, flagged deprecated.
-        const retired = zc.models.filter((m) => (m as AliasRow).deprecated === true);
-        assert.deepEqual(retired.map((m) => m.id), ['glm-4.7', 'glm-5-turbo']);
+        // Declared-but-dropped ids are absent, never retired rows alongside.
+        assert.equal(
+          zc.models.some((m) => m.id === 'glm-4.7' || m.id === 'glm-5-turbo'),
+          false,
+          'the catalog dropped them — they are not models on this page'
+        );
         assert.equal(zc.models_total, 2);
-        assert.equal(zc.models_deprecated, 2);
+        assert.equal(zc.models_deprecated, 0);
+        assert.equal(zc.models_note, '2 current');
 
         // The [1m] variant folds onto the base row.
-        const base = live[0];
+        const base = zc.models[0];
         assert.deepEqual(base.variants, ['glm-5.3[1m]']);
         assert.deepEqual(base.toggle_keys, ['zclaude/glm-5.3', 'zclaude/glm-5.3[1m]']);
         assert.equal(base.is_default, true, 'the pinned model is the base id');
-        const flash = live[1];
+        const flash = zc.models[1];
         assert.deepEqual(flash.variants, ['glm-5.3-flash[1m]']);
         assert.deepEqual(flash.toggle_keys, ['zclaude/glm-5.3-flash', 'zclaude/glm-5.3-flash[1m]']);
-        const retiredRow = retired[0] as AliasRow;
-        assert.deepEqual(retiredRow.toggle_keys, ['zclaude/glm-4.7'], 'retired rows carry their single key');
-        assert.equal(retiredRow.variants, undefined);
       });
     } finally {
       fx.cleanup();

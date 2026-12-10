@@ -72,6 +72,7 @@ import { inboxIdleRestartJob } from './jobs/inbox-idle-restart.js';
 import { releaseNightlyJob } from './jobs/release-nightly.js';
 import { flowWatchJob } from './jobs/flow-watch.js';
 import { flowPullbackJob } from './jobs/flow-pullback.js';
+import { flowExchangeJob } from './jobs/flow-exchange.js';
 
 /** Dictation retention window (dictation-bubble WP-2, 2026-11-02). */
 export const DICTATION_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -230,6 +231,7 @@ export const MAINTENANCE_JOBS: readonly MaintenanceJob[] = [
     releaseNightlyJob,
     flowWatchJob,
     flowPullbackJob,
+    flowExchangeJob,
 ];
 
 export function jobsForHost(host: MaintenanceHost): MaintenanceJob[] {

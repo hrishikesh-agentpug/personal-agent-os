@@ -162,7 +162,14 @@ const INPUT_KINDS = ['secret', 'text', 'choice', 'oauth', 'file', 'confirm', 'fo
 // v314: a first-ever open no longer offers an update that is not there, and a plain desktop browser reloads itself onto a new version when nothing is in progress — the Android wrapper keeps the ask-first bar (app.js, sw.js).
 // v315: on a page whose first load had no controller, refusing the first activation now records the page as controlled, so a later controllerchange in that same page lands as a real update instead of being refused too (app.js, sw.js).
 // v316: only a widget that can hold an answer counts as work in flight, so the out-of-date card's own "Refresh the app" button no longer waits forever, and typed text anywhere on screen (a note in the dock, a search, a pairing code) now holds the reload like a draft (app.js, sw.js).
-const SHELL_VERSION = 'v316';
+// v317: the model picker groups very large model catalogs by provider/type before listing models, and a helper or model with no further real choice is selected immediately instead of hiding behind a lone Auto row (app.js, sw.js).
+// v318: choosing a model no longer closes the composer underneath the picker; the draft and the armed one-message pick stay in place when the picker closes, and long model/category lists scroll instead of running off the screen; when catalog rows are switched off in Settings, the picker says so instead of leaving missing families unexplained (app.js, sw.js, styles.css).
+// v319: Fusion is one picker category with its lead-model families as subheadings inside, and the picker's sheet explicitly allows vertical panning so long catalogs scroll on touch devices (app.js, sw.js, styles.css).
+// v320: the phone app keeps the operator's place - going back to the thread list, the archive or a note list lands where it was left, and the update bar's Refresh (or any reload) comes back on the same page and scroll place instead of the top of the list (app.js, sw.js).
+// v321: the phone app's place-keeping is sturdier - a reload from the bottom of a conversation comes back on the newest turn even if the page got shorter, the desktop split reloads as before, Settings and the Notes/Ask tabs remember their scroll place, and signing out forgets it (app.js, sw.js).
+// v322: a button or a form on an answer now sends its request as the next turn of that conversation; it used to be marked as feedback, so the assistant investigated instead of doing the work (app.js, sw.js).
+// v323: conversations can be forked and renamed, a fork shows where it came from, and stopping a delayed conversation cancels it and clears overdue scheduled follow-ups (built on Windows, merged 2026-12-09) (app.js, sw.js).
+const SHELL_VERSION = 'v323';
 /** WP-5 recap pagination: folded earlier turns render in pages of this size. */
 const RECAP_PAGE = 10;
 
@@ -1071,10 +1078,12 @@ const state = {
  * neither the static server nor the service worker needs a route for it.
  */
 function navigate(view, id) {
+  if (view === 'settings') { if (listPlace.keepSettings) listPlace.keepSettings = false; else listPlace.y.settings = 0; } // only back/reload restore Settings, a fresh visit starts at the top
   if (state.view !== null) history.pushState({ v: view, id: id || null }, '');
   renderView(view, id);
 }
 function renderView(view, id) {
+  if (typeof listPlaceRemember === 'function') listPlaceRemember(view); // the list/archive offset, before this view's DOM is replaced
   if (view === 'conversation' || view === 'list') perfOpen = { v: view === 'list' ? 'list' : 'conv', t0: perfNow() }; // open-latency clock (perf telemetry)
   stopSystemPolling();
   stopLiveWatch();
@@ -1701,6 +1710,166 @@ async function uploadLegacyReadMarks(conversations) {
   }
 }
 
+/**
+ * Keeping the operator's place (2026-12-09). The phone's list and archive scroll the
+ * WINDOW and every view swap rebuilds the page, so "back" used to land at the top.
+ * Leaving the list or the archive remembers window.scrollY per view (listPlaceRemember);
+ * showing it again arms ONE pending restore (listPlaceArm) that waits, up to 3 s, until
+ * the rows have made the page tall enough, then scrolls there. A touch, wheel or key
+ * from the operator abandons it at once. The same ticker restores a reloaded
+ * conversation's place. The split viewport keeps its own pane scroll and never arms.
+ */
+const LIST_PLACE_MS = 3000;
+const listPlace = { y: { list: 0, archive: 0, settings: 0 }, sub: null, keepSettings: false, want: null, timer: null, lastSet: null, setAt: 0, convSeed: null };
+
+function listPlaceRemember(next) {
+  if (isSplitViewport()) return;
+  const cur = state.view;
+  if ((cur !== 'list' && cur !== 'archive' && cur !== 'settings') || next === cur) return;
+  const w = listPlace.want;
+  listPlace.y[cur] = w && w.view === cur ? w.y : Math.max(0, Math.round(window.scrollY || 0));
+  if (cur === 'settings') listPlace.sub = state.settingsSubview;
+}
+
+function listPlaceCancel() {
+  listPlace.want = null;
+  if (listPlace.timer !== null) { clearInterval(listPlace.timer); listPlace.timer = null; }
+}
+
+function listPlaceWant(view, y, id) {
+  listPlaceCancel();
+  listPlace.want = { view, y, id: id || null, until: Date.now() + LIST_PLACE_MS, lastMax: null, stableAt: Date.now() };
+  listPlace.timer = setInterval(listPlaceTick, 60);
+  listPlaceTick();
+}
+
+/** Showing a list-shaped view: restore the offset left behind (once). */
+function listPlaceArm(view) {
+  if (isSplitViewport()) { listPlaceCancel(); return; }
+  if (view === 'settings' && !(listPlace.y.settings > 0)) return; // an in-place re-render of Settings must not stand a pending restore down
+  listPlaceCancel();
+  const y = listPlace.y[view] || 0;
+  listPlace.y[view] = 0;
+  if (view === 'settings' && listPlace.sub !== state.settingsSubview) return; // another section: starts at the top
+  if (y > 0) listPlaceWant(view, y, null);
+}
+
+function listPlaceTick() {
+  const w = listPlace.want;
+  if (!w) return;
+  if (state.view !== w.view || (w.id && String(state.conversationId || '') !== String(w.id))) {
+    listPlaceCancel();
+    return;
+  }
+  const expired = Date.now() > w.until;
+  try {
+    const root = document.documentElement;
+    const max = root.scrollHeight - window.innerHeight;
+    if (max < w.y - 1) {
+      // A conversation can come back SHORTER than it was (earlier turns fold once seen): when the
+      // saved offset is out of reach for good (height settled, or the window is over) land on the
+      // current end - the newest turn - never leave the page at the top.
+      if (w.view === 'conversation') {
+        if (w.lastMax !== max) { w.lastMax = max; w.stableAt = Date.now(); }
+        if (expired || Date.now() - w.stableAt >= 600) {
+          if (Math.abs(window.scrollY - max) > 2) {
+            listPlace.lastSet = Math.max(0, max);
+            listPlace.setAt = Date.now();
+            window.scrollTo({ top: Math.max(0, max), left: 0, behavior: 'instant' });
+          }
+          listPlaceCancel();
+        }
+        return;
+      }
+      if (expired) listPlaceCancel();
+      return; // the rows are not in yet
+    }
+    if (expired) { listPlaceCancel(); return; }
+    if (Math.abs(window.scrollY - w.y) > 2) {
+      listPlace.lastSet = w.y;
+      listPlace.setAt = Date.now();
+      window.scrollTo({ top: w.y, left: 0, behavior: 'instant' });
+    }
+  } catch { /* no layout here (test sandbox) */ }
+}
+
+/** A scroll event that is our own restore landing is not the operator moving. */
+function listPlaceOwnScroll() {
+  return listPlace.lastSet !== null && Date.now() - listPlace.setAt < 400 && Math.abs(window.scrollY - listPlace.lastSet) <= 2;
+}
+
+/** The operator's own input abandons a pending restore. */
+function listPlaceOperatorInput() {
+  if (listPlace.want) listPlaceCancel();
+}
+
+const RELOAD_PLACE_KEY = 'vi.reloadPlace';
+const RELOAD_PLACE_VIEWS = ['list', 'archive', 'conversation', 'kb', 'system', 'settings'];
+const RELOAD_PLACE_MAX_AGE_MS = 10 * 60 * 1000;
+
+/** pagehide (every reload: the update bar's Refresh, doShellReload, pull-to-refresh):
+ *  write where the operator is so the next boot can come back to it. */
+function writeReloadPlace() {
+  try {
+    const v = state.view;
+    if (RELOAD_PLACE_VIEWS.indexOf(v) < 0) return;
+    if (isSplitViewport()) return; // the desktop split reloads exactly as before: nothing is recorded
+    const w = listPlace.want;
+    const pend = w && w.view === v ? w : null;
+    const cur = Math.max(0, Math.round(window.scrollY || 0));
+    const y = pend ? pend.y : cur;
+    // At the end of a conversation (the newest turn): come back by landing on the newest again, not on a pixel offset.
+    const max = Math.max(0, (document.documentElement.scrollHeight || 0) - (window.innerHeight || 0));
+    const bottom = v === 'conversation' && !pend && cur >= max - 8;
+    const lists = { list: listPlace.y.list || 0, archive: listPlace.y.archive || 0 };
+    if (v === 'list' || v === 'archive') lists[v] = y;
+    const id = v === 'conversation' ? state.conversationId : (v === 'settings' ? state.settingsSubview : null);
+    sessionStorage.setItem(RELOAD_PLACE_KEY, JSON.stringify({ v, id: id || null, y, bottom, lists, at: Date.now() }));
+  } catch { /* storage blocked or absent */ }
+}
+
+/** Boot: read AND delete the record; null when missing, old or malformed. */
+function takeReloadPlace() {
+  let raw = null;
+  try {
+    raw = sessionStorage.getItem(RELOAD_PLACE_KEY);
+    sessionStorage.removeItem(RELOAD_PLACE_KEY);
+  } catch { return null; }
+  if (!raw) return null;
+  try {
+    const rec = JSON.parse(raw);
+    if (!rec || typeof rec !== 'object' || typeof rec.at !== 'number') return null;
+    const age = Date.now() - rec.at;
+    if (age < -60000 || age > RELOAD_PLACE_MAX_AGE_MS) return null;
+    if (RELOAD_PLACE_VIEWS.indexOf(rec.v) < 0) return null;
+    const num = (n) => (typeof n === 'number' && isFinite(n) && n > 0 ? Math.round(n) : 0);
+    const id = typeof rec.id === 'string' && /^[A-Za-z0-9_.-]{1,120}$/.test(rec.id) ? rec.id : null;
+    if (rec.v === 'conversation' && !id) return null;
+    const lists = rec.lists && typeof rec.lists === 'object' ? rec.lists : {};
+    return { v: rec.v, id, y: num(rec.y), bottom: rec.bottom === true, lists: { list: num(lists.list), archive: num(lists.archive) } };
+  } catch { return null; }
+}
+
+/** First render of a reloaded conversation: arm its saved offset (instead of the land-on-newest scroll). */
+function listPlaceRestoreConversation(id) {
+  const seed = listPlace.convSeed;
+  listPlace.convSeed = null;
+  if (!seed || String(seed.id) !== String(id) || isSplitViewport()) return false;
+  if (seed.bottom) return false; // was at the newest turn: the normal land-on-newest scroll does it
+  listPlaceWant('conversation', seed.y, id);
+  return true;
+}
+
+/** Boot: hand the record's offsets to the views that will show. */
+function listPlaceSeed(place) {
+  listPlace.y.list = place.lists.list;
+  listPlace.y.archive = place.lists.archive;
+  if (place.v === 'list') listPlace.y.list = place.y;
+  if (place.v === 'archive') listPlace.y.archive = place.y;
+  if (place.v === 'conversation') listPlace.convSeed = { id: place.id, y: place.y, bottom: place.bottom === true };
+  if (place.v === 'settings') { listPlace.y.settings = place.y; listPlace.sub = place.id || 'index'; listPlace.keepSettings = true; }
+}
+
 /** The list re-render hold — see LIST_IDLE_MS. */
 const listHold = { lastInteractionAt: 0, pending: false, timer: null };
 
@@ -1733,6 +1902,7 @@ function flushHeldListRender() {
 }
 
 function onListScroll() {
+  if (typeof listPlaceOwnScroll === 'function' && listPlaceOwnScroll()) return; // our own restore landing is not the operator
   markListInteraction();
   if (listScrollTop() <= 0) flushHeldListRender();
 }
@@ -2716,15 +2886,18 @@ function runStructuredAction(action, task, control, itemLabel) {
 }
 
 /**
- * A `task` action (SPEC §3.3): a NEW voice-inbox task from the action's prompt,
- * carrying `feedback_about` — the answer's task — so the receiving worker knows
- * which answer the action came from (route_task.py briefs it from that
- * conversation). Never a continuation: the API rejects `feedback_about` with
- * `continues`, and a card action is its own request, not a reply into the
- * answer's thread. No pollRoute/awaitRoute either — the operator is reading the
- * answer and must not be navigated away from it. One-shot: the control disables
- * on tap (a double-tap must not create two tasks) and re-enables only on
- * failure, where a retry is real.
+ * A `task` action (SPEC §3.3): the NEXT TURN of the answer's own conversation.
+ * The operator tapped a work order off an answer, so it travels exactly like a
+ * typed reply: `continuesTaskId` names the answer's task, and the new turn
+ * carries the conversation's history, lands in the conversation's topic and
+ * runs under the standing work order. It must NOT ride `feedback_about`
+ * (2026-12-05, vi-9f4273f7a5b4): that marker is the operator's "Give feedback"
+ * capture, and since the 2026-10-25 feedback-turn contract every turn carrying
+ * it reaches the worker as a problem report with a diagnose-don't-do order,
+ * titled "Feedback: …" and routed on its text alone. No pollRoute/awaitRoute
+ * either — the operator is reading the answer and must not be navigated away
+ * from it. One-shot: the control disables on tap (a double-tap must not create
+ * two tasks) and re-enables only on failure, where a retry is real.
  */
 async function runTaskAction(action, task, control) {
   const prompt = typeof action.prompt === 'string' && action.prompt.trim()
@@ -2733,7 +2906,7 @@ async function runTaskAction(action, task, control) {
   if (!prompt) return; // unreachable: renderActionButton drops a label-less action
   control.disabled = true;
   try {
-    await createTask({ text: prompt, feedbackAbout: task.task_id });
+    await createTask({ text: prompt, continuesTaskId: task.task_id });
     showNotice('Sent.');
   } catch (e) {
     control.disabled = false;
@@ -2977,14 +3150,17 @@ function formsetAnswersText(steps, answers, title, path) {
 
 /**
  * Submit a completed form-set. `mode` comes from the payload's `submit` —
- * 'create-task' (default): a new task carrying feedback_about, the P3 action
- * idiom; 'update-conversation': a follow-up INTO the answer's own
- * conversation via continues (a plain submission, no steer — this is not an
- * interruption); 'save-only': nothing leaves the device, the done-marked
- * draft IS the record (PLAN's localStorage decision; the SPEC's server row is
- * the same deferred enhancement as P3's server-side saved items — a
- * submit-mode that is also unreachable for file sets because a file cannot
- * live in a draft). Returns 'sent' | 'continued' | 'saved' | 'blocked' |
+ * 'create-task' (default) and 'update-conversation': the NEXT TURN of the
+ * answer's own conversation via continues (a plain submission, no steer — this
+ * is not an interruption); 'save-only': nothing leaves the device, the
+ * done-marked draft IS the record (PLAN's localStorage decision; the SPEC's
+ * server row is the same deferred enhancement as P3's server-side saved
+ * items — a submit-mode that is also unreachable for file sets because a file
+ * cannot live in a draft). The two task modes used to differ: 'create-task'
+ * rode `feedback_about` as its own conversation until 2026-12-05
+ * (vi-9f4273f7a5b4) — that marker is the operator's "Give feedback" capture,
+ * and a turn carrying it reaches the worker as a problem report with a
+ * diagnose-don't-do order. Returns 'continued' | 'saved' | 'blocked' |
  * 'failed' — the caller maps each to a notice, never a silent tap.
  */
 async function submitFormset(mode, steps, answers, data, taskId) {
@@ -2994,7 +3170,7 @@ async function submitFormset(mode, steps, answers, data, taskId) {
   // re-sending it would file a duplicate task the operator never made.
   if (taskId) {
     const prior = readFormsetDraft(taskId);
-    if (prior && prior.done === true) return mode === 'save-only' ? 'saved' : 'sent';
+    if (prior && prior.done === true) return mode === 'save-only' ? 'saved' : 'continued';
   }
   const path = formsetPath(steps, answers);
   const files = [];
@@ -3019,11 +3195,9 @@ async function submitFormset(mode, steps, answers, data, taskId) {
       return writeFormsetDraft(taskId, { answers: record, at: steps.length - 1, done: true, updatedAt: Date.now() })
         ? 'saved' : 'failed';
     }
-    const args = { text, files };
-    if (mode === 'update-conversation') args.continuesTaskId = taskId;
-    else args.feedbackAbout = taskId;
+    const args = { text, files, continuesTaskId: taskId };
     await createTask(args);
-    return mode === 'update-conversation' ? 'continued' : 'sent';
+    return 'continued';
   } catch (e) {
     return 'failed';
   }
@@ -5857,6 +6031,12 @@ function doSignOut() {
   for (const k of Object.keys(systemFeedSeq)) { systemFeedSeq[k]++; systemFeedBusy[k] = false; }
   state.settingsModels = null;
   state.meInstanceLabel = null;
+  // The next account must not inherit this one's scroll places or a stored reload place.
+  if (typeof listPlaceCancel === 'function') {
+    listPlaceCancel();
+    listPlace.y.list = 0; listPlace.y.archive = 0; listPlace.y.settings = 0; listPlace.sub = null; listPlace.keepSettings = false; listPlace.convSeed = null;
+    try { sessionStorage.removeItem(RELOAD_PLACE_KEY); } catch { /* storage blocked */ }
+  }
   // Todos are server-side and tenant-scoped: drop the cache so the next
   // account's first poll refetches its own list. typeof-guarded so source-pin
   // sandboxes that slice this function without todoState stay green.
@@ -6647,6 +6827,7 @@ function showList() {
     }
   } else {
     viewRoot().replaceChildren(listViewContent());
+    if (typeof listPlaceArm === 'function') listPlaceArm('list');
   }
   maybeRenderNotifBanner();
   refreshConversations();
@@ -7101,6 +7282,10 @@ function openRowActionsSheet(conv) {
       onclick: closeThen(() => openFeedbackSheet({ about: conv.conversation_id, title: conversationLines(conv).title })),
     }, flagIcon(18, 'currentColor'), h('span', {}, 'Give feedback')),
   ];
+  // Fork / Rename (2026-12-07): order is Give feedback, Fork conversation,
+  // Rename, Pin/Unpin, …
+  rows.push(forkMenuRow(conv));
+  rows.push(renameMenuRow(conv));
   // Pinned conversations (2026-11-30): Pin / Unpin keeps the conversation at
   // the top of the Recent list.
   rows.push(pinMenuRow(conv));
@@ -7361,6 +7546,103 @@ function pinMenuRow(conv) {
     class: 'menu-row', type: 'button',
     onclick: () => { closeSheet(); toggleConversationPin(conv); },
   }, notesGlyph('pin', 18), h('span', {}, pinned ? 'Unpin' : 'Pin'));
+}
+
+/** A trunk with two branches — "fork this conversation" (strokeIcon idiom). */
+function forkIcon(size, tone) {
+  return strokeIcon(size, tone, ['M6 4v16', 'M6 9c7 0 7-5 12-5', 'M6 14c7 0 7 5 12 5']);
+}
+
+/** The Fork entry both conversation sheets carry (2026-12-07): opens the
+ *  fork sheet about this conversation. The sheet closes first. */
+function forkMenuRow(conv) {
+  return h('button', {
+    class: 'menu-row', type: 'button',
+    onclick: () => { closeSheet(); openForkSheet({ about: conv.conversation_id, title: conversationLines(conv).title }); },
+  }, forkIcon(18), h('span', {}, 'Fork conversation'));
+}
+
+/** The Rename entry both conversation sheets carry (2026-12-07). The sheet
+ *  closes first. The pencil is the existing notesPencilIcon (reuse, 2026-12-07). */
+function renameMenuRow(conv) {
+  return h('button', {
+    class: 'menu-row', type: 'button',
+    onclick: () => { closeSheet(); openRenameSheet(conv); },
+  }, notesPencilIcon(18), h('span', {}, 'Rename'));
+}
+
+/** Writes one conversation's title into every client copy (Recent rows, the
+ *  open conversation, the archive rows) and re-renders the list on screen. */
+function applyLocalTitle(id, title) {
+  for (const c of state.conversations || []) if (c.conversation_id === id) c.title = title;
+  if (state.conversation && state.conversation.conversation_id === id) state.conversation.title = title;
+  if (state.archive && Array.isArray(state.archive.rows)) {
+    for (const c of state.archive.rows) if (c.conversation_id === id) c.title = title;
+  }
+  if (state.view === 'list' || (state.view === 'conversation' && isSplitViewport())) renderListBody();
+  else if (state.view === 'archive') renderArchiveBody();
+}
+
+/** Rename, optimistic like a pin: the rows flip at once, the POST settles the
+ *  stored title, and a failure puts the old one back. */
+async function saveConversationTitle(conv, before, title) {
+  const id = conv.conversation_id;
+  applyLocalTitle(id, title);
+  let body;
+  try {
+    body = await api('/conversations/' + encodeURIComponent(id) + '/title', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+  } catch (e) {
+    applyLocalTitle(id, before);
+    if (e && e.status === 401) return;
+    showNotice('Could not rename that.');
+    return;
+  }
+  showNotice(body && body.summary_refresh === 'queued'
+    ? 'Renamed. Its summary will update in a moment.'
+    : 'Renamed.');
+  if (state.view === 'conversation' && state.conversationId === id) await refreshConversation();
+  await refreshConversations(true);
+}
+
+/** The rename sheet (2026-12-07): one field, prefilled with the current title.
+ *  Save with a blank value keeps the sheet up; a real save closes it first and
+ *  writes optimistically through saveConversationTitle. */
+function openRenameSheet(conv) {
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  const before = conversationLines(conv).title;
+  const input = h('input', {
+    class: 'field', type: 'text', maxlength: '60', value: String(before || '').slice(0, 60),
+    'aria-label': 'Conversation title',
+  });
+  const cancel = h('button', {
+    class: 'act act-quiet icon-btn', type: 'button', 'aria-label': 'Cancel', title: 'Cancel',
+  }, crossIcon(18, 'currentColor'));
+  const save = h('button', { class: 'act act-primary', type: 'button' }, 'Save');
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', {
+    class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Rename conversation',
+  },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Rename conversation')),
+    input,
+    h('div', { class: 'act-row' }, save, cancel));
+  cancel.addEventListener('click', closeSheet);
+  const commit = () => {
+    const value = input.value.trim();
+    if (!value) { showNotice('The title cannot be empty.'); input.focus(); return; }
+    closeSheet();
+    saveConversationTitle(conv, before, value);
+  };
+  save.addEventListener('click', commit);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  input.focus();
+  input.select();
 }
 
 async function refreshConversations(force) {
@@ -8154,6 +8436,7 @@ function showArchive() {
       viewSwitch('older'),
       archiveSearchBox(),
       rows));
+  if (typeof listPlaceArm === 'function') listPlaceArm('archive');
   loadArchivePage();
   if (state.offline) showNotice('You appear to be offline — showing the last known state.');
   focusViewHeading();
@@ -8683,7 +8966,10 @@ function showSettings(section) {
   // Section switches kept the stale scroll offset on phone (design review
   // 2026-10-29): a fresh section starts at the top. Desktop split keeps its
   // own scroll — untouched.
-  if (!isSplitViewport()) window.scrollTo(0, 0);
+  if (!isSplitViewport()) {
+    window.scrollTo(0, 0);
+    if (typeof listPlaceArm === 'function') listPlaceArm('settings'); // back to Settings: where it was left
+  }
   if (state.offline) showNotice('You appear to be offline — showing the last known state.');
   focusViewHeading();
 }
@@ -11145,6 +11431,9 @@ function openConversationActionsSheet(conv) {
   }
   // Pinned conversations (2026-11-30): the same Pin / Unpin the row sheet offers.
   rows.push(pinMenuRow(conv));
+  // Fork / Rename (2026-12-07): the same entries the row sheet offers.
+  rows.push(forkMenuRow(conv));
+  rows.push(renameMenuRow(conv));
   // Thread-level feedback from inside the conversation (2026-09-16): the same
   // sheet the list row's ⋯/long-press opens, about the conversation id.
   rows.push(h('button', {
@@ -11511,14 +11800,20 @@ function notesSheetChildren(st) {
     role: 'tab', 'aria-selected': st.tab === key ? 'true' : 'false',
     onclick: () => {
       if (st.tab === key && !st.editor && !st.viewer) return;
+      if (typeof notesRememberListScroll === 'function') notesRememberListScroll(st); // the Notes list offset, before Ask replaces it
       st.tab = key;
       st.editor = null;
       st.viewer = null;
       notesSearchOpenSet(st, false, { paint: false });
       renderNotesSheet();
+      if (key === 'notes' && typeof notesRestoreListScrollAfter === 'function') notesRestoreListScrollAfter(st, null);
     },
   }, label);
   st.bodyEl = h('div', { class: 'notes-body' });
+  // The operator's own touch / wheel marks the list offset as theirs: a pending restore then stands down.
+  if (typeof st.bodyEl.addEventListener === 'function') {
+    for (const evName of ['touchstart', 'wheel', 'pointerdown']) st.bodyEl.addEventListener(evName, () => { st.touchedAt = Date.now(); }, { passive: true });
+  }
   // The search stays out of the way until asked for: a magnifier in the header (Notes tab only) opens one compact row.
   st.searchBtn = st.tab === 'notes' ? h('button', {
     class: 'linkish icon-btn notes-search-toggle', type: 'button',
@@ -12067,10 +12362,32 @@ function notesViewerQuote() {
   openComposer({ continuesTaskId: live.latest_task_id, steer: replySteerMode(live), conv: live, quotes: [note] });
 }
 
+/** Where the notes list was scrolled when a note (or the editor) took over the panel. */
+function notesRememberListScroll(st) {
+  if (!st || !st.bodyEl || st.viewer || st.editor || st.tab !== 'notes') return;
+  if (typeof st.bodyEl.scrollTop === 'number') st.listY = st.bodyEl.scrollTop;
+}
+
+/** Back on the notes list: put the remembered offset back. Returns the time of the restore;
+ *  pass it as "since" to the second call (after the refresh repaint) so a touch in between wins. */
+function notesRestoreListScroll(st, since) {
+  if (!st || typeof st.listY !== 'number' || !st.bodyEl || st.viewer || st.editor || st.tab !== 'notes') return Date.now();
+  if (since && st.touchedAt > since) return since;
+  st.bodyEl.scrollTop = st.listY;
+  return Date.now();
+}
+
+/** Restore now, and again once the refresh that follows a return to the list has repainted. */
+function notesRestoreListScrollAfter(st, refreshing) {
+  const since = notesRestoreListScroll(st);
+  return Promise.resolve(refreshing).then(() => { notesRestoreListScroll(st, since); });
+}
+
 /** Open the read view for a note (a list card tap). */
 function notesViewerOpen(note) {
   const st = notesSheetState;
   if (!notesSheetOpen()) return;
+  if (typeof notesRememberListScroll === 'function') notesRememberListScroll(st);
   st.editor = null;
   st.viewer = { note, busy: false, error: '' };
   paintNotesBody();
@@ -12085,7 +12402,8 @@ function notesViewerBack() {
   st.viewer = null;
   paintNotesBody();
   paintNotesFoot();
-  refreshNotesSheet(true);
+  const refreshed = refreshNotesSheet(true);
+  if (typeof notesRestoreListScrollAfter === 'function') notesRestoreListScrollAfter(st, refreshed);
 }
 
 /** Pin / Lock from the read view: PATCH with the version, repaint with the new note. */
@@ -12140,7 +12458,9 @@ async function notesViewerDelete() {
   st.viewer = null;
   paintNotesBody();
   paintNotesFoot();
-  await refreshNotesSheet(true);
+  const refreshed = refreshNotesSheet(true);
+  if (typeof notesRestoreListScrollAfter === 'function') notesRestoreListScrollAfter(st, refreshed);
+  await refreshed;
   if (typeof refreshConversation === 'function') refreshConversation().catch(() => {});
 }
 
@@ -12192,6 +12512,7 @@ function openNoteEditor(conv, opts) {
   const st = notesSheetState;
   const o = opts || {};
   st.tab = 'notes';
+  if (typeof notesRememberListScroll === 'function') notesRememberListScroll(st);
   st.viewer = null;
   st.editor = {
     note: o.note || null,
@@ -12218,7 +12539,9 @@ async function notesAfterWrite(showNote) {
   st.editor = null;
   st.viewer = showNote ? { note: showNote, busy: false, error: '' } : null;
   renderNotesSheet();
-  await refreshNotesSheet(true);
+  const refreshed = refreshNotesSheet(true);
+  if (typeof notesRestoreListScrollAfter === 'function') notesRestoreListScrollAfter(st, refreshed);
+  await refreshed;
   if (typeof refreshConversation === 'function') refreshConversation().catch(() => {});
 }
 
@@ -12313,7 +12636,8 @@ function notesEditorDiscard() {
   st.editor = null;
   st.viewer = back ? { note: back, busy: false, error: '' } : null;
   renderNotesSheet();
-  refreshNotesSheet(true);
+  const refreshed = refreshNotesSheet(true);
+  if (typeof notesRestoreListScrollAfter === 'function') notesRestoreListScrollAfter(st, refreshed);
 }
 
 /** The Add a note row's Save. */
@@ -12780,6 +13104,12 @@ async function refreshConversation() {
   // phone, the split detail pane on desktop.
   if (!state.openScrolled) {
     state.openScrolled = true;
+    // A reload brings the operator back to where they were: that one open restores
+    // the saved offset INSTEAD of landing on the newest turn.
+    if (typeof listPlaceRestoreConversation === 'function' && listPlaceRestoreConversation(id)) {
+      syncLiveWatch(conv);
+      return;
+    }
     const logEl = document.querySelector('#conv-body .log');
     const lastEl = logEl && logEl.lastElementChild;
     if (lastEl && typeof lastEl.scrollIntoView === 'function') {
@@ -12809,6 +13139,20 @@ function feedbackOriginBanner(conv) {
     class: 'origin-banner', type: 'button',
     onclick: () => navigate('conversation', conv.feedback.conversationId),
   }, h('span', { class: 'origin-banner-text' }, lead + target), h('span', { class: 'origin-banner-arrow', 'aria-hidden': 'true' }, '›'));
+}
+
+/** Fork origin banner (2026-12-07): a fork carries `conv.fork` — the
+ *  conversation it was opened from. A chip at the top of the conversation view
+ *  links back to it; it sits before the feedback banner (a fork never carries
+ *  feedback, so the two never show together). */
+function forkOriginBanner(conv) {
+  if (!conv.fork) return null;
+  const target = conv.fork.title ? '“' + conv.fork.title + '”' : 'an earlier conversation';
+  return h('button', {
+    class: 'origin-banner', type: 'button', 'aria-label': 'Forked from ' + target,
+    onclick: () => navigate('conversation', conv.fork.conversationId),
+  }, h('span', { class: 'origin-banner-text' }, 'Forked from ' + target),
+     h('span', { class: 'origin-banner-arrow', 'aria-hidden': 'true' }, '›'));
 }
 
 function renderConversationBody(conv) {
@@ -12864,6 +13208,7 @@ function renderConversationBody(conv) {
   // Sharing lives in the footer's sheet since vi-19787afc4b2e — no inline
   // panel slot above the footer anymore.
   const banner = feedbackOriginBanner(conv);
+  const forkBanner = forkOriginBanner(conv);
   // Scheduled-visibility (2026-11-04): one card listing this conversation's
   // armed scheduled callbacks, immediately after the origin banner and before
   // the turns. null when nothing is armed (legacy conversations unchanged).
@@ -12871,7 +13216,7 @@ function renderConversationBody(conv) {
   // Answer annotations (WP3): the review pill rides between the log and the
   // footer — hidden at zero comments, so legacy conversations are unchanged.
   const annPill = annotationReviewPill(conv);
-  body.replaceChildren(...(banner ? [banner] : []), ...(schedCard ? [schedCard] : []), summary, log, annPill, recordFooter(conv));
+  body.replaceChildren(...(forkBanner ? [forkBanner] : []), ...(banner ? [banner] : []), ...(schedCard ? [schedCard] : []), summary, log, annPill, recordFooter(conv));
   // Notes and questions (2026-11-30): the top-bar button, only when the server
   // sent the notes summary; the slot empties otherwise.
   const notesSlot = document.getElementById('conv-notes-slot');
@@ -14910,10 +15255,28 @@ function stopControl(conv) {
 function openStopConfirmSheet(conv) {
   async function doStop() {
     try {
-      const body = await api('/tasks/' + encodeURIComponent(conv.latest_task_id) + '/cancel', { method: 'POST' });
-      await refreshConversation();
-      if (body && body.stop_requested === false) {
-        showNotice('Marked cancelled. Nothing was running to stop.');
+      const liveBgOnTerminal = Boolean(conv.orchestration_active) && isTerminal(conv.state);
+      let body;
+      if (liveBgOnTerminal) {
+        // A live background run on a terminal task: kill it via the per-task cancel.
+        body = await api('/tasks/' + encodeURIComponent(conv.latest_task_id) + '/cancel', { method: 'POST' });
+        if (state.view === 'conversation') await refreshConversation();
+        await refreshConversations(true);
+        if (body && body.stop_requested === false) {
+          showNotice('Marked cancelled. Nothing was running to stop.');
+        }
+      } else {
+        // Everything else (incl. Delayed/Scheduled on a finished task): cancel
+        // the whole conversation — clears armed scheduled callbacks too.
+        body = await api('/conversations/' + encodeURIComponent(conv.conversation_id) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        if (state.view === 'conversation') await refreshConversation();
+        await refreshConversations(true);
+        const outcomes = body && Array.isArray(body.tasks) ? body.tasks : [];
+        if (outcomes.some((o) => o && o.outcome === 'refused')) {
+          showNotice('Could not stop that.');
+        } else if (outcomes.every((o) => !o || o.stop_requested === false)) {
+          showNotice('Marked cancelled. Nothing was running to stop.');
+        }
       }
     } catch (e) {
       if (e.status !== 401) showNotice('Could not stop it: ' + e.message);
@@ -15020,10 +15383,16 @@ function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
  * The composer model picker (operator model select, 2026-11-13; TURN-SCOPED
  * per the operator ruling 2026-12-07 — the pick is "just the model for the
  * turn"; there is no conversation-default concept in the UI): a cascading
- * sheet — one level at a time (assistant → model → effort), Auto first on
- * every level. Auto at level N resolves the envelope WITHOUT that level's
- * key (Auto at level 1 resolves to null); choosing an option advances to
- * the next level. Every path is HELD: the pick rides the NEXT send's POST
+ * sheet — one level at a time (assistant → model → effort, with a
+ * provider/type category level inserted for very large catalogs and a
+ * lead-model subheading level inside Fusion), Auto first
+ * on every real choice level. A level that would contain only that lone Auto
+ * row is not a choice: selecting the assistant/model resolves it immediately.
+ * Auto at level N resolves the envelope WITHOUT that level's key (Auto at
+ * level 1 resolves to null); choosing an option advances to the next level.
+ * The picker overlays an open composer rather than replacing it — the draft
+ * and the armed one-shot pick must survive its close. Every path is HELD:
+ * the pick rides the NEXT send's POST
  * /tasks `model_select` field (SPEC §2.3) and the composer clears it after
  * that send — later turns follow the previous turn as before. The ONE
  * exception is Auto at level 1 over a conversation that ALREADY carries a
@@ -15048,14 +15417,25 @@ function openBulkRedirectConfirmSheet(count, runningKnown, onAnswer) {
 function openModelSelectSheet(conv, opts) {
   const o = opts || {};
   const onPicked = o.onPicked || null;
-  if (sheetEl) closeSheet();
+  if (sheetEl) {
+    if (state.composer) {
+      // The composer itself uses the sheet slot as a bottom bar. The model
+      // picker is a temporary choice layer OVER it, not a replacement for it:
+      // remember the live bar and detach the slot without running closeSheet,
+      // whose normal semantics would discard the composer's state object.
+      preservedComposerEl = sheetEl;
+      sheetEl = null;
+    } else {
+      closeSheet();
+    }
+  }
   sheetTrigger = document.activeElement;
   scrimEl = h('div', { class: 'scrim' });
   scrimEl.addEventListener('click', closeSheet);
   const notice = h('p', { class: 'sheet-secondary model-select-notice', 'aria-live': 'polite', hidden: true });
   const bodyEl = h('div', { class: 'menu-rows model-select-levels' });
   const mySheet = h('div', {
-    class: 'sheet', role: 'dialog', 'aria-modal': 'true',
+    class: 'sheet model-select-sheet', role: 'dialog', 'aria-modal': 'true',
     'aria-label': 'Model for this message', tabindex: '-1',
   },
     h('div', { class: 'pill-row' },
@@ -15073,6 +15453,8 @@ function openModelSelectSheet(conv, opts) {
     : ((conv && conv.manual_select && typeof conv.manual_select === 'object') ? conv.manual_select : null);
   let pickedCli = (startSel && startSel.cli) ? String(startSel.cli) : null;
   let pickedModel = (startSel && startSel.model) ? String(startSel.model) : null;
+  let pickedCategory = null;
+  let pickedFusionGroup = null;
   let currentLevel = 1;
 
   // A standing default only exists when the caller handed a conversation AND
@@ -15107,7 +15489,11 @@ function openModelSelectSheet(conv, opts) {
           body: JSON.stringify({ manual_select: null }),
         });
         conv.manual_select = (res && res.manual_select !== undefined) ? res.manual_select : null;
-        closeSheet();
+        // The operator may have dismissed the picker while this clear was in
+        // flight. At that point closeSheet has already restored the composer
+        // into the shared sheet slot; an unguarded second close would discard
+        // the draft. Only a still-open picker owns the close.
+        if (sheetEl === mySheet) closeSheet();
         if (onPicked) onPicked(null);
         return null;
       } catch (e) {
@@ -15131,9 +15517,156 @@ function openModelSelectSheet(conv, opts) {
       h('span', {}, 'Auto'));
   }
 
+  function pickerModels(worker) {
+    return ((worker && worker.models) || []).filter((m) =>
+      !(m.retired || m.enabled === false || m.selectable === false));
+  }
+
+  function hiddenModelCount(worker) {
+    return ((worker && worker.models) || []).filter((m) =>
+      !(m.retired) && (m.enabled === false || m.selectable === false)).length;
+  }
+
+  // Display-only grouping for very large catalogs. The server's family labels
+  // are granular (Claude Opus 5.5, Gemini 4 Carbon); the picker needs the
+  // provider/type level the operator scans for. Fusion is ONE such category:
+  // the first/lead model named inside each Fusion combination becomes a
+  // subheading inside Fusion rather than a set of competing top-level rows.
+  function pickerFusionLeadForModel(m) {
+    const family = String((m && m.family) || '').trim();
+    if (family !== 'Fusion') return null;
+    const id = String((m && m.id) || '').toLowerCase();
+    const named = /^Fusion \(([^+]+?)\s*\+/i.exec(String((m && m.name) || ''));
+    if (named) {
+      const lead = named[1].trim().replace(/(?:\s+(?:minimal|low|medium|high|xhigh|max|thinking|fast|priority|lightning))+$/i, '');
+      return lead || named[1].trim();
+    }
+    if (id.indexOf('fusion-claude-') === 0) return 'Claude';
+    if (id.indexOf('fusion-gpt-') === 0) return 'OpenAI';
+    if (id.indexOf('fusion-gemini-') === 0) return 'Google';
+    return 'Other';
+  }
+
+  function pickerCategoryForModel(m) {
+    const family = String((m && m.family) || '').trim();
+    const id = String((m && m.id) || '').toLowerCase();
+    if (family === 'Fusion') return 'Fusion';
+    if (/^claude\b/i.test(family)) return 'Claude';
+    if (/^gemini\b/i.test(family)) return 'Google';
+    if (/^gpt\b/i.test(family)) return 'OpenAI';
+    if (/^swe\b/i.test(family)) return 'SWE';
+    if (/^glm\b/i.test(family)) return 'Z.ai';
+    if (/^kimi\b/i.test(family)) return 'Moonshot';
+    if (/^deepseek\b/i.test(family)) return 'DeepSeek';
+    if (/^nemotron\b/i.test(family)) return 'NVIDIA';
+    if (/^grok\b/i.test(family)) return 'xAI';
+    if (family) return family;
+    if (id.indexOf('claude') !== -1) return 'Claude';
+    if (id.indexOf('gemini') !== -1 || id.indexOf('google/') !== -1) return 'Google';
+    if (id.indexOf('gpt') !== -1 || id.indexOf('openai/') !== -1) return 'OpenAI';
+    if (id.indexOf('glm') !== -1 || id.indexOf('z-ai/') !== -1) return 'Z.ai';
+    if (id.indexOf('kimi') !== -1 || id.indexOf('moonshot') !== -1) return 'Moonshot';
+    if (id.indexOf('deepseek') !== -1) return 'DeepSeek';
+    if (id.indexOf('nemotron') !== -1 || id.indexOf('nvidia/') !== -1) return 'NVIDIA';
+    if (id.indexOf('grok') !== -1 || id.indexOf('x-ai/') !== -1) return 'xAI';
+    if (id.indexOf('qwen') !== -1) return 'Qwen';
+    return 'Other';
+  }
+
+  function fusionLeadGroups(models) {
+    const groups = [];
+    const byKey = new Map();
+    for (const m of models) {
+      const key = pickerFusionLeadForModel(m) || 'Other';
+      let g = byKey.get(key);
+      if (!g) {
+        g = { key, label: key, models: [] };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      g.models.push(m);
+    }
+    return groups;
+  }
+
+  function pickerGroups(worker, models) {
+    if (!worker || models.length < 24) return null;
+    const groups = [];
+    const byKey = new Map();
+    for (const m of models) {
+      const key = pickerCategoryForModel(m);
+      let g = byKey.get(key);
+      if (!g) {
+        g = { key, label: key, models: [], subgroups: null };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      g.models.push(m);
+    }
+    for (const g of groups) {
+      if (g.key === 'Fusion') {
+        const leads = fusionLeadGroups(g.models);
+        if (leads.length > 1) g.subgroups = leads;
+      }
+    }
+    if (groups.length > 1) return groups;
+    return groups.length === 1 && groups[0].subgroups ? groups : null;
+  }
+
+  function pickedGroup(worker) {
+    const groups = pickerGroups(worker, pickerModels(worker));
+    if (!groups) return null;
+    return groups.find((g) => g.key === pickedCategory) || groups[0];
+  }
+
+  function effortLevelFor(worker) {
+    if (!pickerGroups(worker, pickerModels(worker))) return 3;
+    const group = pickedGroup(worker);
+    return group && group.subgroups ? 5 : 4;
+  }
+
+  function chooseModel(worker, m) {
+    pickedModel = m.id;
+    const efforts = (worker && Array.isArray(worker.efforts)) ? worker.efforts : [];
+    if (efforts.length === 0) {
+      write({ cli: pickedCli, model: pickedModel });
+    } else {
+      renderLevel(effortLevelFor(worker));
+    }
+  }
+
+  function modelRows(worker, models) {
+    const rows = [];
+    for (const m of models) {
+      const parts = [];
+      if (m.free) parts.push('free');
+      if (m.limitedUntil && Date.parse(m.limitedUntil) > Date.now()) {
+        parts.push('limited' + (m.limited ? ' until ' + m.limited : ''));
+      }
+      rows.push(optionRow(m.name || m.id, parts.join(', '), () => chooseModel(worker, m)));
+    }
+    return rows;
+  }
+
+  function effortRows(worker) {
+    const rows = [autoRow({ cli: pickedCli, model: pickedModel })];
+    const efforts = (worker && Array.isArray(worker.efforts)) ? worker.efforts : [];
+    for (const word of efforts) {
+      rows.push(optionRow(String(word), '',
+        () => write({ cli: pickedCli, model: pickedModel, effort: word })));
+    }
+    return rows;
+  }
+
   function renderLevel(level) {
     currentLevel = level;
-    const rows = [];
+    if (level <= 2) {
+      pickedCategory = null;
+      pickedFusionGroup = null;
+    } else if (level === 3) {
+      pickedFusionGroup = null;
+    }
+    let rows = [];
     const roster = Array.isArray(state.settingsModels) ? state.settingsModels : [];
     const worker = pickedCli ? roster.find((c) => c.id === pickedCli) : null;
     if (level === 1) {
@@ -15141,33 +15674,68 @@ function openModelSelectSheet(conv, opts) {
       for (const c of roster) {
         if (c.enabled === false || c.selectable === false) continue;
         const marked = c.statusKind && c.statusKind !== 'ready' ? c.statusText : '';
-        rows.push(optionRow(plainWorkerLabel(c.id), marked, () => { pickedCli = c.id; renderLevel(2); }));
+        rows.push(optionRow(plainWorkerLabel(c.id), marked, () => {
+          pickedCli = c.id;
+          pickedModel = null;
+          pickedCategory = null;
+          pickedFusionGroup = null;
+          const models = pickerModels(c);
+          const efforts = Array.isArray(c.efforts) ? c.efforts : [];
+          // A worker with no model or effort choice has no real second level:
+          // selecting it IS the pick. Requiring a tap on a lone “Auto” row made
+          // catalog-less helpers (Qwen4) look selected while nothing was armed.
+          if (models.length === 0 && efforts.length === 0) write({ cli: pickedCli });
+          else renderLevel(2);
+        }));
       }
       if (!roster.some((c) => c.enabled !== false && c.selectable !== false)) {
         rows.push(h('p', { class: 'sheet-secondary' }, 'The assistant list is not available right now.'));
       }
     } else if (level === 2) {
       rows.push(autoRow({ cli: pickedCli }));
-      for (const m of ((worker && worker.models) || [])) {
-        // selectable === false covers retired rows, prefs-disabled rows, and
-        // every row of a catalog-less worker (SPEC §2.4/§2.6: that worker
-        // takes a bare {cli} pick only — level 2 offers just Auto).
-        if (m.retired || m.enabled === false || m.selectable === false) continue;
-        const parts = [];
-        if (m.free) parts.push('free');
-        if (m.limitedUntil && Date.parse(m.limitedUntil) > Date.now()) {
-          parts.push('limited' + (m.limited ? ' until ' + m.limited : ''));
+      const hiddenCount = hiddenModelCount(worker);
+      if (hiddenCount > 0) {
+        rows.push(h('p', { class: 'sheet-secondary model-select-hidden-note' },
+          hiddenCount + (hiddenCount === 1 ? ' model is' : ' models are') + ' switched off in Settings.'));
+      }
+      const models = pickerModels(worker);
+      const groups = pickerGroups(worker, models);
+      if (groups) {
+        for (const g of groups) {
+          rows.push(optionRow(g.label, g.models.length + ' models',
+            () => { pickedCategory = g.key; renderLevel(3); }));
         }
-        rows.push(optionRow(m.name || m.id, parts.join(', '),
-          () => { pickedModel = m.id; renderLevel(3); }));
+      } else {
+        rows.push(...modelRows(worker, models));
+      }
+    } else if (level === 3) {
+      const models = pickerModels(worker);
+      const groups = pickerGroups(worker, models);
+      if (groups) {
+        rows.push(autoRow({ cli: pickedCli }));
+        const group = pickedGroup(worker);
+        if (group && group.subgroups) {
+          for (const sg of group.subgroups) {
+            rows.push(optionRow(sg.label, sg.models.length + ' models',
+              () => { pickedFusionGroup = sg.key; renderLevel(4); }));
+          }
+        } else if (group) {
+          rows.push(...modelRows(worker, group.models));
+        }
+      } else {
+        rows = effortRows(worker);
+      }
+    } else if (level === 4) {
+      const group = pickedGroup(worker);
+      if (group && group.subgroups) {
+        rows.push(autoRow({ cli: pickedCli }));
+        const subgroup = group.subgroups.find((g) => g.key === pickedFusionGroup) || group.subgroups[0];
+        rows.push(...modelRows(worker, subgroup.models));
+      } else {
+        rows = effortRows(worker);
       }
     } else {
-      rows.push(autoRow({ cli: pickedCli, model: pickedModel }));
-      const efforts = (worker && Array.isArray(worker.efforts)) ? worker.efforts : [];
-      for (const word of efforts) {
-        rows.push(optionRow(String(word), '',
-          () => write({ cli: pickedCli, model: pickedModel, effort: word })));
-      }
+      rows = effortRows(worker);
     }
     bodyEl.replaceChildren(...rows);
   }
@@ -16990,7 +17558,7 @@ function newClientRequestId() {
   return '';
 }
 
-async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect }) {
+async function createTask({ text, blob, files, audioName, continuesTaskId, steer, intent, feedbackAbout, modelSelect, forkOf, forkTitle }) {
   // P6: the surface hint — which device class the operator ASKED from, read
   // once here because this is the only moment it is knowable. `<= 680` is the
   // CSS phone breakpoint (`@media (max-width: 680px)`), not a second number:
@@ -17028,6 +17596,8 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
       }
       fd.append('shell', SHELL_VERSION);
       if (feedbackAbout) fd.append('feedback_about', feedbackAbout);
+      if (forkOf) fd.append('fork_of', forkOf);
+      if (forkTitle) fd.append('fork_title', forkTitle);
       fd.append('surface', surface);
       fd.append('device_os', device.device_os);
       fd.append('device_install', device.device_install);
@@ -17055,6 +17625,8 @@ async function createTask({ text, blob, files, audioName, continuesTaskId, steer
     }
     payload.shell = SHELL_VERSION;
     if (feedbackAbout) payload.feedback_about = feedbackAbout;
+    if (forkOf) payload.fork_of = forkOf;
+    if (forkTitle) payload.fork_title = forkTitle;
     payload.surface = surface;
     payload.device_os = device.device_os;
     payload.device_install = device.device_install;
@@ -18164,6 +18736,7 @@ function composerModelChip(holder, onChange) {
  *   continuesTaskId the task the send continues
  *   steer           the steer default (replySteerMode(conv) at every call site)
  *   feedback        { about, title } — a feedback capture, never a reply
+ *   fork            { about, title } — a fork of another conversation: a NEW conversation, never a reply
  *   files           File[] to pre-stage (the feedback sheet's "Record instead")
  *   prefill         text to put in the field (a suggested chip's long-press)
  *   picker          'media' | 'files' — open that picker in the same gesture
@@ -18177,15 +18750,18 @@ function openComposer(opts) {
   sheetTrigger = document.activeElement;
   const isReply = !!o.conv;
   const fb = o.feedback || null;
-  const steerable = !fb && isReply && steerableConversation(o.conv);
+  const fk = o.fork || null;
+  const capture = !!(fb || fk);
+  const steerable = !capture && isReply && steerableConversation(o.conv);
   // Follow-ups v2: into busy work the send button names what will happen and
   // a ▾ beside it picks how (Send / Send after / Redirect now / Ask).
-  const fuMode = !fb && isReply && followupsOn(o.conv) && followupBusy(o.conv);
-  const continuesTaskId = o.continuesTaskId || (!fb && isReply && o.conv ? o.conv.latest_task_id : undefined);
+  const fuMode = !capture && isReply && followupsOn(o.conv) && followupBusy(o.conv);
+  const continuesTaskId = o.continuesTaskId || (!capture && isReply && o.conv ? o.conv.latest_task_id : undefined);
   const composer = {
     conv: o.conv || null,
     continuesTaskId,
     feedback: fb,
+    fork: fk,
     items: [],
     // prompt-model-steering WP3 (SPEC §2.3; turn-scoped, operator ruling
     // 2026-12-07): the model pick HELD for the NEXT send — promptSelect on a
@@ -18206,18 +18782,18 @@ function openComposer(opts) {
   state.composer = composer;
 
   const pillChildren = [h('span', { class: 'pill' },
-    fb ? 'Feedback' : (isReply ? 'Reply' : 'New conversation'))];
+    fk ? 'Fork' : fb ? 'Feedback' : (isReply ? 'Reply' : 'New conversation'))];
   // What the message is about / goes into (2026-11-15 design review): never a
   // squeezed "into “Mi…”" crammed between the pill row's chips. When the
   // target conversation is already on screen (its title heads the page), the
   // Reply pill says enough — nothing is repeated. Anywhere else (a reply from
   // the list, a feedback capture) the full name gets its own line under the
   // pill row, wrapping to at most two lines instead of being cut.
-  const replyTargetOnScreen = isReply && !fb && state.view === 'conversation'
+  const replyTargetOnScreen = isReply && !capture && state.view === 'conversation'
     && String(state.conversationId || '') === String((o.conv && o.conv.conversation_id) || '');
   let targetLine = null;
-  if (fb) {
-    targetLine = h('p', { class: 'cap-bar-target clamp2' }, 'About: ' + String(fb.title || '').trim());
+  if (fb || fk) {
+    targetLine = h('p', { class: 'cap-bar-target clamp2' }, (fk ? 'Fork of: ' : 'About: ') + String((fk || fb).title || '').trim());
   } else if (isReply && !replyTargetOnScreen) {
     targetLine = h('p', { class: 'cap-bar-target clamp2' }, 'Replying to: ' + String(conversationLines(o.conv).title || '').trim());
   }
@@ -18468,7 +19044,7 @@ function openComposer(opts) {
     }
     paintQuoteMenu();
   }
-  if (!fb && isReply && notesFeatureOn(o.conv)) {
+  if (!capture && isReply && notesFeatureOn(o.conv)) {
     quoteBtn = h('button', {
       class: 'linkish icon-btn composer-quote-btn', type: 'button',
       'aria-label': 'Quote a note', title: 'Quote a note',
@@ -18516,7 +19092,7 @@ function openComposer(opts) {
   // byte-identical — phone-fixes pin), so the DOM order is
   // pill, context, model chip, prompt chip, steer chip, close.
   let modelChip = null;
-  if (!fb) {
+  if (!capture) {
     // ONE model button per composer (operator rulings 2026-12-07): the pick
     // is TURN-SCOPED — held one-shot for the NEXT send (promptSelect on a
     // reply, creationSelect on a new conversation), never a standing
@@ -18564,7 +19140,7 @@ function openComposer(opts) {
     // composer existed: wake lock, MIN_CAPTURE_MS, mic-failure triage, the
     // unexpected-stop salvage, the 25 min / 20 MB nudge.
     state.capture = {
-      conv: composer.conv, feedback: composer.feedback, stream: null, recorder: null,
+      conv: composer.conv, feedback: composer.feedback, fork: composer.fork, stream: null, recorder: null,
       chunks: [], startedAt: 0, nudged: false, bytes: 0, done: false, userStop: false,
       discarded: false, wakeLock: null, tickTimer: null, wave: null,
       steer: composer.steer,
@@ -18642,7 +19218,7 @@ function openComposer(opts) {
       // its own undo window, an explicit pick means it).
       const intent = composer.intent;
       if (intent !== undefined) steer = undefined;
-      if (intent === undefined && composer.conv && !composer.feedback) {
+      if (intent === undefined && composer.conv && !(composer.feedback || composer.fork)) {
         const live = (state.conversation && state.conversation.conversation_id === composer.conv.conversation_id)
           ? state.conversation : composer.conv;
         steer = composer.steerPicked ? composer.steer : replySteerMode(live);
@@ -18682,8 +19258,11 @@ function openComposer(opts) {
         // only — the per-prompt pick on a reply, the creation pick on a new
         // conversation. Exactly one can be armed; both clear after the send.
         modelSelect: composerHeldPick(composer),
+        forkOf: composer.fork ? composer.fork.about : undefined,
+        forkTitle: composer.fork ? composer.fork.title : undefined,
       });
       const wasFeedback = !!composer.feedback;
+      const wasFork = !!composer.fork;
       const continues = composer.continuesTaskId;
       // Sent, so nothing here is a draft any more — clear the parts before the
       // close, or closeComposer would announce a discarded draft over the
@@ -18694,6 +19273,13 @@ function openComposer(opts) {
       stopTakePreview();
       closeComposer(); // only after success — a failed send keeps every part
       if (wasFeedback) { showNotice('Feedback sent.'); return; }
+      if (wasFork) {
+        // A fork is a NEW conversation: follow it to its own thread, like any new message.
+        showNotice('Fork started.');
+        state.awaitRoute = { taskId: body.task_id, startedAt: Date.now() };
+        pollRoute();
+        return;
+      }
       if (continues) {
         await refreshConversation();
         showNotice('Sent.');
@@ -18743,6 +19329,10 @@ function closeComposer() {
 
 let sheetEl = null;
 let scrimEl = null;
+// A composer's bottom bar preserved while the model picker overlays it. The
+// bar stays in the DOM; closeSheet restores the slot instead of discarding
+// the draft when the picker closes.
+let preservedComposerEl = null;
 let sheetTrigger = null;    // the element that opened the sheet — focus returns here on close (L6)
 let sheetKeyHandler = null; // the document keydown installed while a sheet is up
 
@@ -19523,11 +20113,16 @@ function sheetTargetQuote(conv) {
 }
 
 function closeSheet() {
-  if (state.composer) { state.composer = null; composerUi = null; }
+  const restoreComposer = preservedComposerEl !== null;
+  if (!restoreComposer && state.composer) { state.composer = null; composerUi = null; }
   if (scrimEl) scrimEl.remove();
   if (sheetEl) sheetEl.remove();
   scrimEl = null;
   sheetEl = null;
+  if (restoreComposer) {
+    sheetEl = preservedComposerEl;
+    preservedComposerEl = null;
+  }
   if (sheetKeyHandler) {
     document.removeEventListener('keydown', sheetKeyHandler);
     sheetKeyHandler = null;
@@ -19697,6 +20292,47 @@ function openFeedbackSheet({ about, title }) {
   document.body.append(scrimEl, sheetEl);
   armSheetKeyboard();
   textarea.focus();
+}
+
+/**
+ * The fork sheet (2026-12-07): the operator names the new conversation, then
+ * the composer opens in Fork mode — the first message (typed or recorded)
+ * opens the new conversation with the original's history and notes. The
+ * original is never changed.
+ */
+function openForkSheet({ about, title }) {
+  if (sheetEl) closeSheet();
+  sheetTrigger = document.activeElement;
+  const input = h('input', {
+    class: 'field', type: 'text', maxlength: '60', value: String(title || '').slice(0, 60),
+    'aria-label': 'Title for the new conversation',
+  });
+  const cancel = h('button', {
+    class: 'act act-quiet icon-btn', type: 'button', 'aria-label': 'Cancel', title: 'Cancel',
+  }, crossIcon(18, 'currentColor'));
+  const go = h('button', { class: 'act act-primary', type: 'button' }, 'Continue');
+  scrimEl = h('div', { class: 'scrim' });
+  scrimEl.addEventListener('click', closeSheet);
+  sheetEl = h('div', {
+    class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Fork conversation',
+  },
+    h('div', { class: 'pill-row' }, h('span', { class: 'pill' }, 'Fork conversation')),
+    h('p', { class: 'sheet-secondary' }, 'Starts a new conversation with the same history and notes. The original stays as it is.'),
+    input,
+    h('div', { class: 'act-row' }, go, cancel));
+  cancel.addEventListener('click', closeSheet);
+  const start = () => {
+    const value = input.value.trim();
+    if (!value) { showNotice('Give the new conversation a title.'); input.focus(); return; }
+    closeSheet();
+    openComposer({ fork: { about, title: value } });
+  };
+  go.addEventListener('click', start);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); start(); } });
+  document.body.append(scrimEl, sheetEl);
+  armSheetKeyboard();
+  input.focus();
+  input.select();
 }
 
 // ---------------------------------------------------------------------------
@@ -20556,6 +21192,13 @@ async function boot() {
   const root = viewRoot();
   if (root) root.className = 'view-root';
 
+  // The app keeps its own place (list/archive/notes offsets, reload place); the browser's
+  // per-entry restoration would fight it, since every entry shares one url.
+  if (typeof history !== 'undefined' && 'scrollRestoration' in history) {
+    try { history.scrollRestoration = 'manual'; } catch { /* read-only here */ }
+  }
+  window.addEventListener('pagehide', writeReloadPlace);
+  for (const evName of ['touchstart', 'wheel', 'keydown', 'mousedown']) window.addEventListener(evName, listPlaceOperatorInput, { passive: true });
   window.addEventListener('popstate', (ev) => {
     renderView((ev.state && ev.state.v) || 'list', (ev.state && ev.state.id) || null);
   });
@@ -20612,6 +21255,9 @@ async function boot() {
       h('p', { class: 'login-hint' }, nativeGate.notice)));
     return;
   }
+  // The reload place is read AND deleted first (a failed /me, a login screen or a different account
+  // signing in must never find it later); it is applied only once /me has succeeded.
+  const place = takeReloadPlace();
   await fetchAuthOptions();
   const passResult = await redeemPassFragment();
   await adoptNativeSession();
@@ -20628,7 +21274,10 @@ async function boot() {
     const me = await api('/me');
     state.meRole = me && typeof me.role === 'string' ? me.role : null;
     state.meInstanceLabel = me && typeof me.instance_label === 'string' && me.instance_label ? me.instance_label : null;
+    // Where the page was before a reload (pagehide wrote it). A notification deep link always wins.
+    const placeUsable = place && !isSplitViewport() && !(link && (link.conversationId || link.systemFocusId));
     history.replaceState({ v: 'list', id: null }, '');
+    if (placeUsable) listPlaceSeed(place);
     showList();
     if (passResult === 'failed') showNotice('That sign-in link did not work or has expired.');
     connectStream();
@@ -20641,6 +21290,7 @@ async function boot() {
     // bar returns to All answers, not out of the app.
     if (link && link.conversationId) navigate('conversation', link.conversationId);
     else if (link && link.systemFocusId) navigate('system', link.systemFocusId);
+    else if (placeUsable && place.v !== 'list') navigate(place.v, place.id);
   } catch (e) {
     // 401 already routed to the login view; any other failure (server down)
     // must not leave a blank page either.

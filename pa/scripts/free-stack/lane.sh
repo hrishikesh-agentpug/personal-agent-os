@@ -264,10 +264,9 @@ verdict_prune || true   # after the source: before it, the function did not exis
 # plus a stale resume file. A real run registers exactly as before.
 [ "$is_selfprobe" = 1 ] || lane_register_start "$1" || true   # self-register in lane-launches.json (fail-open; see lane-register.sh)
 [ "$is_selfprobe" = 1 ] || lane_resume_init "$1" || true   # resume list: a LANE_RESUME=1 relaunch skips the briefs the dead run completed
-KILO="kilo:kilo/nvidia/nemotron-3-ultra-550b-a55b:free kilo:kilo/stepfun/step-3.7-flash:free kilo:kilo/poolside/laguna-s-2.1:free kilo:kilo/thinkingmachines/inkling-small:free kilo:kilo/dots-studio/dots-3-note-preview:free kilo:kilo/poolside/laguna-xs-2.1:free"  # ranked 2026-09-30: benchmarks + local runs (laguna-s quits early here); qwen3.8 excluded (kilo tool-schema error)
-KILOZ="kilo:zai-coding-plan/glm-5.3-flash"
-VERIFIERS="${URB_VERIFIERS:-$KILO opencode:opencode/space-bunny-free $KILOZ}"
-BUILDERS="${URB_BUILDERS:-opencode:opencode/space-bunny-free $KILO $KILOZ}"
+# No bootstrap model roster lives here (operator 2026-12-04): load_chains
+# derives the chain fresh from gen-chains.mjs + ~/.pa/model-catalog.json, with
+# chains.sh only as the emergency floor, before every brief or self-probe.
 cd "$PA_REPO_ROOT" || exit 2
 prompt() { echo "Read $BRIEFS/$1.md and execute it exactly. Report per its FINAL REPORT / FINAL section."; }
 declared_report() { # $1 = brief name; prints the brief's declared REPORT path (backticked in the md), '' if none
@@ -484,7 +483,7 @@ self_probe() {
   load_chains
   local seen="" c cli model tag ptime probe wr
   echo "$(date +%H:%M:%S) SELF-PROBE begin (os=$LANE_OS)" >> "$STATUS"
-  for c in $VERIFIERS $BUILDERS dclaude:swe2 zclaude:glm-5.3-flash; do
+  for c in ${VERIFIERS:-} ${BUILDERS:-} dclaude:swe2 zclaude:glm-5.3-flash; do
     cli=${c%%:*}
     case ",$seen," in *",$cli,"*) continue;; esac   # one result line per CLI (§11.2c), first chain candidate represents it
     seen="${seen:+$seen,}$cli"
@@ -563,7 +562,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   # derived, the same precedence the /model session override has in WP1); the
   # frozen chains.sh is the fail-open floor otherwise.
   load_chains
-  case "$brief" in *verify*|*-r[0-9]*) chain=$VERIFIERS;; *) chain=$BUILDERS;; esac
+  case "$brief" in *verify*|*-r[0-9]*) chain=${VERIFIERS:-};; *) chain=${BUILDERS:-};; esac
   # Manual pick first (brief Runner: line > LANE_PICK > automatic — operator 2026-11-25):
   # a present pick REPLACES the chain outright, so the automatic filter below is skipped
   # (a picked manual-only runner must run, never read as a skip). Without a pick, the

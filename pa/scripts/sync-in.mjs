@@ -4,7 +4,8 @@
 // before the flow code reaches it. The only in-framework caller is `pa update --from`.
 //
 //   node sync-in.mjs --trunk <dir> --branch <machine branch> --public-remote <name> --public-branch <name>
-//     --private-remote <name> --machine <name> [--scratch <dir>] [--dry-run]
+//     --private-remote <name> --machine <name> [--scratch <dir>] [--dry-run] [--peer]
+//   --peer: the branch is another machine's (pa update --from peers); a trunk it contains fast-forwards.
 //   node sync-in.mjs --continue <scratch worktree> --trunk <dir> ...same flags
 //   node sync-in.mjs --abort <scratch worktree> --trunk <dir>
 //
@@ -57,6 +58,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') { o.dryRun = true; continue; }
+    if (a === '--peer') { o.peer = true; continue; }
     if (map[a]) { o[map[a]] = need(i); i++; continue; }
     throw new Exit(2, null, `${USAGE}\nUnrecognized argument: ${a}`);
   }
@@ -90,10 +92,13 @@ function tagFields(trunk, ref) {
   return f;
 }
 
-/** published sha -> approval tag name, for outcome tags of this machine that pass the own-commit rule's first two tests. */
-function ownIndex(trunk, machine) {
+/** published sha -> approval tag name, for outcome tags that pass the own-commit rule's first two tests. Every
+ *  machine's outcomes count, not only this machine's: the machines exchange their commits through the private
+ *  repo (`pa update --from peers`), so a publication by another machine can hold commits this trunk already has.
+ *  The own-commit rule's last two tests (candidate in this trunk, same tree) keep that safe. */
+function ownIndex(trunk) {
   const idx = new Map(); // X -> {approval, k}
-  const refs = gitOk(trunk, ['for-each-ref', '--format=%(refname)', `refs/tags/outcome/${machine}/`]).split('\n').filter(Boolean);
+  const refs = gitOk(trunk, ['for-each-ref', '--format=%(refname)', 'refs/tags/outcome/']).split('\n').filter(Boolean);
   for (const ref of refs) {
     const f = tagFields(trunk, ref);
     if (!f || f.result !== 'published' || !/^[0-9a-f]{40}$/.test(f.published ?? '') || !f.approval) continue;
@@ -112,13 +117,17 @@ function treeOf(trunk, c) {
   return r.code === 0 ? r.stdout.trim() : null;
 }
 
-function isOwn(trunk, idx, x, tip) {
+/** The own-commit rule: the publication `x` has an outcome record whose candidate holds exactly the same tree.
+ *  Returns {approval, k} or null. Whether the candidate is already in the trunk is the caller's question: when it
+ *  is, the publication is only recorded; when it is not (another machine published commits this trunk has not
+ *  received yet), the candidate itself is merged first, so the three-way merge sees the real history instead of
+ *  a rewritten copy of it, and the publication is recorded after. */
+function ownRecord(trunk, idx, x) {
   const rec = idx.get(x);
   if (!rec) return null;
-  if (!isAncestor(trunk, rec.k, tip)) return null;
   const tx = treeOf(trunk, x); const tk = treeOf(trunk, rec.k);
   if (!tx || !tk || tx !== tk) return null;
-  return rec.approval;
+  return rec;
 }
 
 function nul(s) { return s.split('\0').filter((x) => x.length > 0); }
@@ -158,7 +167,7 @@ function onDisk(trunk, rel) {
  *  `keepWt` (the --continue path, O24): a refusal keeps the scratch worktree and its conflict file, so the resolver's
  *  work survives and --continue can be re-run. */
 function apply(o, wt, expectTip, y, keepWt = false) {
-  const drop = () => { if (!keepWt) removeWorktree(o.trunk, wt); };
+  const drop = () => { if (!keepWt && wt) removeWorktree(o.trunk, wt); };
   if (currentTip(o.trunk, o.branch) !== expectTip) { drop(); throw new Exit(7, 'SYNC-IN MOVED'); }
   const changed = nul(gitOkRaw(o.trunk, ['diff', '--name-only', '-z', expectTip, y], 'diff --name-only'));
   const dirty = dirtyPaths(o.trunk);
@@ -173,7 +182,7 @@ function apply(o, wt, expectTip, y, keepWt = false) {
     if (currentTip(o.trunk, o.branch) !== expectTip) throw new Exit(7, 'SYNC-IN MOVED');
     throw new Exit(1, null, `sync-in: ff-only merge failed: ${ff.stderr.trim()}`);
   }
-  removeWorktree(o.trunk, wt);
+  if (wt) removeWorktree(o.trunk, wt);
 }
 
 function requireBranchCheckedOut(o) {
@@ -185,6 +194,34 @@ function requireBranchCheckedOut(o) {
 
 function writeConflict(wt, files, first, last, tip) {
   writeFileSync(join(wt, CONFLICT_FILE), `${JSON.stringify({ v: 1, files, stretch: { first, last }, tip })}\n`);
+}
+
+/** Step 4: merge `last` into the trunk tip `tip` in a scratch worktree, then fast-forward the trunk (apply).
+ *  Returns the new tip. A conflict leaves the worktree and its conflict file (exit 3) for --continue / --abort. */
+function mergeStretch(o, scratchRoot, tip, first, last, msg) {
+  mkdirSync(scratchRoot, { recursive: true });
+  const stamp = `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}-${first.slice(0, 7)}`;
+  const wt = join(scratchRoot, `sync-${stamp}`);
+  gitOk(o.trunk, ['worktree', 'add', '--detach', '--quiet', wt, tip], 'worktree add');
+  const m = runGit(wt, ['merge', '--no-ff', '--no-edit', '-m', msg, last]);
+  if (m.code !== 0) {
+    const files = nul(runGit(wt, ['diff', '--name-only', '-z', '--diff-filter=U']).stdout).sort();
+    if (files.length === 0) {
+      if (runGit(wt, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).code === 0) {
+        // A clean merge whose commit a trunk hook refused (O24): keep the worktree with an empty conflict file,
+        // so --continue (after the cause is fixed) or --abort can finish it.
+        writeConflict(wt, [], first, last, tip);
+        throw new Exit(1, null, `sync-in: the merge commit was refused in ${wt} (--continue or --abort it): ${(m.stderr || m.stdout).trim()}`);
+      }
+      removeWorktree(o.trunk, wt);
+      throw new Exit(1, null, `sync-in: merge failed without conflicts: ${(m.stderr || m.stdout).trim()}`);
+    }
+    writeConflict(wt, files, first, last, tip);
+    throw new Exit(3, `SYNC-IN CONFLICT worktree=${wt} files=${files.length}`);
+  }
+  const y = gitOk(wt, ['rev-parse', 'HEAD']);
+  apply(o, wt, tip, y);
+  return y;
 }
 
 function main(o) {
@@ -210,17 +247,17 @@ function main(o) {
     say(o.dryRun ? `SYNC-IN DRY tip=${startTip}` : `SYNC-IN UP-TO-DATE tip=${startTip}`);
     return 0;
   }
-  const idx = ownIndex(o.trunk, o.machine);
+  const idx = ownIndex(o.trunk);
   const segs = [];
   for (const x of walk) {
-    const approval = isOwn(o.trunk, idx, x, startTip);
-    if (approval) segs.push({ own: true, x, approval });
+    const rec = ownRecord(o.trunk, idx, x);
+    if (rec) segs.push({ own: true, x, approval: rec.approval, k: rec.k });
     else if (segs.length > 0 && !segs[segs.length - 1].own) segs[segs.length - 1].commits.push(x);
     else segs.push({ own: false, commits: [x] });
   }
   if (o.dryRun) {
     for (const s of segs) {
-      if (s.own) say(`SYNC-IN PLAN ${sha12(s.x)} own`);
+      if (s.own) say(`SYNC-IN PLAN ${sha12(s.x)} own${isAncestor(o.trunk, s.k, startTip) ? '' : ` candidate=${sha12(s.k)}`}`);
       else for (const c of s.commits) say(`SYNC-IN PLAN ${sha12(c)} stretch`);
     }
     say(`SYNC-IN DRY tip=${startTip}`);
@@ -230,9 +267,16 @@ function main(o) {
   let recorded = 0; let merged = 0;
   let expected = startTip; // the walk's start, advanced only by this run's own record and merge steps
   for (const s of segs) {
-    const tip = currentTip(o.trunk, o.branch);
+    let tip = currentTip(o.trunk, o.branch);
     if (tip !== expected) throw new Exit(7, 'SYNC-IN MOVED');
     if (s.own) {
+      if (!isAncestor(o.trunk, s.k, tip)) {
+        // The candidate is not in this trunk yet: merge it for real before recording its publication.
+        const y = mergeStretch(o, scratchRoot, tip, s.k, s.k, `sync-in: merge candidate ${sha12(s.k)} of publication ${sha12(s.x)}`);
+        expected = y; tip = y;
+        say(`SYNC-IN MERGED ${sha12(s.k)}..${sha12(s.k)} commits=1 candidate-of=${sha12(s.x)}`);
+        merged++;
+      }
       // Step 3: record without touching files.
       const tree = gitOk(o.trunk, ['rev-parse', `${tip}^{tree}`]);
       const n = gitOk(o.trunk, ['commit-tree', tree, '-p', tip, '-p', s.x, '-m', `sync-in: record publication ${sha12(s.x)} as merged`], 'commit-tree');
@@ -245,29 +289,13 @@ function main(o) {
     }
     // Step 4: stretch in a scratch worktree.
     const first = s.commits[0]; const last = s.commits[s.commits.length - 1];
-    mkdirSync(scratchRoot, { recursive: true });
-    const stamp = `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}-${first.slice(0, 7)}`;
-    const wt = join(scratchRoot, `sync-${stamp}`);
-    gitOk(o.trunk, ['worktree', 'add', '--detach', '--quiet', wt, tip], 'worktree add');
-    const msg = `sync-in: merge public ${sha12(first)}..${sha12(last)}`;
-    const m = runGit(wt, ['merge', '--no-ff', '--no-edit', '-m', msg, last]);
-    if (m.code !== 0) {
-      const files = nul(runGit(wt, ['diff', '--name-only', '-z', '--diff-filter=U']).stdout).sort();
-      if (files.length === 0) {
-        if (runGit(wt, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).code === 0) {
-          // A clean merge whose commit a trunk hook refused (O24): keep the worktree with an empty conflict file,
-          // so --continue (after the cause is fixed) or --abort can finish it.
-          writeConflict(wt, [], first, last, tip);
-          throw new Exit(1, null, `sync-in: the merge commit was refused in ${wt} (--continue or --abort it): ${(m.stderr || m.stdout).trim()}`);
-        }
-        removeWorktree(o.trunk, wt);
-        throw new Exit(1, null, `sync-in: merge failed without conflicts: ${(m.stderr || m.stdout).trim()}`);
-      }
-      writeConflict(wt, files, first, last, tip);
-      throw new Exit(3, `SYNC-IN CONFLICT worktree=${wt} files=${files.length}`);
-    }
-    const y = gitOk(wt, ['rev-parse', 'HEAD']);
-    apply(o, wt, tip, y);
+    // Between machines (--peer: the branch is another machine's, from the private repo), a trunk the other branch already contains
+    // fast-forwards: a --no-ff merge there would add an empty merge commit that the other machine then merges
+    // back, and the two would never settle. Public branches keep their merge commit (build-spec 2.6).
+    const peer = o.peer === true;
+    let y;
+    if (peer && isAncestor(o.trunk, tip, last)) { apply(o, null, tip, last); y = last; }
+    else y = mergeStretch(o, scratchRoot, tip, first, last, `sync-in: merge ${o.publicRemote}/${o.publicBranch} ${sha12(first)}..${sha12(last)}`);
     expected = y;
     say(`SYNC-IN MERGED ${sha12(first)}..${sha12(last)} commits=${s.commits.length}`);
     merged++;

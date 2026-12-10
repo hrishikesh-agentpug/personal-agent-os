@@ -66,6 +66,8 @@ function run(w: World, extra: string[] = [], env: NodeJS.ProcessEnv = {}): { cod
 }
 const last = (r: { lines: string[] }): string => r.lines[r.lines.length - 1] ?? '';
 const tip = (w: World): string => git(w.trunk, ['rev-parse', 'refs/heads/mac']);
+const isAnc = (w: World, a: string, b: string): boolean =>
+  spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd: w.trunk, env: GENV }).status === 0;
 const wtCount = (w: World): number => git(w.trunk, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length;
 
 describe('sync-in e2e', () => {
@@ -266,17 +268,19 @@ git -C '${w.trunk}' update-ref refs/heads/mac "$N" "$T"
     assert.deepEqual(r.lines, [`SYNC-IN MERGED ${q.slice(0, 12)}..${q.slice(0, 12)} commits=1`, `SYNC-IN DONE tip=${tip(w)} recorded=0 merged=1`]);
   });
 
-  it('an outcome under another machine prefix is merged, not recorded', () => {
+  it('an outcome under another machine prefix is recorded when its candidate is in the trunk', () => {
+    // The machines exchange their commits through the private repo, so another machine's publication can hold
+    // exactly the commits this trunk already has: it is recorded, never merged a second time.
     const w = mk();
     const { k, p } = macCandidateAndPublication(w);
     tagPrivate(w, 'approval/windows/20261205T100000Z', k, approvalBody('windows', k, w.s0));
     tagPrivate(w, 'outcome/windows/20261205T100000Z', p, outcomeBody('approval/windows/20261205T100000Z', p, w.s0));
     const r = run(w);
     assert.equal(r.code, 0, r.stdout + r.stderr);
-    assert.deepEqual(r.lines, [`SYNC-IN MERGED ${p.slice(0, 12)}..${p.slice(0, 12)} commits=1`, `SYNC-IN DONE tip=${tip(w)} recorded=0 merged=1`]);
+    assert.deepEqual(r.lines, [`SYNC-IN RECORDED ${p.slice(0, 12)} approval=approval/windows/20261205T100000Z`, `SYNC-IN DONE tip=${tip(w)} recorded=1 merged=0`]);
   });
 
-  it('an own outcome whose approval candidate is not in the trunk is merged, not recorded', () => {
+  it('an outcome whose candidate is not in the trunk merges the candidate, then records the publication', () => {
     const w = mk();
     const { k, p } = macCandidateAndPublication(w);
     // Same tree as K, but a different commit the trunk never had.
@@ -286,7 +290,12 @@ git -C '${w.trunk}' update-ref refs/heads/mac "$N" "$T"
     tagPrivate(w, 'outcome/mac/20261205T100000Z', p, outcomeBody('approval/mac/20261205T100000Z', p, w.s0));
     const r = run(w);
     assert.equal(r.code, 0, r.stdout + r.stderr);
-    assert.deepEqual(r.lines, [`SYNC-IN MERGED ${p.slice(0, 12)}..${p.slice(0, 12)} commits=1`, `SYNC-IN DONE tip=${tip(w)} recorded=0 merged=1`]);
+    assert.deepEqual(r.lines, [
+      `SYNC-IN MERGED ${k2.slice(0, 12)}..${k2.slice(0, 12)} commits=1 candidate-of=${p.slice(0, 12)}`,
+      `SYNC-IN RECORDED ${p.slice(0, 12)} approval=approval/mac/20261205T100000Z`,
+      `SYNC-IN DONE tip=${tip(w)} recorded=1 merged=1`,
+    ]);
+    assert.ok(isAnc(w, k2, tip(w)), 'the candidate itself is now in the trunk');
   });
 
   it('--abort refuses a worktree that is not a sync-in conflict worktree, and the trunk itself', () => {

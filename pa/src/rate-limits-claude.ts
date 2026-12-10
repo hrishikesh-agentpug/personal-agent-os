@@ -1,6 +1,6 @@
 import { readFile, stat, open, readdir } from 'fs/promises';
 import { join } from 'path';
-import { resolveStateDir, findLatestStateFile } from './state-monitor.js';
+import { resolveStateDir, findLatestStateFile, relocatedClaudeProjectsDir } from './state-monitor.js';
 import type { RateLimitParseResult } from './rate-limits.js';
 import { DEFAULT_COOLDOWN_MINUTES, BURST_RETRY_COOLDOWN_S } from './rate-limits.js';
 import { formatIST } from './ist.js';
@@ -17,6 +17,11 @@ export interface ApiErrorEvent {
 const SESSION_FILE_SEARCH_TIMEOUT_MS = 500;
 const TAIL_READ_BYTES = 32 * 1024;
 const FRESHNESS_WINDOW_MS = 5 * 60 * 1000;
+/** A latest-file fallback candidate touched more than this AFTER Date.now() is not
+ *  evidence of now. Live runs never see one (the CLI writes with the same clock); a
+ *  replay at a frozen historical time (rate-limit retrospective, 2026-12-09) would
+ *  otherwise trust an unrelated later session and call a real gap "handled". */
+const FUTURE_EVIDENCE_SKEW_MS = 60 * 1000;
 
 /**
  * Walk one subdirectory level under `dir` looking for a file whose name is
@@ -53,6 +58,18 @@ export async function findStateFileById(
   } catch {
     return null;
   }
+}
+
+/** findStateFileById over the relocated claude projects tree (the profile's
+ *  CLAUDE_CONFIG_DIR) when `stateDir` names the default ~/.claude/projects.
+ *  Null when there is no relocation or no such file. */
+export async function findRelocatedSessionFile(
+  stateDir: string,
+  sessionId: string,
+  pattern: string,
+): Promise<{ path: string; mtime: Date } | null> {
+  const relocated = relocatedClaudeProjectsDir(stateDir);
+  return relocated ? findStateFileById(relocated, sessionId, pattern) : null;
 }
 
 async function tailFile(path: string, bytes: number): Promise<string> {
@@ -164,12 +181,16 @@ export async function readClaudeSessionErrors(
       let target: { path: string; mtime: Date } | null = null;
       if (sessionId) {
         target = await findStateFileById(stateDir, sessionId, statePattern);
+        if (!target) {
+          target = await findRelocatedSessionFile(stateDir, sessionId, statePattern);
+        }
       }
       if (!target) {
         const latest = await findLatestStateFile(resolveStateDir(stateDir), statePattern);
         if (!latest) return [];
         // Only trust the latest file if it's been touched recently
-        if (Date.now() - latest.mtime.getTime() > FRESHNESS_WINDOW_MS) return [];
+        const ageMs = Date.now() - latest.mtime.getTime();
+        if (ageMs > FRESHNESS_WINDOW_MS || ageMs < -FUTURE_EVIDENCE_SKEW_MS) return [];
         target = latest;
       }
       return await readErrorsFromFile(target.path);
@@ -441,7 +462,8 @@ function extractMinutesFromText(text: string, worker?: string): { minutes: numbe
     const targetM = parseInt(mStr, 10);
     if (ampm.toLowerCase() === 'pm' && targetH < 12) targetH += 12;
     if (ampm.toLowerCase() === 'am' && targetH === 12) targetH = 0;
-    const now = new Date();
+    // Date.now, not new Date(): a replay or a frozen-clock test pins Date.now, and new Date() reads the real clock.
+    const now = new Date(Date.now());
     const target = new Date(now);
     target.setHours(targetH, targetM, 0, 0);
     if (target <= now) target.setDate(target.getDate() + 1);
@@ -461,10 +483,11 @@ function extractMinutesFromText(text: string, worker?: string): { minutes: numbe
   // "(Asia/Kolkata)" annotation is the provider rendering the account's
   // locale; the classifier must match it verbatim (the annotation itself
   // carries no offset information).
+  // claude's weekly-limit text puts "at" before the time ("resets Dec 8 at 5:30pm (Asia/Calcutta)", 2026-12-06).
   // An unparseable month/day or a target still in the past after the yearly
   // rollover falls through to null (the probe ladder handles it loudly).
   const datedResetMatch = text.match(
-    /resets\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})\s*(am|pm)/i,
+    /resets\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)/i,
   );
   if (datedResetMatch) {
     const [, monStr, dStr, hStr, mStr, ampm] = datedResetMatch;
@@ -475,7 +498,7 @@ function extractMinutesFromText(text: string, worker?: string): { minutes: numbe
       const targetM = parseInt(mStr, 10);
       if (ampm.toLowerCase() === 'pm' && targetH < 12) targetH += 12;
       if (ampm.toLowerCase() === 'am' && targetH === 12) targetH = 0;
-      const now = new Date();
+      const now = new Date(Date.now());
       const target = new Date(now.getFullYear(), monthIdx, parseInt(dStr, 10), targetH, targetM, 0, 0);
       if (target <= now) target.setFullYear(target.getFullYear() + 1);
       const diffMs = target.getTime() - now.getTime();

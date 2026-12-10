@@ -216,3 +216,64 @@ export function workersForModel(
   }
   return out;
 }
+
+/** How the last catalogue run resolved one worker's lineup. */
+export type CatalogWorkerHealth = 'fresh' | 'stale' | 'unverified' | 'broken';
+
+export interface CatalogContentHealth {
+  /**
+   * 'ok' when at least one worker was resolved from a live source in the last
+   * run. 'unusable' when none was AND at least one worker is stale or broken,
+   * or the catalogue lists no worker at all. A roster of declared-only
+   * (unverified) workers is a legitimate setup, not a failure.
+   */
+  status: 'ok' | 'unusable';
+  /** Resolved from a live source in the last run. */
+  fresh: string[];
+  /** Probe or source read failed: the previous catalogue's lineup is shown. */
+  stale: string[];
+  /** Declared config values only; never checked against the CLI. */
+  unverified: string[];
+  /** No non-empty `live` array (a wrong-shaped file). */
+  broken: string[];
+}
+
+/** `CatalogWorkerEntry.source` prefix of a carried last-known lineup. */
+export const STALE_LINEUP_SOURCE_PREFIX = 'stale cached lineup';
+/** `CatalogWorkerEntry.source` of a declared-only lineup. */
+export const UNVERIFIED_LINEUP_SOURCE = 'config values (unverified lineup)';
+
+/**
+ * PURE. Classify every worker entry of a catalogue by the evidence behind its
+ * lineup, from the file's own fields (`source`, `live`) — nothing is read,
+ * nothing is spawned, never throws. A null catalogue or one without an
+ * object `workers` map classifies as 'unusable' with empty lists.
+ */
+export function catalogContentHealth(catalog: ModelCatalogFile | null | undefined): CatalogContentHealth {
+  const health: CatalogContentHealth = { status: 'ok', fresh: [], stale: [], unverified: [], broken: [] };
+  const workers: unknown = catalog && typeof catalog === 'object' && !Array.isArray(catalog)
+    ? (catalog as { workers?: unknown }).workers
+    : undefined;
+  if (workers === null || typeof workers !== 'object' || Array.isArray(workers)) {
+    return { ...health, status: 'unusable' };
+  }
+  for (const [name, raw] of Object.entries(workers as Record<string, unknown>)) {
+    const entry = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : null;
+    const live: unknown = entry?.['live'];
+    if (!entry || !Array.isArray(live) || live.length === 0) {
+      health.broken.push(name);
+      continue;
+    }
+    const source = typeof entry['source'] === 'string' ? entry['source'] : '';
+    if (source.startsWith(STALE_LINEUP_SOURCE_PREFIX)) health.stale.push(name);
+    else if (source === UNVERIFIED_LINEUP_SOURCE) health.unverified.push(name);
+    else health.fresh.push(name);
+  }
+  const total = health.fresh.length + health.stale.length + health.unverified.length + health.broken.length;
+  if (health.fresh.length === 0 && (total === 0 || health.stale.length + health.broken.length > 0)) {
+    health.status = 'unusable';
+  }
+  return health;
+}
