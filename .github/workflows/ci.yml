@@ -128,6 +128,12 @@ jobs:
       - name: Test pa orchestrator
         if: env.RUN_STEPS == 'true'
         working-directory: pa
+        # The release-flow E2E files (flow-e1, flow-e4) each run several multi-minute
+        # release nights; on a windows-latest runner a whole file reached the default
+        # 600 s per-test bound (run 48499287402). A hang is still bounded here and by
+        # the per-shard bound in pa/scripts/run-tests.mjs.
+        env:
+          PA_TEST_TIMEOUT: '1200000'
         run: |
           npm test
 
